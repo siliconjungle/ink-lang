@@ -206,6 +206,29 @@ impl SurfaceProgram {
                 e.context.get_mut().take();
             }
         }
+        for action in &mut p.actions {
+            for (_,ty) in &mut action.params{*ty=e.ty(ty,&env,0)?;}
+            action.result=e.ty(&action.result,&env,0)?;
+            if let Some(original)=e.templates.actions.iter_mut().find(|original|original.name==action.name){
+                original.params=action.params.clone();original.result=action.result.clone();
+                e.context.get_mut().take();
+            }
+        }
+        // Bodies may project an array or alias through an ordinary record.
+        // Resolve those field declarations in the shared inference context
+        // before elaborating methods on projected values.
+        for (name,fields) in &mut p.records {
+            for (_,ty) in fields.iter_mut(){*ty=e.ty(ty,&env,0)?;}
+            e.templates.records.insert(name.clone(),fields.clone());
+            e.context.get_mut().take();
+        }
+        // A nested ordinary record may have been resolved after the array
+        // referring to it. Check ownership again against the complete fields.
+        let context=e.program_context();
+        for (element,_) in e.arrays.values(){
+            if crate::local_collections::owned(element,&context){return Err("immutable arrays cannot own temporary storage".into());}
+        }
+        drop(context);
         for d in &mut p.states {
             d.ty=e.ty(&d.ty,&env,0)?;
             e.expr(&mut d.value,&env,0)?;
@@ -214,7 +237,7 @@ impl SurfaceProgram {
         e.templates.states=p.states.clone(); e.templates.keeps=p.keeps.clone();
         e.context.get_mut().take();
         for f in &mut p.functions {
-            e.function_body(f, &env, 0)?;
+            e.function_body(f, &env, 0).map_err(|error|format!("function {}: {error}",f.name))?;
             if let Some(measure)=p.termination.measures.get_mut(&f.name) {
                 e.measure(measure,f,&env,0)?;
             }
@@ -222,19 +245,10 @@ impl SurfaceProgram {
         for a in &mut p.actions {
             e.in_action = true;
             e.locals = a.params.iter().map(|(n, _)| n.clone()).collect();
-            for (_, t) in &mut a.params {
-                *t = e.ty(t, &env, 0)?;
-            }
-            a.result = e.ty(&a.result, &env, 0)?;
             e.local_types = a.params.iter().cloned().collect();
-            e.block(&mut a.body, &env, 0)?;
+            e.block(&mut a.body, &env, 0).map_err(|error|format!("action {}: {error}",a.name))?;
         }
         e.in_action = false;
-        for fs in p.records.values_mut() {
-            for (_, t) in fs {
-                *t = e.ty(t, &env, 0)?;
-            }
-        }
         e.locals.clear();
         e.local_types.clear();
         for d in p.states.iter_mut().chain(&mut p.keeps) {
@@ -862,8 +876,9 @@ impl Elaborator {
                 if !self.method_callbacks(x, variant, args, env, depth + 1)? {
                     for a in args.iter_mut() { self.expr(a, env, depth + 1)?; }
                 }
-                if let Ok(Type::Named(target)) =
+                if let Some(Type::Named(target)) =
                     crate::check::infer(x, &self.local_types, &self.program_context())
+                        .ok().or_else(|| self.value_hint(x, &self.program_context()))
                 {
                     if let Some((element, length)) = self.arrays.get(&target).cloned() {
                         let binder = self.fresh_prefix();
@@ -970,7 +985,7 @@ impl Elaborator {
     /// checking still establishes argument types, capabilities and effects.
     fn value_hint(&self, e:&Expr, p:&Program)->Option<Type> {
         crate::reverse_differentiation::hint(e,p).or_else(||crate::differentiation::hint(e,p)).or_else(||crate::check::infer(e,&self.local_types,p).ok())
-            .or_else(||crate::statecheck::expression_type(p,e,&self.local_types).ok())
+            .or_else(||crate::statecheck::expression_type_hint(p,e,&self.local_types).ok())
             .or_else(||if let Expr::Call(n,_) = e {
                 p.actions.iter().find(|a|&a.name==n).map(|a|a.result.clone())
             } else {None})
@@ -1920,6 +1935,7 @@ mod tests {
         let error = large_surface(2800).elaborate().unwrap_err();
         assert!(error.contains("surface elaboration budget exceeded"), "{error}");
     }
+
     #[test]
     fn name_collection_skips_literal_leaves_but_keeps_all_identifier_forms(){
         let mut args=vec![Expr::Num(0);100_001];

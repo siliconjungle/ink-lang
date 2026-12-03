@@ -1109,7 +1109,12 @@ impl Body {
                     method,
                     arguments,
                 } => {
-                    if method == "concat" {
+                    if method == "at_or" {
+                        if arguments.len()!=2{return Err("at_or requires index and fallback".into());}
+                        solver.unify(val(*receiver)?,Ty::App(0,vec![out()?]))?;
+                        solver.unify(val(arguments[0])?,Ty::Atom(Type::U32))?;
+                        solver.unify(val(arguments[1])?,out()?)?;
+                    } else if method == "concat" {
                         solver.unify(out()?, val(*receiver)?)?;
                         solver.unify(out()?, val(arguments[0])?)?;
                     } else if method == "unwrap_or" {

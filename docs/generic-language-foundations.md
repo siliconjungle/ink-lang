@@ -12,6 +12,9 @@ Pure functions now use `Int` arithmetic/conversion, checked word arithmetic,
 Option/Result maps and `ok_or`. Pure and action conditionals are lazy.
 `!condition` means Boolean negation. `~word` means word complement.
 List literals evaluate left to right; `[]` requires an expected `List<T>`.
+Equality supplies the left operand's complete checked type to contextual
+`Some`/`None` and `Ok`/`Err` constructors on the right, including nested sums.
+This preserves the existing scalar and structural equality meanings.
 
 ```ink
 fn next(x:Int)->Int { return x*x+1; }
@@ -170,6 +173,18 @@ record. `array<u32,3>([1,2,3])` checks shape during elaboration. Arrays provide
 `len()`, `values()`, `at_or(index,fallback)` and `with(index,value)`; an out-of-range
 `with` preserves the original array. Temporary owned storage cannot be an array
 element. Physical layout alternatives require ordinary database evidence.
+
+Ordinary record fields, aliases, and function/action signatures resolve before
+body methods, including forward action calls and nested projected arrays.
+The ownership check uses the completed ordinary record fields; wrapping a
+temporary owner in a record does not make it an admissible array element.
+
+Stateful list and array `at_or` evaluate the receiver, index and fallback once,
+in that order. The fallback is eager even for an in-range index. These expressions
+retain ordinary read/write/emission capabilities, transaction rollback and exact
+portable snapshots. Inferring an action result's shape grants no effect
+capabilities to a caller. See `core/tests/projected_arrays.rs`,
+`core/tests/composite_equality_context.rs` and `tests/projected_arrays.rs`.
 
 Pure unary function parameters use `fn(T)->U`. A call supplies a literal lambda
 or a named pure function. Bounded hygienic specialisation emits ordinary checked
