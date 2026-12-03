@@ -1,8 +1,9 @@
 use serde_json::{json, Value};
 use std::{fs, path::Path, process::Command};
 use verified_language::core::CheckedModule;
+fn cargo_entry()->String{std::env::var("INK_CARGO").unwrap_or_else(|_|env!("CARGO").into())}
 fn compile(root: &Path) {
-    let out = Command::new(env!("CARGO"))
+    let out = Command::new(cargo_entry())
         .args(["build", "--offline", "--quiet", "--manifest-path"])
         .arg(root.join("Cargo.toml"))
         .arg("--target-dir").arg(root.join("target"))
@@ -176,7 +177,7 @@ fn conformance_inner(
     {
         let project = root.join("gpu-module/native");
         let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("build/parity-gpu-target");
-        let out = Command::new(env!("CARGO"))
+        let out = Command::new(cargo_entry())
             .args(["build", "--offline", "--quiet", "--manifest-path"])
             .arg(project.join("Cargo.toml"))
             .arg("--target-dir")
@@ -454,7 +455,7 @@ fn conformance_inner(
     );
     if std::env::var_os("INK_TEST_WASM").is_some() || std::env::var_os("INK_TEST_WASM").is_some() {
         for dir in [&rust] {
-            let mut cmd = Command::new(env!("CARGO"));
+            let mut cmd = Command::new(cargo_entry());
             cmd.args([
                 "build",
                 "--offline",

@@ -1,0 +1,410 @@
+{
+  "schema": 1,
+  "scope": "Compiler source parse, surface elaboration, checking and serialization only. File I/O, dependency preparation, Cargo and final canonical-core roundtrip excluded from timer. No game/runtime or profitability acceptance.",
+  "host": "macOS-26.5.2-arm64-arm-64bit",
+  "architecture": "arm64",
+  "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+  "settings": {
+    "release": "standard Cargo release, no LTO override",
+    "debug": false,
+    "incremental": false,
+    "build_jobs": 2,
+    "warmups_per_case_implementation": 1,
+    "samples_per_case_implementation": 5,
+    "order": "alternating before/after within each paired sample",
+    "background": "An independent reference-controller comparison remained active; no workers paused or killed."
+  },
+  "before_core": "b49e8b9a3690811540c187af5af4dcaa446fa140",
+  "after_core": "ae423b7745a9cc683e1cee85e200130acfc08254",
+  "rows": [
+    {
+      "elapsed_ns": 267653083,
+      "result": {
+        "core_bytes": 1309462,
+        "core_sha256": "84980308bf2b2aebcab3aa5c33353aaca286de957d96f423fafb8505672fc151",
+        "functions": 700,
+        "status": "checked"
+      },
+      "scope": "source parse/elaboration/check/serialization only; file IO, roundtrip verification, Cargo and dependency preparation excluded; fixed default resource limits",
+      "source_sha256": "5b20fc2ccaa9fc861056b9535c0249724867881ed3c97b85a0096c88633fc81b",
+      "implementation": "before",
+      "input_functions": 700,
+      "sample": 0
+    },
+    {
+      "elapsed_ns": 95699500,
+      "result": {
+        "core_bytes": 1309462,
+        "core_sha256": "84980308bf2b2aebcab3aa5c33353aaca286de957d96f423fafb8505672fc151",
+        "functions": 700,
+        "status": "checked"
+      },
+      "scope": "source parse/elaboration/check/serialization only; file IO, roundtrip verification, Cargo and dependency preparation excluded; fixed default resource limits",
+      "source_sha256": "5b20fc2ccaa9fc861056b9535c0249724867881ed3c97b85a0096c88633fc81b",
+      "implementation": "after",
+      "input_functions": 700,
+      "sample": 0
+    },
+    {
+      "elapsed_ns": 96630125,
+      "result": {
+        "core_bytes": 1309462,
+        "core_sha256": "84980308bf2b2aebcab3aa5c33353aaca286de957d96f423fafb8505672fc151",
+        "functions": 700,
+        "status": "checked"
+      },
+      "scope": "source parse/elaboration/check/serialization only; file IO, roundtrip verification, Cargo and dependency preparation excluded; fixed default resource limits",
+      "source_sha256": "5b20fc2ccaa9fc861056b9535c0249724867881ed3c97b85a0096c88633fc81b",
+      "implementation": "after",
+      "input_functions": 700,
+      "sample": 1
+    },
+    {
+      "elapsed_ns": 169791250,
+      "result": {
+        "core_bytes": 1309462,
+        "core_sha256": "84980308bf2b2aebcab3aa5c33353aaca286de957d96f423fafb8505672fc151",
+        "functions": 700,
+        "status": "checked"
+      },
+      "scope": "source parse/elaboration/check/serialization only; file IO, roundtrip verification, Cargo and dependency preparation excluded; fixed default resource limits",
+      "source_sha256": "5b20fc2ccaa9fc861056b9535c0249724867881ed3c97b85a0096c88633fc81b",
+      "implementation": "before",
+      "input_functions": 700,
+      "sample": 1
+    },
+    {
+      "elapsed_ns": 166707541,
+      "result": {
+        "core_bytes": 1309462,
+        "core_sha256": "84980308bf2b2aebcab3aa5c33353aaca286de957d96f423fafb8505672fc151",
+        "functions": 700,
+        "status": "checked"
+      },
+      "scope": "source parse/elaboration/check/serialization only; file IO, roundtrip verification, Cargo and dependency preparation excluded; fixed default resource limits",
+      "source_sha256": "5b20fc2ccaa9fc861056b9535c0249724867881ed3c97b85a0096c88633fc81b",
+      "implementation": "before",
+      "input_functions": 700,
+      "sample": 2
+    },
+    {
+      "elapsed_ns": 89634209,
+      "result": {
+        "core_bytes": 1309462,
+        "core_sha256": "84980308bf2b2aebcab3aa5c33353aaca286de957d96f423fafb8505672fc151",
+        "functions": 700,
+        "status": "checked"
+      },
+      "scope": "source parse/elaboration/check/serialization only; file IO, roundtrip verification, Cargo and dependency preparation excluded; fixed default resource limits",
+      "source_sha256": "5b20fc2ccaa9fc861056b9535c0249724867881ed3c97b85a0096c88633fc81b",
+      "implementation": "after",
+      "input_functions": 700,
+      "sample": 2
+    },
+    {
+      "elapsed_ns": 89369041,
+      "result": {
+        "core_bytes": 1309462,
+        "core_sha256": "84980308bf2b2aebcab3aa5c33353aaca286de957d96f423fafb8505672fc151",
+        "functions": 700,
+        "status": "checked"
+      },
+      "scope": "source parse/elaboration/check/serialization only; file IO, roundtrip verification, Cargo and dependency preparation excluded; fixed default resource limits",
+      "source_sha256": "5b20fc2ccaa9fc861056b9535c0249724867881ed3c97b85a0096c88633fc81b",
+      "implementation": "after",
+      "input_functions": 700,
+      "sample": 3
+    },
+    {
+      "elapsed_ns": 164645458,
+      "result": {
+        "core_bytes": 1309462,
+        "core_sha256": "84980308bf2b2aebcab3aa5c33353aaca286de957d96f423fafb8505672fc151",
+        "functions": 700,
+        "status": "checked"
+      },
+      "scope": "source parse/elaboration/check/serialization only; file IO, roundtrip verification, Cargo and dependency preparation excluded; fixed default resource limits",
+      "source_sha256": "5b20fc2ccaa9fc861056b9535c0249724867881ed3c97b85a0096c88633fc81b",
+      "implementation": "before",
+      "input_functions": 700,
+      "sample": 3
+    },
+    {
+      "elapsed_ns": 158465875,
+      "result": {
+        "core_bytes": 1309462,
+        "core_sha256": "84980308bf2b2aebcab3aa5c33353aaca286de957d96f423fafb8505672fc151",
+        "functions": 700,
+        "status": "checked"
+      },
+      "scope": "source parse/elaboration/check/serialization only; file IO, roundtrip verification, Cargo and dependency preparation excluded; fixed default resource limits",
+      "source_sha256": "5b20fc2ccaa9fc861056b9535c0249724867881ed3c97b85a0096c88633fc81b",
+      "implementation": "before",
+      "input_functions": 700,
+      "sample": 4
+    },
+    {
+      "elapsed_ns": 89934833,
+      "result": {
+        "core_bytes": 1309462,
+        "core_sha256": "84980308bf2b2aebcab3aa5c33353aaca286de957d96f423fafb8505672fc151",
+        "functions": 700,
+        "status": "checked"
+      },
+      "scope": "source parse/elaboration/check/serialization only; file IO, roundtrip verification, Cargo and dependency preparation excluded; fixed default resource limits",
+      "source_sha256": "5b20fc2ccaa9fc861056b9535c0249724867881ed3c97b85a0096c88633fc81b",
+      "implementation": "after",
+      "input_functions": 700,
+      "sample": 4
+    },
+    {
+      "elapsed_ns": 330655542,
+      "result": {
+        "core_bytes": 2619556,
+        "core_sha256": "7bb9b493a96cf35604fdccce4662c3d46abaec66b54452d19c5812fd40157eac",
+        "functions": 1400,
+        "status": "checked"
+      },
+      "scope": "source parse/elaboration/check/serialization only; file IO, roundtrip verification, Cargo and dependency preparation excluded; fixed default resource limits",
+      "source_sha256": "c5f2e3d31a0df531365d3c584d92d9ebc15c4ccde3a7b1ea518b55a556712327",
+      "implementation": "before",
+      "input_functions": 1400,
+      "sample": 0
+    },
+    {
+      "elapsed_ns": 179888916,
+      "result": {
+        "core_bytes": 2619556,
+        "core_sha256": "7bb9b493a96cf35604fdccce4662c3d46abaec66b54452d19c5812fd40157eac",
+        "functions": 1400,
+        "status": "checked"
+      },
+      "scope": "source parse/elaboration/check/serialization only; file IO, roundtrip verification, Cargo and dependency preparation excluded; fixed default resource limits",
+      "source_sha256": "c5f2e3d31a0df531365d3c584d92d9ebc15c4ccde3a7b1ea518b55a556712327",
+      "implementation": "after",
+      "input_functions": 1400,
+      "sample": 0
+    },
+    {
+      "elapsed_ns": 180485458,
+      "result": {
+        "core_bytes": 2619556,
+        "core_sha256": "7bb9b493a96cf35604fdccce4662c3d46abaec66b54452d19c5812fd40157eac",
+        "functions": 1400,
+        "status": "checked"
+      },
+      "scope": "source parse/elaboration/check/serialization only; file IO, roundtrip verification, Cargo and dependency preparation excluded; fixed default resource limits",
+      "source_sha256": "c5f2e3d31a0df531365d3c584d92d9ebc15c4ccde3a7b1ea518b55a556712327",
+      "implementation": "after",
+      "input_functions": 1400,
+      "sample": 1
+    },
+    {
+      "elapsed_ns": 323766583,
+      "result": {
+        "core_bytes": 2619556,
+        "core_sha256": "7bb9b493a96cf35604fdccce4662c3d46abaec66b54452d19c5812fd40157eac",
+        "functions": 1400,
+        "status": "checked"
+      },
+      "scope": "source parse/elaboration/check/serialization only; file IO, roundtrip verification, Cargo and dependency preparation excluded; fixed default resource limits",
+      "source_sha256": "c5f2e3d31a0df531365d3c584d92d9ebc15c4ccde3a7b1ea518b55a556712327",
+      "implementation": "before",
+      "input_functions": 1400,
+      "sample": 1
+    },
+    {
+      "elapsed_ns": 331765000,
+      "result": {
+        "core_bytes": 2619556,
+        "core_sha256": "7bb9b493a96cf35604fdccce4662c3d46abaec66b54452d19c5812fd40157eac",
+        "functions": 1400,
+        "status": "checked"
+      },
+      "scope": "source parse/elaboration/check/serialization only; file IO, roundtrip verification, Cargo and dependency preparation excluded; fixed default resource limits",
+      "source_sha256": "c5f2e3d31a0df531365d3c584d92d9ebc15c4ccde3a7b1ea518b55a556712327",
+      "implementation": "before",
+      "input_functions": 1400,
+      "sample": 2
+    },
+    {
+      "elapsed_ns": 180986833,
+      "result": {
+        "core_bytes": 2619556,
+        "core_sha256": "7bb9b493a96cf35604fdccce4662c3d46abaec66b54452d19c5812fd40157eac",
+        "functions": 1400,
+        "status": "checked"
+      },
+      "scope": "source parse/elaboration/check/serialization only; file IO, roundtrip verification, Cargo and dependency preparation excluded; fixed default resource limits",
+      "source_sha256": "c5f2e3d31a0df531365d3c584d92d9ebc15c4ccde3a7b1ea518b55a556712327",
+      "implementation": "after",
+      "input_functions": 1400,
+      "sample": 2
+    },
+    {
+      "elapsed_ns": 180371584,
+      "result": {
+        "core_bytes": 2619556,
+        "core_sha256": "7bb9b493a96cf35604fdccce4662c3d46abaec66b54452d19c5812fd40157eac",
+        "functions": 1400,
+        "status": "checked"
+      },
+      "scope": "source parse/elaboration/check/serialization only; file IO, roundtrip verification, Cargo and dependency preparation excluded; fixed default resource limits",
+      "source_sha256": "c5f2e3d31a0df531365d3c584d92d9ebc15c4ccde3a7b1ea518b55a556712327",
+      "implementation": "after",
+      "input_functions": 1400,
+      "sample": 3
+    },
+    {
+      "elapsed_ns": 345771750,
+      "result": {
+        "core_bytes": 2619556,
+        "core_sha256": "7bb9b493a96cf35604fdccce4662c3d46abaec66b54452d19c5812fd40157eac",
+        "functions": 1400,
+        "status": "checked"
+      },
+      "scope": "source parse/elaboration/check/serialization only; file IO, roundtrip verification, Cargo and dependency preparation excluded; fixed default resource limits",
+      "source_sha256": "c5f2e3d31a0df531365d3c584d92d9ebc15c4ccde3a7b1ea518b55a556712327",
+      "implementation": "before",
+      "input_functions": 1400,
+      "sample": 3
+    },
+    {
+      "elapsed_ns": 331053042,
+      "result": {
+        "core_bytes": 2619556,
+        "core_sha256": "7bb9b493a96cf35604fdccce4662c3d46abaec66b54452d19c5812fd40157eac",
+        "functions": 1400,
+        "status": "checked"
+      },
+      "scope": "source parse/elaboration/check/serialization only; file IO, roundtrip verification, Cargo and dependency preparation excluded; fixed default resource limits",
+      "source_sha256": "c5f2e3d31a0df531365d3c584d92d9ebc15c4ccde3a7b1ea518b55a556712327",
+      "implementation": "before",
+      "input_functions": 1400,
+      "sample": 4
+    },
+    {
+      "elapsed_ns": 182016709,
+      "result": {
+        "core_bytes": 2619556,
+        "core_sha256": "7bb9b493a96cf35604fdccce4662c3d46abaec66b54452d19c5812fd40157eac",
+        "functions": 1400,
+        "status": "checked"
+      },
+      "scope": "source parse/elaboration/check/serialization only; file IO, roundtrip verification, Cargo and dependency preparation excluded; fixed default resource limits",
+      "source_sha256": "c5f2e3d31a0df531365d3c584d92d9ebc15c4ccde3a7b1ea518b55a556712327",
+      "implementation": "after",
+      "input_functions": 1400,
+      "sample": 4
+    }
+  ],
+  "controls": [
+    {
+      "elapsed_ns": 493198375,
+      "result": {
+        "core_bytes": 3743356,
+        "core_sha256": "569d96c41e58fe78fec00a8da7a3d7180d6516c38b9f00207e63dcb8af336068",
+        "functions": 2000,
+        "status": "checked"
+      },
+      "scope": "source parse/elaboration/check/serialization only; file IO, roundtrip verification, Cargo and dependency preparation excluded; fixed default resource limits",
+      "source_sha256": "c88b428fc874bddb9848a1fe1f57eddd6fdf070c3d74833d02e746c68dc07ffe",
+      "implementation": "before",
+      "input_functions": 2000
+    },
+    {
+      "elapsed_ns": 287745500,
+      "result": {
+        "core_bytes": 3743356,
+        "core_sha256": "569d96c41e58fe78fec00a8da7a3d7180d6516c38b9f00207e63dcb8af336068",
+        "functions": 2000,
+        "status": "checked"
+      },
+      "scope": "source parse/elaboration/check/serialization only; file IO, roundtrip verification, Cargo and dependency preparation excluded; fixed default resource limits",
+      "source_sha256": "c88b428fc874bddb9848a1fe1f57eddd6fdf070c3d74833d02e746c68dc07ffe",
+      "implementation": "after",
+      "input_functions": 2000
+    },
+    {
+      "elapsed_ns": 557510792,
+      "result": {
+        "core_bytes": 3930656,
+        "core_sha256": "33b354632f6fe2cc499dbd78ec9e35d06e9dde617813564e4c9e4e6852ce7f9c",
+        "functions": 2100,
+        "status": "checked"
+      },
+      "scope": "source parse/elaboration/check/serialization only; file IO, roundtrip verification, Cargo and dependency preparation excluded; fixed default resource limits",
+      "source_sha256": "f549a8b190307c08faf51e22fc03aa4a929e2522ed8bc27dfd95dcff43e0c698",
+      "implementation": "before",
+      "input_functions": 2100
+    },
+    {
+      "elapsed_ns": 305100417,
+      "result": {
+        "core_bytes": 3930656,
+        "core_sha256": "33b354632f6fe2cc499dbd78ec9e35d06e9dde617813564e4c9e4e6852ce7f9c",
+        "functions": 2100,
+        "status": "checked"
+      },
+      "scope": "source parse/elaboration/check/serialization only; file IO, roundtrip verification, Cargo and dependency preparation excluded; fixed default resource limits",
+      "source_sha256": "f549a8b190307c08faf51e22fc03aa4a929e2522ed8bc27dfd95dcff43e0c698",
+      "implementation": "after",
+      "input_functions": 2100
+    },
+    {
+      "elapsed_ns": 452623625,
+      "result": {
+        "error": "executable core structure size limit exceeded",
+        "status": "rejected"
+      },
+      "scope": "source parse/elaboration/check/serialization only; file IO, roundtrip verification, Cargo and dependency preparation excluded; fixed default resource limits",
+      "source_sha256": "5c15e03652e73ae0ed8db85092bcf15752997a4298c6ee4a79a9142918c13c87",
+      "implementation": "before",
+      "input_functions": 2300
+    },
+    {
+      "elapsed_ns": 160632833,
+      "result": {
+        "error": "executable core structure size limit exceeded",
+        "status": "rejected"
+      },
+      "scope": "source parse/elaboration/check/serialization only; file IO, roundtrip verification, Cargo and dependency preparation excluded; fixed default resource limits",
+      "source_sha256": "5c15e03652e73ae0ed8db85092bcf15752997a4298c6ee4a79a9142918c13c87",
+      "implementation": "after",
+      "input_functions": 2300
+    }
+  ],
+  "summary": [
+    {
+      "functions": 700,
+      "before_median_ns": 166707541,
+      "after_median_ns": 89934833,
+      "change_percent": -46.052330650117376,
+      "core_sha256": "84980308bf2b2aebcab3aa5c33353aaca286de957d96f423fafb8505672fc151"
+    },
+    {
+      "functions": 1400,
+      "before_median_ns": 331053042,
+      "after_median_ns": 180485458,
+      "change_percent": -45.481407779965366,
+      "core_sha256": "7bb9b493a96cf35604fdccce4662c3d46abaec66b54452d19c5812fd40157eac"
+    }
+  ],
+  "hashes": {
+    "before-bench": "b9f46907d6dd242ff389ece3a68cb5901e09c9076321301b1d29fa4681a9e867",
+    "after-bench": "84ad435abdf2a716bdb9c7724b0db8f1bf6e82d20d3c4df6ca1656f81cf226ca",
+    "before/Cargo.toml": "2e4a970c2399042ab18b9c68119c57413d639ef7b8f46c38bb078e67e0ec343b",
+    "before/Cargo.lock": "3e49deb3fcc816f8415d3b00845611ba96fd242c9ead0d4eed1818ed403b67de",
+    "before/main.rs": "ccce1de3978da1a90ffa398a5e53df6f4b00990075771a137bef6dc9cee28817",
+    "after/Cargo.toml": "da2d43a60ebaca48b469fecf8b64929fb35feee9c37c840a9d6d0f6c6554caf2",
+    "after/Cargo.lock": "3e49deb3fcc816f8415d3b00845611ba96fd242c9ead0d4eed1818ed403b67de",
+    "after/main.rs": "ccce1de3978da1a90ffa398a5e53df6f4b00990075771a137bef6dc9cee28817",
+    "700.ink": "5b20fc2ccaa9fc861056b9535c0249724867881ed3c97b85a0096c88633fc81b",
+    "1400.ink": "c5f2e3d31a0df531365d3c584d92d9ebc15c4ccde3a7b1ea518b55a556712327",
+    "2000.ink": "c88b428fc874bddb9848a1fe1f57eddd6fdf070c3d74833d02e746c68dc07ffe",
+    "2100.ink": "f549a8b190307c08faf51e22fc03aa4a929e2522ed8bc27dfd95dcff43e0c698",
+    "2300.ink": "5c15e03652e73ae0ed8db85092bcf15752997a4298c6ee4a79a9142918c13c87",
+    "run.py": "66cfbe43cb206232af14955f0fd73b9bb8d3d73cad9840edd939f16d45cfa732"
+  },
+  "whole_game_performance_accepted": false
+}
