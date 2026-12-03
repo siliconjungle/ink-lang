@@ -41,10 +41,20 @@ fn require_target(plan: &CheckedPlan, target: &str) -> LangResult<()> {
 }
 
 pub fn emit(plan: &CheckedPlan, target: &str, output: &Path) -> LangResult<()> {
+    emit_with_limits(plan, target, output, crate::runtime::ComputeLimits::default())
+}
+pub fn emit_with_limits(plan: &CheckedPlan, target: &str, output: &Path, limits: crate::runtime::ComputeLimits) -> LangResult<()> {
+    limits.validate()?;
+    if limits.max_grouped_scalar_float_ops.is_some() && !matches!(target, "wgpu" | "webgpu") {
+        return Err("GPU compile limits require a wgpu or webgpu target".into());
+    }
     require_target(plan, target)?;
     let physical = plan.physical().map(|p| p.plan());
     if plan.route().is_some() && plan.representation().is_some() {
-        return emit_state_route(plan, target, output);
+        return emit_state_route(plan, target, output, limits);
+    }
+    if limits.max_grouped_scalar_float_ops.is_some() && plan.representation().is_some() {
+        return Err("GPU compile limits require an assembled scalar/packed GPU host".into());
     }
     if let Some(representation) = plan.representation() {
         match target {
@@ -71,9 +81,9 @@ pub fn emit(plan: &CheckedPlan, target: &str, output: &Path) -> LangResult<()> {
             "javascript" => write(output, ink_lowering_js::lower_planned(plan)?.javascript)?,
             "wgpu" | "webgpu" => {
                 if plan.route().is_some() {
-                    crate::runtime::emit_routed_planned(plan, output)?;
+                    crate::runtime::emit_routed_planned_with_limits(plan, output, limits)?;
                 } else {
-                    crate::runtime::emit_planned(plan, output)?;
+                    crate::runtime::emit_planned_with_limits(plan, output, limits)?;
                 }
             }
             _ => return Err("unsupported compiled plan emission target".into()),
@@ -133,6 +143,13 @@ pub fn build_initialized(
     seed: &[u8],
     cargo: Option<&str>,
 ) -> LangResult<()> {
+    build_initialized_with_limits(plan, target, output, seed, cargo, crate::runtime::ComputeLimits::default())
+}
+pub fn build_initialized_with_limits(plan: &CheckedPlan, target: &str, output: &Path, seed: &[u8], cargo: Option<&str>, limits: crate::runtime::ComputeLimits) -> LangResult<()> {
+    limits.validate()?;
+    if limits.max_grouped_scalar_float_ops.is_some() && !matches!(target, "gpu" | "webgpu") {
+        return Err("GPU compile limits require an initialized webgpu target".into());
+    }
     if plan.package().steps.iter().any(|step| {
         !matches!(
             step,
@@ -179,18 +196,21 @@ pub fn build_initialized(
             }
         }
         "webgpu" => {
-            crate::runtime::emit_planned(plan, output)?;
+            crate::runtime::emit_planned_with_limits(plan, output, limits)?;
             crate::initial_state::gpu(output, seed)?;
             build_gpu_fallbacks(output, &cargo)?;
         }
         _ => return Err("unsupported initialized composed artifact target".into()),
     }
     let evidence = specialization_evidence(plan)?;
-    let binding = serde_json::json!({"target":target,"input_core_sha256":plan.original().identity()?,
+    let mut binding = serde_json::json!({"target":target,"input_core_sha256":plan.original().identity()?,
         "selected_core_sha256":plan.module().identity()?,"compiled_plan":plan.package(),"specialization":evidence,
         "initial_state":{"source_core_sha256":plan.original().identity()?,
             "snapshot_sha256":crate::initial_state::descriptor("",seed)["sha256"]},
         "trust":"Complete plan replay; literal emission, runtimes and target toolchains remain trusted"});
+    if let Some(limit)=limits.max_grouped_scalar_float_ops {
+        binding["gpu_compile_limits"]=serde_json::json!({"max_grouped_scalar_float_ops":limit});
+    }
     let path = if matches!(target, "rust" | "webgpu") {
         output.join("plan.json")
     } else {
@@ -242,7 +262,7 @@ fn build_gpu_fallbacks(bundle: &Path, cargo: &str) -> LangResult<()> {
 /// One application facade joins independent pure-entry placement and maintained
 /// transactional state. Calls inside transactions remain literal host calls;
 /// the checked route controls the public pure entry, as in the routing contract.
-fn emit_state_route(plan: &CheckedPlan, target: &str, output: &Path) -> LangResult<()> {
+fn emit_state_route(plan: &CheckedPlan, target: &str, output: &Path, limits: crate::runtime::ComputeLimits) -> LangResult<()> {
     let representation = plan
         .representation()
         .ok_or("state route needs a representation")?;
@@ -260,7 +280,7 @@ fn emit_state_route(plan: &CheckedPlan, target: &str, output: &Path) -> LangResu
         return Err("GPU state facade requires host-compatible physical choices".into());
     }
     fs::create_dir_all(output).map_err(|e| e.to_string())?;
-    crate::runtime::emit_routed_planned(plan, &output.join("route"))?;
+    crate::runtime::emit_routed_planned_with_limits(plan, &output.join("route"), limits)?;
     crate::runtime::install_usage_identity(&output.join("route"),&plan.original().identity()?)?;
     let entry = &route.package().entry;
     let javascript = ink_lowering_js::lower(plan.module())?;

@@ -48,6 +48,26 @@ pub mod runtime {
         ink_runtime::emit_selected(s, dir)?;
         install_planners(dir)
     }
+    pub fn emit_gpu_with_limits(input: &ink_core::syntax::Program, dir: &std::path::Path, limits: ComputeLimits) -> ink_core::LangResult<()> {
+        ink_runtime::emit_gpu_with_limits(input, dir, limits)?;
+        install_planners(dir)
+    }
+    pub fn emit_selected_with_limits(input: &ink_core::optimisation::CheckedSelection, dir: &std::path::Path, limits: ComputeLimits) -> ink_core::LangResult<()> {
+        ink_runtime::emit_selected_with_limits(input, dir, limits)?;
+        install_planners(dir)
+    }
+    pub fn emit_planned_with_limits(input: &ink_core::planning::CheckedPlan, dir: &std::path::Path, limits: ComputeLimits) -> ink_core::LangResult<()> {
+        ink_runtime::emit_planned_with_limits(input, dir, limits)?;
+        install_planners(dir)
+    }
+    pub fn emit_routed_planned_with_limits(input: &ink_core::planning::CheckedPlan, dir: &std::path::Path, limits: ComputeLimits) -> ink_core::LangResult<()> {
+        ink_runtime::emit_routed_planned_with_limits(input, dir, limits)?;
+        install_planners(dir)
+    }
+    pub fn emit_routed_with_limits(input: &ink_core::source_routing::CheckedRouting, dir: &std::path::Path, limits: ComputeLimits) -> ink_core::LangResult<()> {
+        ink_runtime::emit_routed_with_limits(input, dir, limits)?;
+        install_planners(dir)
+    }
     pub use ink_runtime::install_usage_identity;
     pub fn emit_planned(p: &ink_core::planning::CheckedPlan, dir: &std::path::Path) -> ink_core::LangResult<()> {
         ink_runtime::emit_planned(p, dir)?;

@@ -17,6 +17,21 @@ fn arg_value(args: &[String], flag: &str) -> LangResult<Option<String>> {
         Ok(None)
     }
 }
+fn gpu_compile_limits(args: &[String], cmd: &str) -> LangResult<verified_language::runtime::ComputeLimits> {
+    const FLAG: &str = "--gpu-max-grouped-scalar-float-ops";
+    if args.iter().filter(|arg|arg.as_str()==FLAG).count()>1 { return Err(format!("duplicate {FLAG}")); }
+    let mut limits=verified_language::runtime::ComputeLimits::default();
+    if let Some(value)=arg_value(args,FLAG)? {
+        let target=arg_value(args,"--target")?.unwrap_or_default();
+        let supported=matches!(cmd,"build"|"build-model") && matches!(target.as_str(),"gpu"|"webgpu")
+            || cmd=="compile" && arg_value(args,"--plan")?.is_some() && matches!(target.as_str(),"wgpu"|"webgpu");
+        if !supported {return Err(format!("{FLAG} requires build/build-model --target webgpu/gpu or compile --plan --target webgpu/wgpu"));}
+        if value.is_empty() || !value.bytes().all(|b|b.is_ascii_digit()) {return Err(format!("{FLAG} requires a positive integer"));}
+        limits.max_grouped_scalar_float_ops=Some(value.parse::<usize>().map_err(|_|format!("{FLAG} is out of range"))?);
+        limits.validate()?;
+    }
+    Ok(limits)
+}
 fn source(path: &str) -> LangResult<syntax::Program> {
     Ok(verified_language::modules::load(path)?.program)
 }
@@ -292,12 +307,14 @@ fn run() -> LangResult<()> {
         "--version",
         "--view",
         "--wasm-abi",
+        "--gpu-max-grouped-scalar-float-ops",
     ];
     for arg in &args {
         if arg.starts_with("--") && !OPTIONS.contains(&arg.as_str()) {
             return Err(format!("unknown option {arg}"));
         }
     }
+    let gpu_limits = gpu_compile_limits(&args,cmd)?;
     let input_receipt = args.iter().any(|arg| arg == "--input-receipt");
     if arg_value(&args, "--projection")?.is_some() && cmd != "emit-action-model" {
         return Err("--projection requires emit-action-model".into());
@@ -344,7 +361,7 @@ fn run() -> LangResult<()> {
             let package = verified_language::planning::from_bytes(&read_bounded(
                 &packet, verified_language::registry::MAX_VIEW_BYTES)?)?;
             let plan = verified_language::planning::check(&module, &package)?;
-            return verified_language::compiled_plans::emit(&plan, &target, Path::new(&output));
+            return verified_language::compiled_plans::emit_with_limits(&plan, &target, Path::new(&output), gpu_limits);
         }
         let knowledge = arg_value(&args, "--optimise")?
             .ok_or("compile requires --optimise KNOWLEDGE_DIRECTORY or --plan PACKET.json")?;
@@ -1129,7 +1146,7 @@ ink train SOURCE --objective NAME --data DATA.json [--method coordinate|relaxed]
     }
     if cmd=="build-model" {
         for arg in &args {
-            if arg.starts_with("--")&&!["--core","--restore","--target","--cargo","--contract-proofs","--termination-proofs","--freeze","--freeze-roots","--specialize-frozen","--python"].contains(&arg.as_str()){return Err(format!("unsupported build-model option {arg}; use --specialize-frozen for checked immutable-state specialization"));}
+            if arg.starts_with("--")&&!["--core","--restore","--target","--cargo","--contract-proofs","--termination-proofs","--freeze","--freeze-roots","--specialize-frozen","--python","--gpu-max-grouped-scalar-float-ops"].contains(&arg.as_str()){return Err(format!("unsupported build-model option {arg}; use --specialize-frozen for checked immutable-state specialization"));}
         }
         let trace=args.get(2).ok_or("build-model requires TRACE.json")?;
         let trace_bytes=read_bounded(trace,16_000_000)?;
@@ -1145,7 +1162,7 @@ ink train SOURCE --objective NAME --data DATA.json [--method coordinate|relaxed]
         }
         if all_trainable && frozen.is_empty(){return Err("--freeze found no trainable roots; use --freeze-roots for other prepared state".into());}
         let frozen=frozen.into_iter().collect::<Vec<_>>();
-        let result=verified_language::training::build_model_specialized(&module,&trace_bytes,initial.as_deref(),&target,Path::new(&out),arg_value(&args,"--cargo")?.as_deref(),&frozen,args.iter().any(|arg|arg=="--specialize-frozen"),arg_value(&args,"--python")?.as_deref())?;
+        let result=verified_language::training::build_model_specialized_with_limits(&module,&trace_bytes,initial.as_deref(),&target,Path::new(&out),arg_value(&args,"--cargo")?.as_deref(),&frozen,args.iter().any(|arg|arg=="--specialize-frozen"),arg_value(&args,"--python")?.as_deref(),gpu_limits)?;
         println!("{result}");return Ok(());
     }
     if cmd == "build" {
@@ -1160,6 +1177,7 @@ ink train SOURCE --objective NAME --data DATA.json [--method coordinate|relaxed]
                         "--cargo",
                         "--contract-proofs",
                         "--termination-proofs",
+                        "--gpu-max-grouped-scalar-float-ops",
                     ]
                     .contains(&arg.as_str())
                 {
@@ -1186,12 +1204,13 @@ ink train SOURCE --objective NAME --data DATA.json [--method coordinate|relaxed]
                 println!("wrote complete rust project to {out}");
                 return Ok(());
             };
-            verified_language::compiled_plans::build_initialized(
+            verified_language::compiled_plans::build_initialized_with_limits(
                 &plan,
                 &target,
                 Path::new(&out),
                 &read_bounded(&seed, 64_000_000)?,
                 arg_value(&args, "--cargo")?.as_deref(),
+                gpu_limits,
             )?;
             return Ok(());
         }
@@ -2089,11 +2108,11 @@ ink train SOURCE --objective NAME --data DATA.json [--method coordinate|relaxed]
             if target == "webgpu" || target == "gpu" {
 
                 if let Some(route) = &route {
-                    verified_language::runtime::emit_routed(route, Path::new(&out))?;
+                    verified_language::runtime::emit_routed_with_limits(route, Path::new(&out), gpu_limits)?;
                 } else if let Some(selected) = &semantic_selection {
-                    verified_language::runtime::emit_selected(selected, Path::new(&out))?;
+                    verified_language::runtime::emit_selected_with_limits(selected, Path::new(&out), gpu_limits)?;
                 } else {
-                    verified_language::runtime::emit_gpu(&p, Path::new(&out))?;
+                    verified_language::runtime::emit_gpu_with_limits(&p, Path::new(&out), gpu_limits)?;
                 }
                 if let Some(seed)=&initial {verified_language::initial_state::gpu(Path::new(&out),seed)?;}
 
@@ -2118,7 +2137,10 @@ ink train SOURCE --objective NAME --data DATA.json [--method coordinate|relaxed]
                 } else {
                     verified_language::runtime::toolchain::gpu_cpu_wasm(&Path::new(&out).join("cpu"),&Path::new(&out).join("cpu.wasm"))?;
                 }
-                let plan = serde_json::json!({"source":path,"target":target,"semantic_selection":semantic_selection.as_ref().map(|s|s.evidence()),"semantic_package":semantic_selection.as_ref().map(|s|s.package()),"checked_replacement":replacement,"checked_implementation":implementation,"applied_rule_ids":used,"database_lock":serde_json::Value::Null,"database_closure":serde_json::Value::Null,"initial_state":initial_metadata,"input_core_sha256":input_core_sha256,"selected_core_sha256":selected_core_sha256,"checked_source_route":route.as_ref().map(|r|r.package()),"source_route_equivalence":route.as_ref().and_then(|r|r.equivalence()),"trust":"GPU backend and physical routing remain trusted; see manifest.json"});
+                let mut plan = serde_json::json!({"source":path,"target":target,"semantic_selection":semantic_selection.as_ref().map(|s|s.evidence()),"semantic_package":semantic_selection.as_ref().map(|s|s.package()),"checked_replacement":replacement,"checked_implementation":implementation,"applied_rule_ids":used,"database_lock":serde_json::Value::Null,"database_closure":serde_json::Value::Null,"initial_state":initial_metadata,"input_core_sha256":input_core_sha256,"selected_core_sha256":selected_core_sha256,"checked_source_route":route.as_ref().map(|r|r.package()),"source_route_equivalence":route.as_ref().and_then(|r|r.equivalence()),"trust":"GPU backend and physical routing remain trusted; see manifest.json"});
+                if let Some(limit)=gpu_limits.max_grouped_scalar_float_ops {
+                    plan["gpu_compile_limits"]=serde_json::json!({"max_grouped_scalar_float_ops":limit});
+                }
                 write(
                     &format!("{out}/plan.json"),
                     &serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?,

@@ -218,6 +218,17 @@ pub fn build_model_specialized(
     specialize: bool,
     python: Option<&str>,
 ) -> LangResult<Value> {
+    build_model_specialized_with_limits(module, trace_bytes, initial, target, destination, cargo, frozen, specialize, python, crate::runtime::ComputeLimits::default())
+}
+pub fn build_model_specialized_with_limits(
+    module: &CheckedModule, trace_bytes: &[u8], initial: Option<&[u8]>, target: &str,
+    destination: &Path, cargo: Option<&str>, frozen: &[String], specialize: bool,
+    python: Option<&str>, limits: crate::runtime::ComputeLimits,
+) -> LangResult<Value> {
+    limits.validate()?;
+    if limits.max_grouped_scalar_float_ops.is_some() && !matches!(target, "webgpu" | "gpu") {
+        return Err("GPU compile limits require a webgpu trained artifact".into());
+    }
     if specialize && frozen.is_empty() {
         return Err("--specialize-frozen requires explicitly frozen roots".into());
     }
@@ -370,6 +381,9 @@ pub fn build_model_specialized(
             })
             .arg(staging.0.join("selection.json"));
     }
+    if let Some(limit)=limits.max_grouped_scalar_float_ops {
+        command.arg("--gpu-max-grouped-scalar-float-ops").arg(limit.to_string());
+    }
     command.env(
         "INK_COMPILED_TARGET_DIR",
         parent.join(".ink-compiled-cache"),
@@ -427,6 +441,8 @@ pub fn build_model_specialized(
     {
         return Err("compiled trained artifact binding mismatch".into());
     }
+    let expected_limits=limits.max_grouped_scalar_float_ops.map(|limit|json!({"max_grouped_scalar_float_ops":limit})).unwrap_or(Value::Null);
+    if plan["gpu_compile_limits"]!=expected_limits {return Err("compiled GPU capacity binding mismatch".into());}
     let mut changed_plan = false;
     if plan.get("source").is_some() {
         plan["source"] = json!(source_file);
@@ -456,6 +472,8 @@ pub fn build_model_specialized(
     files(&staging.0, &staging.0, &mut inventory)?;
     let manifest = json!({"schema":1,"semantics":"ink-trained-artifact-v1","mode":mode,"target":target,"entry":entry,"source_core_sha256":module.identity()?,"compiled_core_sha256":compiled_module.identity()?,"startup_snapshot_sha256":startup_sha256,"restriction":restricted.as_ref().map(|r|&r.receipt),"compiler_sha256":hash(&compiler)?,"training":trained.receipt,"files":inventory,"scope":"Captured checked source, explicit trace, complete optimizer/application state and compiled startup factory. An explicit restriction withdraws selected mutable degrees of freedom; retained capabilities remain available. No convergence, approximation or compiler-correctness proof."});
     let mut manifest = manifest;
+    if !expected_limits.is_null() {manifest["gpu_compile_limits"]=expected_limits;}
+
     if let Some(selection) = &selection {
         manifest["selected_core_sha256"] = json!(selected_identity);
         manifest["specialization"] = selection.evidence()?;
@@ -607,6 +625,13 @@ pub fn verify_model(directory: &Path, replay: bool) -> LangResult<Value> {
         || plan["initial_state"]["snapshot_sha256"] != startup_sha256
     {
         return Err("compiled initial state binding mismatch".into());
+    }
+    if manifest["gpu_compile_limits"]!=plan["gpu_compile_limits"] {return Err("trained GPU capacity binding mismatch".into());}
+    if let Some(limits)=manifest.get("gpu_compile_limits") {
+        if manifest["target"]!="webgpu" || limits.as_object().is_none_or(|object|object.len()!=1)
+            || limits["max_grouped_scalar_float_ops"].as_u64().is_none_or(|n|n==0) {
+            return Err("invalid trained GPU capacity descriptor".into());
+        }
     }
     if let Some(selection) = &selection {
         selection.check_emission(&plan, selection_bytes.as_ref().unwrap())?;

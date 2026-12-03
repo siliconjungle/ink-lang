@@ -237,6 +237,10 @@ jobs:
       run: |
         node --test runtime/tests/*.mjs
         node lowerings/gpu/tests/device_graph.mjs
+    - name: Explicit GPU compiler capacity and standalone runtime
+      run: |
+        cargo test --locked --manifest-path runtime/Cargo.toml
+        cargo test --locked --test compute_capacity
     - name: Independent core and source-bound value admission
       run: |
         python3 - <<'PYCORE'
@@ -1365,7 +1369,7 @@ jobs:
         node bench/gpu/replay-source-history-browser.mjs "$(command -v google-chrome)" build/frozen-composition-128-parity build/frozen-composition-128-browser.json
         composed_artifact=$(python3 -c 'import json;print(json.load(open("build/trained-build-validation/composed-browser-artifact.json"))["artifact"])')
         node bench/gpu/replay-source-history-browser.mjs "$(command -v google-chrome)" build/frozen-composition-128-parity build/composed-artifact-browser.json --initialized "$composed_artifact"
-        target/debug/ink build-model examples/frozen-program.ink examples/frozen-program-512-training.json --freeze-roots Structure --specialize-frozen --target webgpu -o build/composed-512-artifact
+        target/debug/ink build-model examples/frozen-program.ink examples/frozen-program-512-training.json --freeze-roots Structure --specialize-frozen --target webgpu --gpu-max-grouped-scalar-float-ops 64 -o build/composed-512-artifact
         target/debug/ink verify-model build/composed-512-artifact --replay
         DEBUG=pw:browser node bench/gpu/replay-source-history-browser.mjs "$(command -v google-chrome)" build/frozen-composition-512-parity build/composed-512-artifact-browser.json --initialized build/composed-512-artifact
         python3 bench/frozen-composition/prepare-prefix-history.py --ink target/debug/ink --artifact "$composed_artifact" --history build/frozen-composition-128-parity --prefix-operations 64 -o build/shared-model-prefix-history
