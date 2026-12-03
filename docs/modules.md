@@ -21,7 +21,8 @@ implicit catalogue update occurs. Every top-level declaration is accessible
 through the import namespace, including types, functions, queries, changes,
 state roots, keeps and events. The root module's names remain its public host
 entry points; imported implementation names are linked internally. There are
-no private declarations, package manager, dynamic imports or import cycles yet.
+no package manager, dynamic imports or import cycles yet. A `private state`
+declaration is inaccessible through an import namespace.
 
 Qualified types, record constructors and effects use the same namespace syntax
 as function calls. Record fields and locally shadowed values retain their own
@@ -41,6 +42,15 @@ Imported declarations use bounded deterministic names derived from their declare
 module and declaration identities. Alias changes and relocating identical module files do not
 change the linked program identity; changing a module declaration can change
 persistent type/state identities. Schema evolution is outside the current scope.
+
+A change can assign an imported value state directly when it declares that root
+in `writes`, for example `stock.Current = next;` in a change with
+`writes(stock.Current)`. The parser recognizes the explicit write root before
+linking; normal checking still requires a real value state of the right type
+and the declared effects. Table roots use table operations. An imported write
+participates in the same transaction, keep invalidation, events and portable
+checkpoint as local writes; returning `Err` rolls all of them back. Importing
+the same file through two aliases shares one state declaration.
 
 `stdlib/words.ink` contains min/max for u32/u64 and u32 clamp. Clamp evaluates
 `min(max(value, low), high)`; callers should supply `low <= high` when that is

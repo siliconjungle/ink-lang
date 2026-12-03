@@ -189,6 +189,62 @@ fn imports_types_state_events_and_standard_helpers_lower_identically() {
     );
 }
 #[test]
+fn imported_value_assignments_share_state_and_rollback_across_all_targets() {
+    let dir=Path::new("build/module-value-assignment");
+    fs::create_dir_all(dir).unwrap();
+    fs::write(dir.join("library.ink"),r#"module shared.counter;
+        state Counter:u32=3;
+        keep Twice:u32=Counter+Counter;
+        event changed:u32;
+    "#).unwrap();
+    let source=r#"module composed;
+        import "library.ink" as lib;
+        import "library.ink" as same;
+        state Own:u32=0;
+        change update(value:u32,reject:Bool)->Result<u32,String>
+            reads(lib.Counter,lib.Twice,Own) writes(lib.Counter,Own) emits(lib.changed) {
+            lib.Counter=value;
+            Own=value+1;
+            emit lib.changed(lib.Counter);
+            return choose(reject,Err("declined"),Ok(lib.Twice+Own));
+        }
+        query inspect()->List<u32> reads(lib.Counter,same.Twice,Own){return [lib.Counter,same.Twice,Own];}
+        fn increment(xs:List<u32>)->List<u32>{return xs.map(fn(x)=>x+1);}
+    "#;
+    fs::write(dir.join("main.ink"),source).unwrap();
+    let loaded=modules::load(dir.join("main.ink")).unwrap();
+    assert_eq!(loaded.files.len(),2);
+    assert_eq!(loaded.program.states.len(),2);
+    let mut state=Runtime::new(loaded.program.clone()).unwrap();
+    let steps=vec![json!({"call":"inspect","args":[]}),
+        json!({"call":"update","args":[7,false]}),json!({"call":"inspect","args":[]}),
+        json!({"call":"update","args":[10,true]}),json!({"call":"inspect","args":[]}),
+        json!({"pure":"increment","args":[[0,u32::MAX,17]],"expect_gpu":true})];
+    let mut expected=vec![];
+    for step in &steps {
+        let reply=if step.get("pure").is_some(){json!({"value":[1,0,18]})}
+            else{json!({"outcome":state.invoke_json(step["call"].as_str().unwrap(),&step["args"]).unwrap().json()})};
+        expected.push(json!({"reply":reply,"snapshot":state.checkpoint_portable().unwrap()}));
+    }
+    assert_eq!(expected[2]["reply"]["outcome"]["result"],json!([7,14,8]));
+    assert_eq!(expected[2]["snapshot"],expected[3]["snapshot"]);
+    assert_eq!(expected[2]["snapshot"],expected[4]["snapshot"]);
+    parity::conformance("module-value-assignment-parity",loaded.program,source,steps,expected);
+
+    for invalid in [
+        r#"module bad;import "library.ink" as lib;change put()->u32{lib.Counter=1;return 1;}"#,
+        r#"module bad;import "library.ink" as lib;fn put()->u32{lib.Counter=1;return 1;}"#,
+        r#"module bad;import "library.ink" as lib;change put()->u32 writes(lib.Counter){lib.Counter=true;return 1;}"#,
+    ] {
+        fs::write(dir.join("bad.ink"),invalid).unwrap();
+        assert!(modules::load(dir.join("bad.ink")).and_then(|m|CheckedModule::from_source(m.program)).is_err());
+    }
+    fs::write(dir.join("private.ink"),"module private_counter;private state Counter:u32=0;").unwrap();
+    fs::write(dir.join("bad.ink"),r#"module bad;import "private.ink" as lib;change put()->u32 writes(lib.Counter){lib.Counter=1;return 1;}"#).unwrap();
+    assert!(modules::load(dir.join("bad.ink")).err().unwrap().contains("private state"));
+}
+
+#[test]
 fn linking_preserves_fields_and_shadowed_local_values() {
     let dir = Path::new("build/module-shadowing");
     fs::create_dir_all(dir).unwrap();

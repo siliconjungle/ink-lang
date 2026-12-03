@@ -213,7 +213,7 @@ impl SurfaceProgram {
         e.templates.states=p.states.clone(); e.templates.keeps=p.keeps.clone();
         e.context.get_mut().take();
         for f in &mut p.functions {
-            e.function(f, &env, 0)?;
+            e.function_body(f, &env, 0)?;
             if let Some(measure)=p.termination.measures.get_mut(&f.name) {
                 e.measure(measure,f,&env,0)?;
             }
@@ -288,7 +288,7 @@ impl SurfaceProgram {
             let (index, mut function, bindings, base, args) =
                 e.pending_functions[next_instance].clone();
             next_instance += 1;
-            e.function(&mut function, &bindings, 0)?;
+            e.function_body(&mut function, &bindings, 0)?;
             let instance = function.name.clone();
             if let Some(mut measure)=e.templates.termination.measures.get(&base).cloned() {
                 e.measure(&mut measure,&function,&bindings,0)?;
@@ -552,7 +552,11 @@ impl Elaborator {
         let result=self.expr(e,env,depth+1);
         self.locals=outer;self.local_types=types;result
     }
-    fn function(
+    // Both ordinary functions and reserved generic instances have already
+    // published concrete signatures before body traversal. Re-resolving those
+    // signatures repeats bounded work and can reinterpret a concrete nominal
+    // name in the template environment.
+    fn function_body(
         &mut self,
         f: &mut Function,
         env: &BTreeMap<String, Type>,
@@ -562,10 +566,6 @@ impl Elaborator {
             &mut self.locals,
             f.params.iter().map(|(n, _)| n.clone()).collect(),
         );
-        for (_, t) in &mut f.params {
-            *t = self.ty(t, env, depth + 1)?;
-        }
-        f.result = self.ty(&f.result, env, depth + 1)?;
         let outer_types =
             std::mem::replace(&mut self.local_types, f.params.iter().cloned().collect());
         let result = self.expr(&mut f.body, env, depth + 1);
@@ -1860,7 +1860,12 @@ mod tests {
 
     #[test]
     fn elaborating_types_still_spends_a_bounded_budget() {
-        let error = large_surface(1400).elaborate().unwrap_err();
+        // The former 1,400-function input fits now that signatures are resolved
+        // once. Keep that complete input, and exhaust the unchanged 200,000
+        // work budget with additional distinct signatures.
+        let module=CheckedModule::from_source(large_surface(1400).elaborate().unwrap()).unwrap();
+        assert_eq!(module.program().functions.len(),1400);
+        let error = large_surface(2800).elaborate().unwrap_err();
         assert!(error.contains("surface elaboration budget exceeded"), "{error}");
     }
 }

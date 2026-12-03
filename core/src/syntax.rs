@@ -992,7 +992,15 @@ impl Parser {
                     *c = rename_expression(c, &names);
                     *e = rename_expression(e, &names);
                 }
-                let statements = self.block()?;
+                // A linked module's state declarations need not be in this
+                // source file. Explicit write roots identify assignment syntax;
+                // the assembled program still checks their existence, types
+                // and effects. Keep this recognition local to the action.
+                let outer_state_names = self.state_names.clone();
+                self.state_names.extend(writes.iter().cloned());
+                let statements = self.block();
+                self.state_names = outer_state_names;
+                let statements = statements?;
                 // Ordinary action blocks already have executable scope/return
                 // semantics. Rewriting their branches changes authenticated IR.
                 // Only mutable assignments need the surface continuation pass.
