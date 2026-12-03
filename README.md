@@ -325,3 +325,5 @@ the planner's frontier using the complete checked program structure and captured
 typed model context. Its example trains a source model with Adam. All proposed
 edges still need proof replay; measured selection remains separate. This is
 programmable exploration, with further search and performance work remaining.
+
+Large record updates can use bounded shared construction when ordinary JavaScript emission exceeds its work budget. See [JavaScript record construction](docs/javascript-record-construction.md) for the preserved semantics, limits and validation scope.
