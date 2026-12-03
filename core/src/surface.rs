@@ -55,6 +55,7 @@ impl SurfaceProgram {
         // also covers source-law tools that construct a surface program directly.
         crate::contracts::collections::resolve(&mut self.program)?;
         let occupied = surface_names(&self.program)?;
+        let reserved_fresh = occupied.iter().filter_map(|name| fresh_serial(name)).collect();
         let wide_arithmetic=crate::float64::needed(&self.program)
             || self.aliases.values().any(crate::float64::type_needed)
             || self.applications.values().any(|(_,ts)|ts.iter().any(crate::float64::type_needed))
@@ -80,6 +81,7 @@ impl SurfaceProgram {
             constant_parameters: self.constant_parameters,
             arrays: BTreeMap::new(),
             occupied,
+            reserved_fresh,
             abstract_records: self.abstract_records,
             access_origins: self.access_origins,
             in_action: false,
@@ -342,6 +344,22 @@ impl SurfaceProgram {
     }
 }
 
+struct PreparedRecord {
+    name: String,
+    fields: Vec<(String, Expr)>,
+    projection_depth: usize,
+    unused_prefixes: usize,
+}
+
+// A source name reserves a prefix only when it is that exact canonical
+// decimal serial or a member of its underscore-delimited private namespace.
+fn fresh_serial(name: &str) -> Option<usize> {
+    let suffix = name.strip_prefix("__ink_surface_")?;
+    let digits = suffix.split('_').next()?;
+    let serial = digits.parse::<usize>().ok()?;
+    (digits == serial.to_string()).then_some(serial)
+}
+
 struct Elaborator {
     wide_arithmetic: bool,
     templates: Program,
@@ -355,7 +373,7 @@ struct Elaborator {
     // Private construction continuations for record-spread projections. Source
     // operands still elaborate in ordinary lexical order; these entries never
     // enter executable core or grant checking/rewrite authority.
-    prepared_records: BTreeMap<String,(String,Vec<(String,Expr)>)>,
+    prepared_records: BTreeMap<String,PreparedRecord>,
     locals: BTreeSet<String>,
     callback_types: BTreeMap<String, (Type, Type)>,
     local_types: BTreeMap<String, Type>,
@@ -366,6 +384,7 @@ struct Elaborator {
     constant_parameters: BTreeMap<String, BTreeSet<String>>,
     arrays: BTreeMap<String, (Type, u32)>,
     occupied: BTreeSet<String>,
+    reserved_fresh: BTreeSet<usize>,
     abstract_records: BTreeMap<String, String>,
     access_origins: BTreeMap<String, String>,
     in_action: bool,
@@ -374,6 +393,20 @@ struct Elaborator {
     context: std::cell::RefCell<Option<std::rc::Rc<Program>>>,
 }
 impl Elaborator {
+    // These prefixes belonged to synthetic projections that no longer need
+    // an expression walk. Advance their historical naming sequence in one
+    // bounded range pass, without allocating unused strings/names. Generated
+    // prefixes are monotonically allocated; only original source names can
+    // reserve a future serial. Ordinary fresh_prefix still checks occupancy.
+    fn skip_fresh_prefixes(&mut self, count: usize) -> LangResult<()> {
+        let mut end = self.fresh.checked_add(count).ok_or("surface fresh-name overflow")?;
+        for serial in self.reserved_fresh.range(self.fresh..) {
+            if *serial >= end { break; }
+            end = end.checked_add(1).ok_or("surface fresh-name overflow")?;
+        }
+        self.fresh = end;
+        Ok(())
+    }
     fn fresh_prefix(&mut self) -> String {
         loop {
             let prefix = format!("__ink_surface_{}", self.fresh);
@@ -613,26 +646,17 @@ impl Elaborator {
                 *e = Expr::Num(constant(&env[n]).unwrap() as u64);
             }
             Expr::Call(n, args) => {
-                if let Some((name,fields))=self.prepared_records.remove(n) {
+                if let Some(prepared)=self.prepared_records.remove(n) {
                     if !args.is_empty(){return Err("record construction continuation arguments".into());}
-                    let Type::Named(target)=self.ty(&Type::Named(name),env,depth+1)? else {
-                        return Err("record constructor requires a record type".into());
-                    };
-                    for (_,value) in &fields {
-                        // Each projection is constructed once. Retain the
-                        // former tree's deepest nesting check and fresh-name
-                        // sequence without revisiting its already bound base.
-                        match value {
-                            Expr::Var(local) if self.locals.contains(local) && !env.contains_key(local)=>{
-                                self.step(depth+1)?;self.fresh_prefix();
-                            }
-                            Expr::Field(base,_) if matches!(base.as_ref(),Expr::Var(local) if self.locals.contains(local) && !env.contains_key(local))=>{
-                                self.step(depth+2)?;self.fresh_prefix();self.fresh_prefix();
-                            }
-                            _=>return Err("record construction continuation scope".into()),
-                        }
+                    // The constructor below established every projection's
+                    // scope and concrete type before installing this private,
+                    // unforgeable continuation under its hygienic lets. Reuse
+                    // that result, retaining the old deepest nesting bound.
+                    if depth + prepared.projection_depth > 64 {
+                        return Err(format!("surface elaboration budget exceeded (depth {}, remaining work {}, instances {})",depth+prepared.projection_depth,self.work,self.instances.len()));
                     }
-                    *e=Expr::Record(target,fields);
+                    self.skip_fresh_prefixes(prepared.unused_prefixes)?;
+                    *e=Expr::Record(prepared.name,prepared.fields);
                     return Ok(());
                 }
                 if self.matches.contains_key(n) {
@@ -738,20 +762,21 @@ impl Elaborator {
                         };
                         (field, value)
                     }).collect::<Vec<_>>();
-                    let direct=fields.iter().all(|(_,value)|{
-                        let local=match value {
-                            Expr::Var(local)=>Some(local),
-                            Expr::Field(base,_)=>if let Expr::Var(local)=base.as_ref(){Some(local)}else{None},
-                            _=>None,
+                    let direct=fields.iter().try_fold((0_usize,0_usize),|(deepest,prefixes),(_,value)|{
+                        let (local,depth)=match value {
+                            Expr::Var(local)=>(local,1),
+                            Expr::Field(base,_)=>if let Expr::Var(local)=base.as_ref(){(local,2)}else{return None},
+                            _=>return None,
                         };
-                        local.is_some_and(|local|!env.contains_key(local) &&
+                        (!env.contains_key(local) &&
                             (self.locals.contains(local)||bindings.iter().any(|(name,_,_)|name==local)))
+                            .then_some((deepest.max(depth),prefixes+depth))
                     });
-                    let mut body=if direct {
+                    let mut body=if let Some((projection_depth,unused_prefixes))=direct {
                         // The spread prefix is already hygienic against every
                         // source name, including names with this suffix.
                         let marker=format!("{prefix}_record");
-                        self.prepared_records.insert(marker.clone(),(n.clone(),fields));
+                        self.prepared_records.insert(marker.clone(),PreparedRecord{name:n.clone(),fields,projection_depth,unused_prefixes});
                         Expr::Call(marker,vec![])
                     }else{Expr::Record(n.clone(),fields)};
                     // Evaluate the base once, then overrides in written order.

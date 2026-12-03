@@ -89,11 +89,22 @@ optimisation authority is introduced.
 
 The frontend constructs the generated projections once, while source bases and
 overrides still pass through ordinary lexical elaboration. Private construction
-continuations disappear before core admission. Generated names, field order,
+continuations retain the concrete field/scope summary established at construction
+and disappear before core admission. They reuse that summary instead of walking
+already constructed projections again. Unused synthetic names advance through
+the original reserved namespaces without allocating strings. Generated names, field order,
 ownership checks and the deepest generated nesting remain unchanged; the
 200,000-step elaboration and independent source/core bounds are retained. This
 is compiler construction machinery, not a program rewrite, layout choice or
 profitability decision.
+
+The complete `record_preparation` CPU comparison covers reserved-name collisions,
+raw F32 values, ordered action operands/events, affine record fields and rollback,
+including 64 calls and portable restores on reference, native, JavaScript and
+Rust Wasm. Deep construction still rejects at the existing nesting bound, and
+the 2,300-function wide-record control still rejects at the final core structure
+bound. Passing compiler checks or preserving earlier emitted game bytes does
+not establish whole-application behavior or performance.
 
 Executable callbacks accept `fn(a,b)=>a+b` and signatures `fn(T,T)->T`, as do
 external laws. They elaborate to existing curried lambdas. Callback templates
