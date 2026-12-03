@@ -247,7 +247,7 @@ fn resident_collection_lengths_survive_feedback() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("build/lowering-residency");
     verified_language::runtime::emit_gpu(&p, &root).unwrap();
     let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("build/parity-residency-target");
-    let out = Command::new(env!("CARGO"))
+    let out = Command::new(std::env::var("INK_CARGO").unwrap_or_else(|_| env!("CARGO").into()))
         .args(["build", "--offline", "--quiet", "--manifest-path"])
         .arg(root.join("native/Cargo.toml"))
         .arg("--target-dir")
@@ -293,8 +293,9 @@ fn resident_collection_lengths_survive_feedback() {
             v["counters"]["readback_bytes"],
             4 * (want.as_array().unwrap().len() + 1)
         );
-        // Three iterations of seven filter, five scan and 29 radix-sort passes.
-        assert_eq!(v["counters"]["dispatches"], 123);
+        // Each iteration has flags + three filter scans + scatter (five),
+        // five prefix-scan passes and 29 radix-sort passes.
+        assert_eq!(v["counters"]["dispatches"], 3 * (5 + 5 + 29));
         assert_eq!(
             v["counters"]["resident_copy_bytes"],
             16 * (xs.as_array().unwrap().len() + 1)
