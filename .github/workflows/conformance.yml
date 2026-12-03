@@ -216,8 +216,6 @@ jobs:
         python3 - <<'PYTHON'
         from pathlib import Path
         Path('build/host-deps/src/main.rs').write_text('fn main() {}\n')
-        with Path('build/host-deps/Cargo.toml').open('a') as f:
-            f.write('\n[workspace]\n')
         PYTHON
         cargo fetch --locked --manifest-path build/host-deps/Cargo.toml
     - name: Reuse checked dependency builds
@@ -423,8 +421,6 @@ jobs:
         python3 - <<'PYTHON'
         from pathlib import Path
         Path('build/host-deps/src/main.rs').write_text('fn main() {}\n')
-        with Path('build/host-deps/Cargo.toml').open('a') as f:
-            f.write('\n[workspace]\n')
         PYTHON
         cargo fetch --locked --manifest-path build/host-deps/Cargo.toml
     - name: Reuse checked dependency builds
@@ -615,8 +611,6 @@ jobs:
         python3 - <<'PYTHON'
         from pathlib import Path
         Path('build/host-deps/src/main.rs').write_text('fn main() {}\n')
-        with Path('build/host-deps/Cargo.toml').open('a') as f:
-            f.write('\n[workspace]\n')
         PYTHON
         cargo fetch --locked --manifest-path build/host-deps/Cargo.toml
     - name: Reuse checked dependency builds
@@ -769,8 +763,6 @@ jobs:
         python3 - <<'PYTHON'
         from pathlib import Path
         Path('build/host-deps/src/main.rs').write_text('fn main() {}\n')
-        with Path('build/host-deps/Cargo.toml').open('a') as f:
-            f.write('\n[workspace]\n')
         PYTHON
         cargo fetch --locked --manifest-path build/host-deps/Cargo.toml
     - name: Reuse checked dependency builds
@@ -929,8 +921,6 @@ jobs:
         python3 - <<'PYTHON'
         from pathlib import Path
         Path('build/host-deps/src/main.rs').write_text('fn main() {}\n')
-        with Path('build/host-deps/Cargo.toml').open('a') as f:
-            f.write('\n[workspace]\n')
         PYTHON
         cargo fetch --locked --manifest-path build/host-deps/Cargo.toml
     - name: Reuse checked dependency builds
@@ -1084,8 +1074,6 @@ jobs:
         python3 - <<'PY'
         from pathlib import Path
         Path('build/host-deps/src/main.rs').write_text('fn main() {}\n')
-        with Path('build/host-deps/Cargo.toml').open('a') as f:
-            f.write('\n[workspace]\n')
         PY
         cargo fetch --locked --manifest-path build/host-deps/Cargo.toml
     - name: Reauthor current source fixtures through normal proof admission
@@ -1184,8 +1172,6 @@ jobs:
         python3 - <<'PY'
         from pathlib import Path
         Path('build/gpu-deps/src/main.rs').write_text('fn main() {}\n')
-        with Path('build/gpu-deps/Cargo.toml').open('a') as f:
-            f.write('\n[workspace]\n')
         PY
         cargo fetch --locked --manifest-path build/gpu-deps/Cargo.toml
     - uses: actions/setup-python@v5
@@ -1330,8 +1316,6 @@ jobs:
         python3 - <<'PY'
         from pathlib import Path
         Path('build/gpu-deps/src/main.rs').write_text('fn main() {}\n')
-        with Path('build/gpu-deps/Cargo.toml').open('a') as f:
-            f.write('\n[workspace]\n')
         PY
         cargo fetch --locked --manifest-path build/gpu-deps/Cargo.toml
     - uses: actions/setup-python@v5
