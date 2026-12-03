@@ -21,9 +21,10 @@ async function fixture(fn,{workerFailure=false,gpuFailure=false,plannerSelection
  await writeFile(join(dir,'ink-device.mjs'),`export const dispatchCount=p=>p.steps.length;export const createDevice=()=>({close(){},prepare(){},async run(p){globalThis.placementTrace.gpu++;if(globalThis.placementGpuFailure)throw Error('device lost');const vals=[];for(const s of p.steps){const args=s.args.map(a=>a.kind==='step'?vals[a.index]:Array.from(p.constants[a.index].words));vals.push(globalThis.placementOps[s.f.name](...args));}return {values:Object.fromEntries(p.outputs.map(id=>[id,vals[p.ids.get(id)]])),counters:{upload_bytes:p.constants.reduce((n,c)=>n+c.words.byteLength,0),readback_bytes:p.outputs.reduce((n,id)=>{const v=vals[p.ids.get(id)];return n+4*(Array.isArray(v)?v.length:1)},0),dispatches:p.steps.length}}}});`);
  globalThis.placementTrace=trace;globalThis.placementOps=operations;globalThis.placementGpuFailure=gpuFailure;
  Object.defineProperty(globalThis,'navigator',{configurable:true,value:{gpu:{}}});
- const manifest={schema:2,core_sha256:'compiled',cpu_rust_sha256:'cpu',javascript_sha256:'js',shaders:{map:'hash'},functions};
+ const manifest={schema:2,core_sha256:'compiled',cpu_rust_sha256:'cpu',javascript_sha256:'js',gpu_implementation_sha256:'a'.repeat(64),shaders:{map:'hash'},functions};
  globalThis.fetch=async url=>String(url).endsWith('manifest.json')?{json:async()=>manifest}:{arrayBuffer:async()=>new ArrayBuffer(0)};
- WebAssembly.instantiate=async()=>{
+ WebAssembly.instantiate=async(...args)=>{
+  if(args[0]?.byteLength)return old.instantiate(...args);
   const memory=new WebAssembly.Memory({initial:1});let top=64;
   const cpu={memory,ink_compute_reset(){new Uint32Array(memory.buffer).fill(0xdeadbeef);top=64},ink_alloc(n){const p=top;top+=Math.max(1,n)*4;return p},ink_compute_call(index,ptrs,lengths,hp,hc){
    trace.cpu++;const view=new DataView(memory.buffer),ptr=view.getUint32(ptrs,true),count=view.getUint32(lengths,true),input=Array.from(new Uint32Array(memory.buffer,ptr,count));

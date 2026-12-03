@@ -327,3 +327,5 @@ edges still need proof replay; measured selection remains separate. This is
 programmable exploration, with further search and performance work remaining.
 
 Large record updates can use bounded shared construction when ordinary JavaScript emission exceeds its work budget. See [JavaScript record construction](docs/javascript-record-construction.md) for the preserved semantics, limits and validation scope.
+
+GPU execution prices now bind actual shader code and the complete physical manifest, including graph, layout and dispatch metadata. See [physical GPU measurement identities](docs/gpu-price-identity.md) for scope versions, baseline behavior and validation limits.
