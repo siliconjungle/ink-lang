@@ -274,6 +274,13 @@ impl Runtime {
                 arguments,
             } => {
                 let receiver = self.typed_expr(body, *receiver, slots)?;
+                if method == "at_or" {
+                    let Value::List(values)=receiver else{return Err("at_or list receiver".into());};
+                    let Value::U32(index)=self.typed_expr(body,arguments[0],slots)? else{return Err("at_or u32 index".into());};
+                    // The fallback is eager even when the index is present.
+                    let fallback=self.typed_expr(body,arguments[1],slots)?;
+                    return Ok(values.get(index as usize).cloned().unwrap_or(fallback));
+                }
                 if method == "concat" {
                     let Value::List(mut left) = receiver else { return Err("concat list receiver".into()); };
                     let Value::List(right) = self.typed_expr(body, arguments[0], slots)? else { return Err("concat list argument".into()); };

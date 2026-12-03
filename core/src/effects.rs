@@ -635,7 +635,7 @@ impl Checker<'_> {
                 arguments,
             } => {
                 let a = self.expr(body, *receiver, depth + 1)?;
-                if method == "ok_or" || method == "unwrap_or" || method == "concat" {
+                if method == "ok_or" || method == "unwrap_or" || method == "concat" || method == "at_or" {
                     // Value arguments are eager, including Some fallbacks and list concatenation.
                     let b = self.arguments(body, arguments, depth)?;
                     let s = self.then(a, b)?;

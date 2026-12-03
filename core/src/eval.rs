@@ -982,6 +982,15 @@ fn evaluate_binary(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> Lang
                 Some(ty.clone())
             } else {
                 crate::check::hint(a, types, p).or_else(|| crate::check::hint(b, types, p))
+                    .or_else(|| {
+                        // Numeric hints deliberately exclude composite values.
+                        // Checked equality still needs its left operand's type
+                        // to evaluate contextual Some/None/Ok/Err constructors
+                        // on the right. This infers types, never operand values.
+                        if op == "==" || op == "!=" {
+                            crate::check::infer(a, types, p).ok()
+                        } else { None }
+                    })
             };
             let av = expr(a, env, types, p, fuel, operand_ty.as_ref(), depth)?;
             if op == "&&" && av == Value::Bool(false) {

@@ -743,6 +743,13 @@ impl Context<'_> {
                         _ => T::Unit,
                     });
                 }
+                if n == "at_or" {
+                    let T::List(inner)=&t else{return Err("at_or requires a list".into());};
+                    if args.len()!=2{return Err("at_or expects index and fallback".into());}
+                    self.expected(&args[0],&T::U32,env,facts)?;
+                    self.expected(&args[1],inner,env,facts)?;
+                    return Ok(*inner.clone());
+                }
                 if n == "concat" {
                     if !matches!(&t, T::List(_)) || args.len() != 1 { return Err("concat expects one list".into()); }
                     self.expected(&args[0], &t, env, facts)?;
@@ -1192,9 +1199,18 @@ pub fn check(p: &Program) -> LangResult<()> {
 }
 
 pub fn expression_type(p: &Program, e: &Expr, env: &Env) -> LangResult<Type> {
+    expression_type_context(p,e,env,false)
+}
+/// Surface elaboration needs the result shape of expressions containing action
+/// calls before it can erase array methods. This returns only a type hint;
+/// whole-module checking still validates the caller's actual capabilities.
+pub(crate) fn expression_type_hint(p:&Program,e:&Expr,env:&Env)->LangResult<Type>{
+    expression_type_context(p,e,env,true)
+}
+fn expression_type_context(p:&Program,e:&Expr,env:&Env,allow_effects:bool)->LangResult<Type>{
     let action = Action {
         name: "type_query".into(),
-        kind: ActionKind::Query,
+        kind: if allow_effects{ActionKind::Change}else{ActionKind::Query},
         params: vec![],
         result: Type::Result(Box::new(Type::Unknown), Box::new(Type::Unknown)),
         reads: p
@@ -1203,8 +1219,8 @@ pub fn expression_type(p: &Program, e: &Expr, env: &Env) -> LangResult<Type> {
             .chain(&p.keeps)
             .map(|d| d.name.clone())
             .collect(),
-        writes: vec![],
-        emits: vec![],
+        writes: if allow_effects{p.states.iter().map(|d|d.name.clone()).collect()}else{vec![]},
+        emits: if allow_effects{p.events.keys().cloned().collect()}else{vec![]},
         body: vec![],
     };
     Context {
