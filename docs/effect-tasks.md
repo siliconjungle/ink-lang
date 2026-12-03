@@ -60,6 +60,15 @@ the host performs the request and Ink checks the reply:
    `{"None": null}`, Result as `{"Ok": v}` or `{"Err": e}`).
 2. If the step has `ensures`, the predicate must hold.
 
+JavaScript hosts take an owned snapshot of each live or replayed reply before
+the typed accept query runs. That same snapshot supplies later task steps and
+the recorded reply. Handlers receive detached argument copies, so retaining or
+mutating a reply or a later request cannot change an accepted task value or its
+trace. Typed-array inputs become owned Lists, including shared-memory views.
+A reply that cannot be captured follows the existing failure/fallback path.
+JavaScript replay compares nested result values exactly, including signed zero,
+large integers and explicit floating-point bit tags; object member order is irrelevant.
+
 If either check fails, or the handler fails, a guarded step takes its authored
 `else` value. An unguarded step ends the task with a host error, which is not
 an Ink value. Changes made by earlier action steps stay committed: each change
