@@ -1,0 +1,46 @@
+name: Complete scalar capacity history
+'on':
+  push:
+    branches: [ink-diagnostics/scalar-history-20261204]
+  workflow_dispatch: null
+permissions:
+  contents: read
+jobs:
+  complete-frozen-history:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.1'
+      - name: Install the existing pinned browser driver
+        run: npm ci --prefix tools/engine-gate --ignore-scripts --no-audit --no-fund
+      - name: Replay every original observation with required eligible GPU work
+        env:
+          INK_PLAYWRIGHT_MODULE: ${{ github.workspace }}/tools/engine-gate/node_modules/playwright-core/index.mjs
+          DEBUG: pw:browser
+        run: |
+          set -euo pipefail
+          google-chrome --version
+          node --check bench/diagnostics/scalar-history/replay.mjs
+          node bench/diagnostics/scalar-history/replay.mjs "$(command -v google-chrome)" bench/diagnostics/scalar-history/fixture history-linux.json --initialized bench/diagnostics/scalar-history/original 2>&1 | tee history-linux.log
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import fs from 'node:fs';
+          const result=JSON.parse(fs.readFileSync('history-linux.json','utf8'));
+          assert.equal(result.status,'passed');
+          for(const [name,value]of Object.entries({comparisons:465,restores:6,restoreRejections:3,gpuCalls:12,requiredErrors:0,initializedChecks:6}))assert.equal(result[name],value,name);
+          assert.deepEqual(result.results.map(row=>[row.backend,row.observations]),[['javascript',155],['cpu',155],['gpu',155]]);
+          JS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: complete-scalar-capacity-history
+          path: |
+            history-linux.json
+            history-linux.log
+          retention-days: 30

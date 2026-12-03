@@ -1,0 +1,1356 @@
+{
+  "actions": [
+    {
+      "fallback_reason": "transactional state, domain errors and ordered event publication execute on the host",
+      "gpu": false,
+      "name": "retune"
+    },
+    {
+      "fallback_reason": "transactional state, domain errors and ordered event publication execute on the host",
+      "gpu": false,
+      "name": "serve"
+    },
+    {
+      "fallback_reason": "transactional state, domain errors and ordered event publication execute on the host",
+      "gpu": false,
+      "name": "set_live"
+    }
+  ],
+  "core_semantics": "ink-executable-core-v14",
+  "core_sha256": "298bf6772421a863390531d3c807b324993a83b12ff798608d8df9a872d4d08d",
+  "cpu": "cpu/compiled_state.wasm",
+  "functions": [
+    {
+      "fallback_reason": "pure core execution excludes stateful declarations; use the stateful backend",
+      "gpu": false,
+      "name": "evaluate"
+    },
+    {
+      "bundle": "gpu/f1/",
+      "fallback_reason": null,
+      "gpu": true,
+      "name": "numeric",
+      "strategy": "parallel graph schedules for integer scan, sum and radix sort, stable filter and concat; other stages retain literal source order; profitability must be measured"
+    },
+    {
+      "bundle": "gpu/f2/",
+      "fallback_reason": null,
+      "gpu": true,
+      "name": "__frozen_proposal_3",
+      "strategy": "parallel graph schedules for integer scan, sum and radix sort, stable filter and concat; other stages retain literal source order; profitability must be measured"
+    },
+    {
+      "bundle": "gpu/f3/",
+      "fallback_reason": null,
+      "gpu": true,
+      "name": "__frozen_proposal_643",
+      "strategy": "parallel graph schedules for integer scan, sum and radix sort, stable filter and concat; other stages retain literal source order; profitability must be measured"
+    },
+    {
+      "bundle": "gpu/f4/",
+      "fallback_reason": null,
+      "gpu": true,
+      "name": "__frozen_proposal_739",
+      "strategy": "parallel graph schedules for integer scan, sum and radix sort, stable filter and concat; other stages retain literal source order; profitability must be measured"
+    },
+    {
+      "bundle": "gpu/f5/",
+      "fallback_reason": null,
+      "gpu": true,
+      "name": "__frozen_proposal_787",
+      "strategy": "parallel graph schedules for integer scan, sum and radix sort, stable filter and concat; other stages retain literal source order; profitability must be measured"
+    },
+    {
+      "bundle": "gpu/f6/",
+      "fallback_reason": null,
+      "gpu": true,
+      "name": "__frozen_proposal_811",
+      "strategy": "parallel graph schedules for integer scan, sum and radix sort, stable filter and concat; other stages retain literal source order; profitability must be measured"
+    },
+    {
+      "bundle": "gpu/f7/",
+      "fallback_reason": null,
+      "gpu": true,
+      "name": "__frozen_proposal_823",
+      "strategy": "parallel graph schedules for integer scan, sum and radix sort, stable filter and concat; other stages retain literal source order; profitability must be measured"
+    },
+    {
+      "bundle": "gpu/f8/",
+      "fallback_reason": null,
+      "gpu": true,
+      "name": "__frozen_proposal_829",
+      "strategy": "parallel graph schedules for integer scan, sum and radix sort, stable filter and concat; other stages retain literal source order; profitability must be measured"
+    }
+  ],
+  "initial_state": {
+    "bytes": 2264,
+    "file": "program.mjs.initial.snapshot",
+    "sha256": "83668165bcd8cd3d751d624ed612e7320be612bed649434b240a3adb6ac613c5"
+  },
+  "javascript": {
+    "abi": "ink-javascript-trusted-values-v2",
+    "backend": "javascript",
+    "caller_contract": "trusted, well-typed target-native values; no input validation, snapshot capture or host resource budgets",
+    "compiled_plan": {
+      "plan": "6fca5bc0d628cf3b8cbae159b27ee01ce64b275b466b304838d0f112d71f54dd",
+      "source": "bafa90a0c9e49c47252d0693d9b8edb9dca15fa55b2bcb921d70169191865d1b"
+    },
+    "core_semantics": "ink-executable-core-v14",
+    "core_sha256": "298bf6772421a863390531d3c807b324993a83b12ff798608d8df9a872d4d08d",
+    "destination_abi": {
+      "aliasing": "destination-disjoint-from-all-reachable-inputs",
+      "capacity": "trusted",
+      "count_unit": "elements",
+      "name": "ink-javascript-into-v1",
+      "ownership": "caller-owned",
+      "tail": "unwritten"
+    },
+    "f32_computation": "native-number-with-exact-nonfinite-tags",
+    "f32_storage": "exact-u32-bits",
+    "functions": [
+      {
+        "destination": null,
+        "index": 0,
+        "internal": false,
+        "name": "evaluate",
+        "parallel": false,
+        "params": [
+          {
+            "name": "code",
+            "type": {
+              "element": {
+                "kind": "enum",
+                "name": "Op",
+                "variants": [
+                  "Op.Scale",
+                  "Op.Bias",
+                  "Op.Relu"
+                ]
+              },
+              "kind": "list"
+            }
+          },
+          {
+            "name": "w",
+            "type": {
+              "fields": [
+                {
+                  "name": "scale",
+                  "type": {
+                    "kind": "f32"
+                  }
+                },
+                {
+                  "name": "bias",
+                  "type": {
+                    "kind": "f32"
+                  }
+                }
+              ],
+              "kind": "record",
+              "name": "Coefficients"
+            }
+          },
+          {
+            "name": "input",
+            "type": {
+              "kind": "f32"
+            }
+          }
+        ],
+        "precondition": null,
+        "result": {
+          "kind": "f32"
+        }
+      },
+      {
+        "destination": {
+          "abi": "ink-javascript-into-v1",
+          "count_unit": "elements",
+          "ownership": "caller-owned"
+        },
+        "index": 1,
+        "internal": false,
+        "name": "numeric",
+        "parallel": false,
+        "params": [
+          {
+            "name": "xs",
+            "type": {
+              "element": {
+                "kind": "f32"
+              },
+              "kind": "list"
+            }
+          }
+        ],
+        "precondition": null,
+        "result": {
+          "element": {
+            "kind": "f32"
+          },
+          "kind": "list"
+        }
+      },
+      {
+        "destination": null,
+        "index": 2,
+        "internal": false,
+        "name": "__frozen_proposal_3",
+        "parallel": false,
+        "params": [
+          {
+            "name": "__frozen_proposal_1",
+            "type": {
+              "fields": [
+                {
+                  "name": "scale",
+                  "type": {
+                    "kind": "f32"
+                  }
+                },
+                {
+                  "name": "bias",
+                  "type": {
+                    "kind": "f32"
+                  }
+                }
+              ],
+              "kind": "record",
+              "name": "Coefficients"
+            }
+          },
+          {
+            "name": "__frozen_proposal_67",
+            "type": {
+              "kind": "f32"
+            }
+          }
+        ],
+        "precondition": null,
+        "result": {
+          "kind": "f32"
+        }
+      },
+      {
+        "destination": null,
+        "index": 3,
+        "internal": false,
+        "name": "__frozen_proposal_643",
+        "parallel": false,
+        "params": [
+          {
+            "name": "__frozen_proposal_1",
+            "type": {
+              "fields": [
+                {
+                  "name": "scale",
+                  "type": {
+                    "kind": "f32"
+                  }
+                },
+                {
+                  "name": "bias",
+                  "type": {
+                    "kind": "f32"
+                  }
+                }
+              ],
+              "kind": "record",
+              "name": "Coefficients"
+            }
+          },
+          {
+            "name": "__frozen_proposal_644",
+            "type": {
+              "kind": "f32"
+            }
+          }
+        ],
+        "precondition": null,
+        "result": {
+          "kind": "f32"
+        }
+      },
+      {
+        "destination": null,
+        "index": 4,
+        "internal": false,
+        "name": "__frozen_proposal_739",
+        "parallel": false,
+        "params": [
+          {
+            "name": "__frozen_proposal_1",
+            "type": {
+              "fields": [
+                {
+                  "name": "scale",
+                  "type": {
+                    "kind": "f32"
+                  }
+                },
+                {
+                  "name": "bias",
+                  "type": {
+                    "kind": "f32"
+                  }
+                }
+              ],
+              "kind": "record",
+              "name": "Coefficients"
+            }
+          },
+          {
+            "name": "__frozen_proposal_740",
+            "type": {
+              "kind": "f32"
+            }
+          }
+        ],
+        "precondition": null,
+        "result": {
+          "kind": "f32"
+        }
+      },
+      {
+        "destination": null,
+        "index": 5,
+        "internal": false,
+        "name": "__frozen_proposal_787",
+        "parallel": false,
+        "params": [
+          {
+            "name": "__frozen_proposal_1",
+            "type": {
+              "fields": [
+                {
+                  "name": "scale",
+                  "type": {
+                    "kind": "f32"
+                  }
+                },
+                {
+                  "name": "bias",
+                  "type": {
+                    "kind": "f32"
+                  }
+                }
+              ],
+              "kind": "record",
+              "name": "Coefficients"
+            }
+          },
+          {
+            "name": "__frozen_proposal_788",
+            "type": {
+              "kind": "f32"
+            }
+          }
+        ],
+        "precondition": null,
+        "result": {
+          "kind": "f32"
+        }
+      },
+      {
+        "destination": null,
+        "index": 6,
+        "internal": false,
+        "name": "__frozen_proposal_811",
+        "parallel": false,
+        "params": [
+          {
+            "name": "__frozen_proposal_1",
+            "type": {
+              "fields": [
+                {
+                  "name": "scale",
+                  "type": {
+                    "kind": "f32"
+                  }
+                },
+                {
+                  "name": "bias",
+                  "type": {
+                    "kind": "f32"
+                  }
+                }
+              ],
+              "kind": "record",
+              "name": "Coefficients"
+            }
+          },
+          {
+            "name": "__frozen_proposal_812",
+            "type": {
+              "kind": "f32"
+            }
+          }
+        ],
+        "precondition": null,
+        "result": {
+          "kind": "f32"
+        }
+      },
+      {
+        "destination": null,
+        "index": 7,
+        "internal": false,
+        "name": "__frozen_proposal_823",
+        "parallel": false,
+        "params": [
+          {
+            "name": "__frozen_proposal_1",
+            "type": {
+              "fields": [
+                {
+                  "name": "scale",
+                  "type": {
+                    "kind": "f32"
+                  }
+                },
+                {
+                  "name": "bias",
+                  "type": {
+                    "kind": "f32"
+                  }
+                }
+              ],
+              "kind": "record",
+              "name": "Coefficients"
+            }
+          },
+          {
+            "name": "__frozen_proposal_824",
+            "type": {
+              "kind": "f32"
+            }
+          }
+        ],
+        "precondition": null,
+        "result": {
+          "kind": "f32"
+        }
+      },
+      {
+        "destination": null,
+        "index": 8,
+        "internal": false,
+        "name": "__frozen_proposal_829",
+        "parallel": false,
+        "params": [
+          {
+            "name": "__frozen_proposal_1",
+            "type": {
+              "fields": [
+                {
+                  "name": "scale",
+                  "type": {
+                    "kind": "f32"
+                  }
+                },
+                {
+                  "name": "bias",
+                  "type": {
+                    "kind": "f32"
+                  }
+                }
+              ],
+              "kind": "record",
+              "name": "Coefficients"
+            }
+          },
+          {
+            "name": "__frozen_proposal_830",
+            "type": {
+              "kind": "f32"
+            }
+          }
+        ],
+        "precondition": null,
+        "result": {
+          "kind": "f32"
+        }
+      }
+    ],
+    "javascript_sha256": "7544c690c277f9a0cac08cb188cb133d7dc370593f90e670f0eedab37cb7de05",
+    "named_types": {
+      "Coefficients": {
+        "fields": [
+          {
+            "name": "scale",
+            "type": {
+              "kind": "f32"
+            }
+          },
+          {
+            "name": "bias",
+            "type": {
+              "kind": "f32"
+            }
+          }
+        ],
+        "kind": "record",
+        "name": "Coefficients"
+      }
+    },
+    "owned_result_contract": {
+      "functions": 9,
+      "inputs": "same trusted caller contract",
+      "results": "canonical detached values with ABI byte/node/depth limits",
+      "unsupported": []
+    },
+    "prepared_compiled": {
+      "destination": {
+        "call": "callPreparedCompiledInto",
+        "capacity": "trusted",
+        "failure": "destination may be partially written",
+        "float_values": "trusted public representation",
+        "inputs": "sealed compiled values",
+        "ownership": "caller-owned",
+        "structured_elements": "detached",
+        "tail": "unwritten"
+      },
+      "evaluation": "lazy source-order; successful bindings only",
+      "functions": [
+        {
+          "factory": false,
+          "function": "evaluate",
+          "reason": "no reusable captured work"
+        },
+        {
+          "factory": false,
+          "function": "numeric",
+          "reason": "no reusable captured work"
+        },
+        {
+          "factory": false,
+          "function": "__frozen_proposal_3",
+          "reason": "no reusable captured work"
+        },
+        {
+          "delegated_calls": 0,
+          "factory": true,
+          "function": "__frozen_proposal_643",
+          "retained_bindings": 1
+        },
+        {
+          "delegated_calls": 2,
+          "factory": true,
+          "function": "__frozen_proposal_739",
+          "retained_bindings": 1
+        },
+        {
+          "delegated_calls": 2,
+          "factory": true,
+          "function": "__frozen_proposal_787",
+          "retained_bindings": 1
+        },
+        {
+          "delegated_calls": 2,
+          "factory": true,
+          "function": "__frozen_proposal_811",
+          "retained_bindings": 1
+        },
+        {
+          "delegated_calls": 2,
+          "factory": true,
+          "function": "__frozen_proposal_823",
+          "retained_bindings": 1
+        },
+        {
+          "delegated_calls": 1,
+          "factory": true,
+          "function": "__frozen_proposal_829",
+          "retained_bindings": 1
+        }
+      ],
+      "lifetime": "prepared token",
+      "semantics": "sealed-value-residual-v1"
+    },
+    "private_record_elisions": [],
+    "private_sum_spines": [],
+    "schema": 1,
+    "scope": "trusted pure functions and temporary collections; state/actions with portable snapshots and ordered transaction events",
+    "state": {
+      "actions": [
+        {
+          "change": true,
+          "deps": [
+            "Weights"
+          ],
+          "directKeep": null,
+          "fallible": true,
+          "flatFailure": false,
+          "freshResult": true,
+          "index": 0,
+          "name": "retune",
+          "params": [
+            {
+              "name": "w",
+              "type": {
+                "fields": [
+                  {
+                    "name": "scale",
+                    "type": {
+                      "kind": "f32"
+                    }
+                  },
+                  {
+                    "name": "bias",
+                    "type": {
+                      "kind": "f32"
+                    }
+                  }
+                ],
+                "kind": "record",
+                "name": "Coefficients"
+              }
+            },
+            {
+              "name": "fail",
+              "type": {
+                "kind": "bool"
+              }
+            }
+          ],
+          "precondition": null,
+          "result": {
+            "error": {
+              "kind": "u32"
+            },
+            "kind": "result",
+            "ok": {
+              "kind": "unit"
+            }
+          },
+          "roots": [
+            1
+          ],
+          "singleCell": true
+        },
+        {
+          "change": false,
+          "deps": [
+            "Live",
+            "Weights"
+          ],
+          "directKeep": null,
+          "fallible": false,
+          "flatFailure": false,
+          "freshResult": false,
+          "index": 1,
+          "name": "serve",
+          "params": [
+            {
+              "name": "input",
+              "type": {
+                "kind": "f32"
+              }
+            }
+          ],
+          "precondition": null,
+          "result": {
+            "kind": "f32"
+          },
+          "roots": [
+            1,
+            2
+          ],
+          "singleCell": true
+        },
+        {
+          "change": true,
+          "deps": [
+            "Live"
+          ],
+          "directKeep": null,
+          "fallible": false,
+          "flatFailure": false,
+          "freshResult": true,
+          "index": 2,
+          "name": "set_live",
+          "params": [
+            {
+              "name": "value",
+              "type": {
+                "kind": "f32"
+              }
+            }
+          ],
+          "precondition": null,
+          "result": {
+            "kind": "unit"
+          },
+          "roots": [
+            2
+          ],
+          "singleCell": true
+        }
+      ],
+      "compactCommits": false,
+      "eventColumns": false,
+      "eventRuns": false,
+      "events": [
+        {
+          "name": "Updated",
+          "snapshotType": {
+            "fields": [
+              {
+                "name": "scale",
+                "type": {
+                  "kind": "f32"
+                }
+              },
+              {
+                "name": "bias",
+                "type": {
+                  "kind": "f32"
+                }
+              }
+            ],
+            "kind": "record"
+          },
+          "type": {
+            "fields": [
+              {
+                "name": "scale",
+                "type": {
+                  "kind": "f32"
+                }
+              },
+              {
+                "name": "bias",
+                "type": {
+                  "kind": "f32"
+                }
+              }
+            ],
+            "kind": "record",
+            "name": "Coefficients"
+          }
+        }
+      ],
+      "filters": [],
+      "invariantChecks": [],
+      "keepInvalidations": [
+        [],
+        [],
+        []
+      ],
+      "keeps": [],
+      "lazyMaintenance": true,
+      "outputPublication": false,
+      "roots": [
+        {
+          "key": {
+            "kind": "u64"
+          },
+          "name": "Structure",
+          "snapshotKey": {
+            "kind": "u64"
+          },
+          "snapshotValue": {
+            "element": {
+              "kind": "enum",
+              "variants": [
+                "Op.Scale",
+                "Op.Bias",
+                "Op.Relu"
+              ]
+            },
+            "kind": "list"
+          },
+          "value": {
+            "element": {
+              "kind": "enum",
+              "name": "Op",
+              "variants": [
+                "Op.Scale",
+                "Op.Bias",
+                "Op.Relu"
+              ]
+            },
+            "kind": "list"
+          }
+        },
+        {
+          "key": {
+            "kind": "u64"
+          },
+          "name": "Weights",
+          "snapshotKey": {
+            "kind": "u64"
+          },
+          "snapshotValue": {
+            "fields": [
+              {
+                "name": "scale",
+                "type": {
+                  "kind": "f32"
+                }
+              },
+              {
+                "name": "bias",
+                "type": {
+                  "kind": "f32"
+                }
+              }
+            ],
+            "kind": "record"
+          },
+          "value": {
+            "fields": [
+              {
+                "name": "scale",
+                "type": {
+                  "kind": "f32"
+                }
+              },
+              {
+                "name": "bias",
+                "type": {
+                  "kind": "f32"
+                }
+              }
+            ],
+            "kind": "record",
+            "name": "Coefficients"
+          }
+        },
+        {
+          "key": {
+            "kind": "u64"
+          },
+          "name": "Live",
+          "snapshotKey": {
+            "kind": "u64"
+          },
+          "snapshotValue": {
+            "kind": "f32"
+          },
+          "value": {
+            "kind": "f32"
+          }
+        }
+      ],
+      "snapshot": {
+        "program": [
+          127,
+          4,
+          121,
+          225,
+          131,
+          214,
+          114,
+          82,
+          103,
+          199,
+          123,
+          50,
+          172,
+          35,
+          22,
+          104,
+          57,
+          221,
+          223,
+          51,
+          65,
+          234,
+          105,
+          147,
+          208,
+          94,
+          16,
+          68,
+          209,
+          239,
+          181,
+          226
+        ],
+        "schema": [
+          54,
+          124,
+          38,
+          75,
+          30,
+          231,
+          154,
+          14,
+          170,
+          111,
+          53,
+          148,
+          5,
+          204,
+          49,
+          64,
+          69,
+          71,
+          154,
+          182,
+          249,
+          159,
+          115,
+          72,
+          48,
+          41,
+          180,
+          165,
+          200,
+          144,
+          39,
+          69
+        ]
+      },
+      "snapshotRows": false
+    },
+    "trusted": [
+      "Ink checker and source correspondence",
+      "JavaScript emitter and representation conversion",
+      "JavaScript engine and host"
+    ],
+    "wire": {
+      "format": "ink-value-wire-v1",
+      "functions": {
+        "__frozen_proposal_3": {
+          "arguments": {
+            "format": "ink-value-wire-v1",
+            "identity": "4b25356229602631efa7a0ac7be1f848493010ea3c88de90f09cc45550ba7932",
+            "named": {},
+            "root": {
+              "fields": [
+                {
+                  "name": "__frozen_proposal_1",
+                  "type": {
+                    "fields": [
+                      {
+                        "name": "scale",
+                        "type": {
+                          "kind": "f32"
+                        }
+                      },
+                      {
+                        "name": "bias",
+                        "type": {
+                          "kind": "f32"
+                        }
+                      }
+                    ],
+                    "kind": "record",
+                    "name": "Coefficients"
+                  }
+                },
+                {
+                  "name": "__frozen_proposal_67",
+                  "type": {
+                    "kind": "f32"
+                  }
+                }
+              ],
+              "kind": "record",
+              "name": "arguments"
+            }
+          },
+          "result": {
+            "format": "ink-value-wire-v1",
+            "identity": "fde3b27ba939906c22dbea906c407580e89648dd4d5a55c4f4001e45157ebe45",
+            "named": {},
+            "root": {
+              "kind": "f32"
+            }
+          }
+        },
+        "__frozen_proposal_643": {
+          "arguments": {
+            "format": "ink-value-wire-v1",
+            "identity": "fa6f67b74667cff203eb23152a33e3ca274e05023083dedbd47d2d8c7ff575e7",
+            "named": {},
+            "root": {
+              "fields": [
+                {
+                  "name": "__frozen_proposal_1",
+                  "type": {
+                    "fields": [
+                      {
+                        "name": "scale",
+                        "type": {
+                          "kind": "f32"
+                        }
+                      },
+                      {
+                        "name": "bias",
+                        "type": {
+                          "kind": "f32"
+                        }
+                      }
+                    ],
+                    "kind": "record",
+                    "name": "Coefficients"
+                  }
+                },
+                {
+                  "name": "__frozen_proposal_644",
+                  "type": {
+                    "kind": "f32"
+                  }
+                }
+              ],
+              "kind": "record",
+              "name": "arguments"
+            }
+          },
+          "result": {
+            "format": "ink-value-wire-v1",
+            "identity": "fde3b27ba939906c22dbea906c407580e89648dd4d5a55c4f4001e45157ebe45",
+            "named": {},
+            "root": {
+              "kind": "f32"
+            }
+          }
+        },
+        "__frozen_proposal_739": {
+          "arguments": {
+            "format": "ink-value-wire-v1",
+            "identity": "a38a2385a50c44bf1f8886288e6905e7fe934cf12a8798b85161d4b4b7bb8fb3",
+            "named": {},
+            "root": {
+              "fields": [
+                {
+                  "name": "__frozen_proposal_1",
+                  "type": {
+                    "fields": [
+                      {
+                        "name": "scale",
+                        "type": {
+                          "kind": "f32"
+                        }
+                      },
+                      {
+                        "name": "bias",
+                        "type": {
+                          "kind": "f32"
+                        }
+                      }
+                    ],
+                    "kind": "record",
+                    "name": "Coefficients"
+                  }
+                },
+                {
+                  "name": "__frozen_proposal_740",
+                  "type": {
+                    "kind": "f32"
+                  }
+                }
+              ],
+              "kind": "record",
+              "name": "arguments"
+            }
+          },
+          "result": {
+            "format": "ink-value-wire-v1",
+            "identity": "fde3b27ba939906c22dbea906c407580e89648dd4d5a55c4f4001e45157ebe45",
+            "named": {},
+            "root": {
+              "kind": "f32"
+            }
+          }
+        },
+        "__frozen_proposal_787": {
+          "arguments": {
+            "format": "ink-value-wire-v1",
+            "identity": "30719d106f859d5402d7f9dd576da1e0463f9ac733e0c5c85f31b353ecc00f3d",
+            "named": {},
+            "root": {
+              "fields": [
+                {
+                  "name": "__frozen_proposal_1",
+                  "type": {
+                    "fields": [
+                      {
+                        "name": "scale",
+                        "type": {
+                          "kind": "f32"
+                        }
+                      },
+                      {
+                        "name": "bias",
+                        "type": {
+                          "kind": "f32"
+                        }
+                      }
+                    ],
+                    "kind": "record",
+                    "name": "Coefficients"
+                  }
+                },
+                {
+                  "name": "__frozen_proposal_788",
+                  "type": {
+                    "kind": "f32"
+                  }
+                }
+              ],
+              "kind": "record",
+              "name": "arguments"
+            }
+          },
+          "result": {
+            "format": "ink-value-wire-v1",
+            "identity": "fde3b27ba939906c22dbea906c407580e89648dd4d5a55c4f4001e45157ebe45",
+            "named": {},
+            "root": {
+              "kind": "f32"
+            }
+          }
+        },
+        "__frozen_proposal_811": {
+          "arguments": {
+            "format": "ink-value-wire-v1",
+            "identity": "6cf1de083749e77dc87559a146d29f0ab86d00cc3bb026e4477dab8fc7946533",
+            "named": {},
+            "root": {
+              "fields": [
+                {
+                  "name": "__frozen_proposal_1",
+                  "type": {
+                    "fields": [
+                      {
+                        "name": "scale",
+                        "type": {
+                          "kind": "f32"
+                        }
+                      },
+                      {
+                        "name": "bias",
+                        "type": {
+                          "kind": "f32"
+                        }
+                      }
+                    ],
+                    "kind": "record",
+                    "name": "Coefficients"
+                  }
+                },
+                {
+                  "name": "__frozen_proposal_812",
+                  "type": {
+                    "kind": "f32"
+                  }
+                }
+              ],
+              "kind": "record",
+              "name": "arguments"
+            }
+          },
+          "result": {
+            "format": "ink-value-wire-v1",
+            "identity": "fde3b27ba939906c22dbea906c407580e89648dd4d5a55c4f4001e45157ebe45",
+            "named": {},
+            "root": {
+              "kind": "f32"
+            }
+          }
+        },
+        "__frozen_proposal_823": {
+          "arguments": {
+            "format": "ink-value-wire-v1",
+            "identity": "d118c1f795b6cc30422f7d56a986cff85426c625b5f1329e64db019c62295853",
+            "named": {},
+            "root": {
+              "fields": [
+                {
+                  "name": "__frozen_proposal_1",
+                  "type": {
+                    "fields": [
+                      {
+                        "name": "scale",
+                        "type": {
+                          "kind": "f32"
+                        }
+                      },
+                      {
+                        "name": "bias",
+                        "type": {
+                          "kind": "f32"
+                        }
+                      }
+                    ],
+                    "kind": "record",
+                    "name": "Coefficients"
+                  }
+                },
+                {
+                  "name": "__frozen_proposal_824",
+                  "type": {
+                    "kind": "f32"
+                  }
+                }
+              ],
+              "kind": "record",
+              "name": "arguments"
+            }
+          },
+          "result": {
+            "format": "ink-value-wire-v1",
+            "identity": "fde3b27ba939906c22dbea906c407580e89648dd4d5a55c4f4001e45157ebe45",
+            "named": {},
+            "root": {
+              "kind": "f32"
+            }
+          }
+        },
+        "__frozen_proposal_829": {
+          "arguments": {
+            "format": "ink-value-wire-v1",
+            "identity": "e508ce03872cc747a739e471937d7846472a7b8c89e45ca9ac6faef9e2de5643",
+            "named": {},
+            "root": {
+              "fields": [
+                {
+                  "name": "__frozen_proposal_1",
+                  "type": {
+                    "fields": [
+                      {
+                        "name": "scale",
+                        "type": {
+                          "kind": "f32"
+                        }
+                      },
+                      {
+                        "name": "bias",
+                        "type": {
+                          "kind": "f32"
+                        }
+                      }
+                    ],
+                    "kind": "record",
+                    "name": "Coefficients"
+                  }
+                },
+                {
+                  "name": "__frozen_proposal_830",
+                  "type": {
+                    "kind": "f32"
+                  }
+                }
+              ],
+              "kind": "record",
+              "name": "arguments"
+            }
+          },
+          "result": {
+            "format": "ink-value-wire-v1",
+            "identity": "fde3b27ba939906c22dbea906c407580e89648dd4d5a55c4f4001e45157ebe45",
+            "named": {},
+            "root": {
+              "kind": "f32"
+            }
+          }
+        },
+        "evaluate": {
+          "arguments": {
+            "format": "ink-value-wire-v1",
+            "identity": "a591fa0cc0d4ec65d7731c5a9094d41b32be3a400f7731fda977dd7755691e8a",
+            "named": {},
+            "root": {
+              "fields": [
+                {
+                  "name": "code",
+                  "type": {
+                    "element": {
+                      "kind": "enum",
+                      "name": "Op",
+                      "variants": [
+                        "Op.Scale",
+                        "Op.Bias",
+                        "Op.Relu"
+                      ]
+                    },
+                    "kind": "list"
+                  }
+                },
+                {
+                  "name": "w",
+                  "type": {
+                    "fields": [
+                      {
+                        "name": "scale",
+                        "type": {
+                          "kind": "f32"
+                        }
+                      },
+                      {
+                        "name": "bias",
+                        "type": {
+                          "kind": "f32"
+                        }
+                      }
+                    ],
+                    "kind": "record",
+                    "name": "Coefficients"
+                  }
+                },
+                {
+                  "name": "input",
+                  "type": {
+                    "kind": "f32"
+                  }
+                }
+              ],
+              "kind": "record",
+              "name": "arguments"
+            }
+          },
+          "result": {
+            "format": "ink-value-wire-v1",
+            "identity": "fde3b27ba939906c22dbea906c407580e89648dd4d5a55c4f4001e45157ebe45",
+            "named": {},
+            "root": {
+              "kind": "f32"
+            }
+          }
+        },
+        "numeric": {
+          "arguments": {
+            "format": "ink-value-wire-v1",
+            "identity": "7d522496fa90814f2f1e12091142cca8648a00e9c787d158636f57940650d4e4",
+            "named": {},
+            "root": {
+              "fields": [
+                {
+                  "name": "xs",
+                  "type": {
+                    "element": {
+                      "kind": "f32"
+                    },
+                    "kind": "list"
+                  }
+                }
+              ],
+              "kind": "record",
+              "name": "arguments"
+            }
+          },
+          "result": {
+            "format": "ink-value-wire-v1",
+            "identity": "0cbb9d1ff6b72318080ea11a6297b384d97178624f821e3901cca51ec8ad4477",
+            "named": {},
+            "root": {
+              "element": {
+                "kind": "f32"
+              },
+              "kind": "list"
+            }
+          }
+        }
+      }
+    }
+  },
+  "javascript_sha256": "672d9cdbd3b0e4bb52360ac3563319b16cc4a677a5cfe1d7ba794b27c9f57f09",
+  "runtime_abi": "ink-module-v1",
+  "schema": 3,
+  "trust": "literal source closures, target emission, host adapters, runtimes and toolchains remain trusted; capability is not a proof or profitability claim"
+}
