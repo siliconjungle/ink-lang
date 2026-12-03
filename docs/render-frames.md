@@ -1,12 +1,24 @@
 # Render frames
 
 Import `std:render` to describe a sequence of raster passes once. A pure
-zero-argument Ink function returns a `render.Frame`. Build it with a WGSL
-shader module containing the vertex and fragment entry points.
+zero-argument function returns a checked `render.Frame`. In the local graphics
+integration, author the shaders in Ink too:
 
 ```sh
-ink build-render scene.ink frame --shader scene.wgsl -o build/render
+ink build-render examples/graphics/frame.ink frame \
+  --graphics examples/graphics/present.ink --target wgpu -o build/render
+ink build-render examples/graphics/frame.ink frame \
+  --graphics examples/graphics/present.ink --target webgl2 -o build/render-webgl2
 ```
+
+These development examples require the [typed graphics compiler](graphics-source.md)
+and are not yet a coherent published package release. The same checked source
+can emit WGSL for wgpu/WebGPU or GLSL ES 3.00 for admitted WebGL2 raster work.
+The optional raw `--shader scene.wgsl` input remains available for existing
+integrations; handwritten WGSL is not required by the source-authoring path.
+See [current development](current-development.md) for complete game/Studio and
+platform acceptance boundaries. [build-app](applications.md) additionally
+assembles the ordinary Ink application state/event/command loop and generic hosts.
 
 A frame declares temporary color textures at integer multiples of the output
 size. The adapter supplies the texture view named `surface`. Each pass
@@ -33,7 +45,7 @@ frames. On wgpu backends without this indirect path, callers supply an upper
 bound for the draw and the shader must discard instances past the list count.
 
 Rust includes the generated `render.rs` module alongside the other build
-artifacts. It uses wgpu 30, serde, and serde_json. WebGPU imports
+artifacts. It uses its generated pinned wgpu, serde and serde_json dependencies. WebGPU imports
 `createRenderFrame` from the generated `render.mjs`. Create a frame when the
 surface size or format changes, bind named buffers when their allocations
 change, then encode its draws into an existing command encoder. Compute and
@@ -46,3 +58,15 @@ read-only storage buffers, and 2D float textures addressed with
 `textureLoad`. These frames use procedural vertices and color attachments.
 Depth/stencil attachments, vertex buffers, samplers, and compute scheduling
 remain outside this interface.
+
+
+## Numerical domains and open planning work
+
+A frame names an authored pass graph and resource formats. ABI codecs preserve
+logical scalar words while adapting required physical layouts, including WebGL2
+uniforms and read-only word textures. Capability checks and authored fallbacks do
+not prove a pass/format/precision change correct or profitable. Native shader
+numerics differ from ordinary exact CPU arithmetic; conversion between them is
+not an implicit rewrite. General quality/refinement proofs, automatic joint
+CPU/GPU/layout/boundary selection and rendering/learning integration remain open.
+A passing frame fixture is not complete application or performance acceptance.

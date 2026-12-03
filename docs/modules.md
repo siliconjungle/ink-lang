@@ -15,7 +15,7 @@ change put(id: stock.ItemId, n: u32)
 }
 ```
 
-Paths are relative to the importing file. `std:words` and `std:lists` are embedded,
+Paths are relative to the importing file. Standard modules are embedded,
 versioned source modules shipped with the compiler. No network resolution or
 implicit catalogue update occurs. Every top-level declaration is accessible
 through the import namespace, including types, functions, queries, changes,
@@ -49,6 +49,16 @@ sorting for u32/u64 and count for u32 lists. Arithmetic follows Ink's wrapping
 word semantics. These are ordinary checked source functions, not trusted
 optimisations or an algorithm catalogue. More library modules can use the same
 import mechanism.
+
+The [documentation index](README.md) links the current standard-module families.
+`std:render` describes render frames. The local graphics/application integration
+also supplies `std:graphics`, `std:graphics_present` and `std:application`, plus
+the ordinary numerical algorithms in `std:libm`, `std:trig` and `std:power`.
+See [current development](current-development.md) for publication status and
+[numerical libraries](numerical-libraries.md) for the exact API and limitations.
+Standard-module availability follows the compiler's pinned/embedded source,
+not whichever knowledge checkout happens to be nearby. Importing a function
+does not establish GPU eligibility or admit an optimisation.
 
 Run the example with `ink build examples/modules/main.ink -o build/shop` or
 choose `--target javascript`, `rust`, `wasm32` or `webgpu`. Imported flat pure

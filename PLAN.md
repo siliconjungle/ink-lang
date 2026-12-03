@@ -1,5 +1,28 @@
 # Ink production acceptance gates
 
+## Current application delivery goal
+
+The December graphics/application integration must deliver one Ink-authored
+Rigamaroll application and complete Ink Studio in the same libraries, with
+generated generic platform hosts. It includes general graphics capabilities,
+source-bound constraints/refinement proofs, CPU/GPU/format/layout/boundary
+selection, rendering/learning loops, web/Apple/Windows exports and coherent
+independent-package publication. No application-specific handwritten Rust,
+JavaScript or WGSL is to remain. Generic platform adapters belong in the runtime.
+
+The strict game performance gate requires every declared comparable metric to
+be non-regressing. Selected images, shader compilation, algorithm comparisons or
+faster individual scenes cannot close it. Current numerical libraries still have
+native compatibility differences; complete frame/game adoption is open.
+Correctness, applicability and comparable offline profitability remain separate;
+the runtime must not run profitability probes. Keep the conservative baseline
+when comparable evidence is missing.
+
+[Current development and remaining tasks](docs/current-development.md) records
+bounded progress and open gates. The local generated ledger is
+`coverage/TASKS.md`; it is not a percentage estimate or a published release
+receipt. The broader language and assurance obligations below remain required.
+
 The objective remains the broad language in
 [the specification](docs/language-specification-draft.md), with fair evaluation
 against C, C++ and Rust. The executable subset and its evidence are documented

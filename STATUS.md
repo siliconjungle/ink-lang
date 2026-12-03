@@ -1,7 +1,8 @@
 # Implementation status
 
-Overview reviewed **13 October 2026** against the distribution and its independently
-versioned packages. Ink is a working prototype. Execution, proof-based replacement
+Current-development overview reviewed **3 December 2026**. The older integrated
+milestones below retain their original revisions and evidence; they were not all
+rerun on this date. Ink is a working prototype. Execution, proof-based replacement
 and measured performance have different coverage; the full design draft is wider
 than all three. Package changes become distribution features only when their pins
 are integrated here. Work being integrated is listed separately below.
@@ -10,6 +11,27 @@ Read [the philosophy and ambitions](docs/vision.md), [the design draft](docs/lan
 [benchmark evidence](BENCHMARKS.md) and [production acceptance gates](PLAN.md).
 Historical counts and milestone receipts are preserved in
 [the previous status snapshot](docs/history/implementation-status-through-2026-10-11.md).
+
+## Current graphics and application integration
+
+This work is local and not yet a coherent published package release. See
+[current development](docs/current-development.md) for the full remaining scope,
+[typed graphics](docs/graphics-source.md), [render frames](docs/render-frames.md),
+[the application protocol](docs/applications.md), and
+[authored numerical libraries](docs/numerical-libraries.md).
+
+Rigamaroll's main renderer is authored in typed Ink. Native image comparisons,
+selected real WebGPU/WebGL2 scenes, bounded compute entries and generated generic
+application fixtures have evidence. Complete browser-scene equality, full
+game/Studio application integration, native/browser exports, graphics proof and
+learning integration, and the strict whole-game performance gate remain open.
+The shipped game still uses its original host integration.
+
+Eleven ordinary Ink numerical functions now pass 38,788 algorithm
+comparisons across reference/native/JavaScript/Wasm. Some results differ from the
+original platform maths, so they have not replaced it in the game. CPU fallback
+checks are not GPU execution. The local task ledger has 31 completed tasks out of
+46; differing task sizes make this unsuitable as an overall completion percentage.
 
 ## Recent integrated capabilities
 
@@ -177,9 +199,9 @@ Several changes contribute:
 - **[In-place appends](docs/in-place-reuse.md).** The JavaScript and C
   backends reuse storage, from a unique-ownership analysis.
 
-[Selection without timings](planner/docs/work-model.md) validated for counted
+[Selection without timings](https://github.com/siliconjungle/ink-planner/blob/c3e7ae6aadf8ab226481452c1e2065fa0c95b07b/docs/work-model.md) validated for counted
 JavaScript iterations and was rejected for reference-interpreter fuel.
-[Equality saturation and modular planning](planner/docs/search-modes.md) are
+[Equality saturation and modular planning](https://github.com/siliconjungle/ink-planner/blob/c3e7ae6aadf8ab226481452c1e2065fa0c95b07b/docs/search-modes.md) are
 opt-in search modes. Two-key table lemmas certify that removals commute even
 for equal keys.
 

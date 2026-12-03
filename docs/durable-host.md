@@ -59,7 +59,7 @@ publication. If the Wasm module traps, reopen with a fresh module instance.
 Complete Rust projects include the same durable protocol and a native runner:
 
 ```sh
-ink build examples/inventory.lang -o build/inventory
+ink build examples/inventory.ink -o build/inventory
 build/inventory history.json --durable data/inventory.inkstate
 ```
 

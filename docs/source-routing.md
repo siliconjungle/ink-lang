@@ -37,7 +37,7 @@ Transactions, application events, async cancellation and persistent state need
 additional observation and protocol contracts.
 
 The core does not know whether a backend exists or a placement is profitable.
-Physical ABI, ownership/copying, transfer, synchronisation, C/WGSL generation and
+Physical ABI, ownership/copying, transfer, synchronisation, Rust/WGSL generation and
 existing native/Wasm/shader toolchains remain trusted. Hashes identify compiled
 assets and modules; they do not prove transport or code-generation correctness.
 The distribution now connects this witness to the independent GPU backend:
@@ -45,12 +45,12 @@ The distribution now connects this witness to the independent GPU backend:
 ```sh
 python3 planner/ink_planner/source_routing.py --core core.json --entry entry \
   --placements placements.json --compiler ./ink -o route.json
-ink build core.json --core --route route.json --target webgpu --zig /path/to/zig -o bundle
+ink build core.json --core --route route.json --target webgpu -o bundle
 ```
 
 Placements are externally supplied `{"bulk":"gpu","finish":"cpu"}`. In this
-backend, `gpu/gpu` maps to WebGPU or native wgpu; `c/cpu` maps to Wasm or native
-compiled C. The core neither recognises nor ranks these labels. The backend
+backend, `gpu/gpu` maps to WebGPU or native wgpu; `rust/cpu` maps to Wasm or native
+compiled Rust. The core neither recognises nor ranks these labels. The backend
 rejects unsupported placements before emission. The route is embedded into
 browser code and native assets from the checked witness; arbitrary runtime JSON
 is not accepted as a correctness certificate.
@@ -65,7 +65,7 @@ GPU-unavailable/device/shader/limit failures repeat pure stages on compiled CPU.
 Native hosts use `Engine::call_route`, or the generated CLI `--route ARGS.json`
 and `--route-script INPUT_ARRAYS.json`. Validated word arrays are owned once and
 shared immutably across stages; scalar results return through host values. The
-same WGSL/C functions are used by both hosts. In the literal v1 executor, intermediate GPU buffers stay resident within one
+same WGSL/Rust functions are used by both hosts. In the literal v1 executor, intermediate GPU buffers stay resident within one
 function; scalar results materialise between functions. The separate v2 compute
 API already retains arrays across explicit host-pipeline steps. Connecting those
 resident pipelines to checked source replacement/routing and general async /

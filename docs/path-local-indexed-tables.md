@@ -33,16 +33,18 @@ Legacy observers retain the existing general demand projection.
 Typed Rust functions carry borrowed shared owners through calls. Reconstructing
 an existing immutable edge clones its `Arc`, without allocating another shallow
 node. A borrowed root without an owner retains the existing shallow-copy fallback.
-The standalone C ABI keeps its separate typed borrowing contract.
+The earlier standalone C ABI had a separate typed borrowing contract; that
+backend is retired. Current native and Wasm builds use typed Rust.
 
 Checked functions with up to 64 recursive call sites use explicit typed
-continuation frames in the Rust and standalone C lowerings. Descent records call
+continuation frames in the Rust lowering. Earlier C continuation-frame results
+remain historical evidence. Descent records call
 arguments, and unwinding resumes the checked expression with the recursive result.
 A frame retains completed recursive results and its pending call site.
 Frames may recompute pure terms before a call; this is general control-flow
-lowering, not an optimisation equation. Rust frames and C frame storage cap at
-one million frames and 64 MB. C uses generated native-support allocation routines,
-including on Wasm. Functions with more call sites retain their existing execution
+lowering, not an optimisation equation. The documented continuation frame storage caps are
+one million frames and 64 MB. Current Wasm uses Rust emission; historical C
+allocation routines are not a current target interface. Functions with more call sites retain their existing execution
 strategy. JavaScript uses its existing explicit continuation executor. Long-list
 support does not imply unrestricted recursion or a proof of backend/resource-failure
 correctness. A typed Rust test covers 100,000-row conditional filtering, encode/decode and release.

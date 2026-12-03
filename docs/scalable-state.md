@@ -50,13 +50,14 @@ Bulk operations do not produce a stream of observable intermediate commits.
 ## Execution and storage
 
 Rust and JavaScript direct scans avoid the intermediate values/map arrays. The
-C lowering retains an ordered key carrier, fetches one row per iteration and
-reclaims callback scratch while retaining its numerical accumulator.
+retired C lowering historically retained an ordered key carrier, fetched one row per iteration and
+reclaimed callback scratch while retaining its numerical accumulator.
 Callbacks which require Rust's mutable state receiver use a conservative owned
 row fallback. These storage choices preserve values and order.
 
-C and JavaScript now journal previous optional payloads for affected writes,
-rather than clone every table at change entry. Journals are replayed backwards.
+JavaScript journals previous optional payloads for affected writes,
+rather than clone every table at change entry. The former C implementation
+and its old conformance counts are historical; current CPU builds use Rust/JS/Wasm. Journals are replayed backwards.
 Repeated writes cost repeated frames; checkpoint/restore remains an explicit
 whole logical-state codec boundary. Journal frames and storage slots do not
 appear in portable snapshots. JavaScript reuses its ordered key view until

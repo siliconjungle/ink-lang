@@ -1,5 +1,23 @@
 # Resume Ink functionality work on another computer
 
+## Current graphics/application handoff, 3 December 2026
+
+For the active Rigamaroll/Studio goal, start with
+[current development](docs/current-development.md), the local
+`coverage/TASKS.md`, and `ink-dungeon/ink/APPLICATION-PORT.md` in the sibling
+graphics workspace. Complete both applications in Ink and the shared libraries,
+all required targets, proof/learning/boundary work, strict game performance and
+independent-package/CI publication. This goal is broader than the October
+functionality milestone described in the rest of this historical handoff.
+
+The 11 new numerical functions have 38,788 four-CPU-target comparisons,
+with original native differences explicitly retained. The game still uses its
+original host. Next is complete animated camera/frame assembly and numerical
+compatibility, then full game-loop integration. Do not infer game performance
+from those comparisons or raise reference/source limits to hide integration
+failures. The local task ledger is 31/46 with no stale receipts; major gates stay
+open. Local proof source overlays are not published package-main receipts.
+
 Read this file first, then `AGENTS.md`, `PLAN.md` and the linked domain docs.
 This is a continuation of existing work, not a new optimization research task.
 

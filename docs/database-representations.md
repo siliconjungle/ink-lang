@@ -108,7 +108,7 @@ observations live separately in the database, with unmeasured memory recorded as
 `null`. See `reports/compact-query-performance` for samples and limits.
 
 The database also supplies [fixed-key incremental query maintenance](point-query-delta.md),
-with refresh fallback, and the planner supplies [measured lifecycle selection](../planner/README.md).
+with refresh fallback, and the planner supplies [measured lifecycle selection](https://github.com/siliconjungle/ink-planner/blob/c3e7ae6aadf8ab226481452c1e2065fa0c95b07b/README.md).
 These remain explicit alternatives; correctness does not establish profitability.
 
 ## Compiled execution and migration
@@ -333,7 +333,7 @@ cases and the earlier traversal implementation, live in
 ```sh
 ink execute-representation app.ink request.json calls.json --snapshot-out saved.inksnap
 ink emit-representation app.ink request.json --target javascript -o application.mjs
-ink emit-representation app.ink request.json --target c -o build/application
+ink emit-representation app.ink request.json --target rust -o build/application
 ```
 
 `execute-representation` compiles fixed standalone Rust variants after preflight
@@ -399,7 +399,7 @@ the model proves the contract, not generated machine code. See
 `reports/representation-parity-2026-10-11` for the local validation record.
 
 Filtered u64 sum/count delta definitions and their checked update/migration laws live in
-[`knowledge/research/filtered-aggregate`](../knowledge/research/filtered-aggregate/README.md).
+[`knowledge/research/filtered-aggregate`](https://github.com/siliconjungle/ink-knowledge/blob/7a4d2342427c8e83b5ac6fce3372b6ad6dbda56b/research/filtered-aggregate/README.md).
 The arithmetic and update tactics are external; correctness is independent of profitability.
 
 Caller-trusted code generation and the valid-domain/query-erasure Lean results

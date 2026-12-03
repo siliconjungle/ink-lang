@@ -22,6 +22,16 @@ also contains proposed features.
 [Language reference](https://siliconjungle.github.io/ink-spec-site/reference.html) ·
 [Design and ambitions](docs/vision.md) · [Benchmark evidence](BENCHMARKS.md)
 
+[Documentation index](docs/README.md) ·
+[Current development and remaining work](docs/current-development.md)
+
+The graphics/application stack is being extended in a local development checkout.
+Its [typed graphics](docs/graphics-source.md), [application](docs/applications.md)
+and [numerical libraries](docs/numerical-libraries.md) documentation explicitly
+marks this integration scope. These pages do not mean those changes are already
+published in the pinned main packages, that the game is fully ported, or that
+the strict performance and platform-export gates have passed.
+
 ## Philosophy
 
 **Keep program meaning stable; let implementation knowledge accumulate.**

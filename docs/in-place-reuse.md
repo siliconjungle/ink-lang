@@ -1,8 +1,9 @@
 # In-place list appends
 
 `xs.concat(ys)` builds a new list. When nothing can observe the old `xs`
-afterwards, the JavaScript and C backends now extend `xs`'s storage instead of
-copying it. Accumulating loops that were quadratic become linear:
+afterwards, eligible JavaScript lowering can extend `xs`'s storage instead of
+copying it. Earlier C-backend measurements are historical; C is no longer a
+current target. Eligible accumulating loops can avoid repeated copying:
 
 ```ink
 pub fn distinct(xs:List<u32>)->List<u32>{

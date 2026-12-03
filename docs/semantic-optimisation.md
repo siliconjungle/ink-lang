@@ -9,8 +9,8 @@ Matching and cost estimates cannot authorise a replacement.
 ink emit-core program.ink --optimise knowledge/store/snapshot.json -o selected.json
 ink run program.ink function arguments.json --optimise knowledge/store/snapshot.json
 ink build program.ink --optimise knowledge/store/snapshot.json -o program.o
-ink build program.ink --optimise knowledge/store/snapshot.json --target wasm32 --zig zig -o program.wasm
-ink build program.ink --optimise knowledge/store/snapshot.json --target webgpu --zig zig -o gpu-bundle
+ink build program.ink --optimise knowledge/store/snapshot.json --target wasm32 -o program.wasm
+ink build program.ink --optimise knowledge/store/snapshot.json --target webgpu -o gpu-bundle
 ```
 
 `--optimise` runs the independently versioned, untrusted

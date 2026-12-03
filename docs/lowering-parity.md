@@ -1,8 +1,9 @@
 # Lowering parity
 
-The complete Rust, JavaScript and Wasm paths implement the currently executable
-Ink language. The design draft also describes features that the checker does not
-yet admit; this is not a claim that those features are implemented.
+Rust, JavaScript and Wasm are the general CPU implementations for admitted Ink
+programs. Capability, context and resource limits still apply; this is not full
+language coverage. The design draft also contains unimplemented features.
+See [current development](current-development.md) for graphics/application gates.
 
 | Executable feature | Rust | JavaScript | Wasm | WebGPU / wgpu |
 | --- | --- | --- | --- | --- |
@@ -61,8 +62,8 @@ an unsafe JavaScript Number; use BigInt or exact decimal input. `Int` has the
 explicit `{Int:"decimal"}` wire form. Exceptional floats use `{F32Bits:bits}`.
 Each f32 arithmetic operation rounds separately and canonicalises arithmetic
 NaNs to `0x7fc00000`; transport and negation preserve payload bits. The packed GPU
-emitter implements binary32 using integer lanes. F32 programs bind executable-core
-V7, with cross-target tests including NaN arithmetic and payload transport.
+emitter implements binary32 using integer lanes. F32 operations were introduced at executable-core
+V7; later source constructs can require later semantic versions, with cross-target tests including NaN arithmetic and payload transport.
 
 Graph stages run integer scan, sort and sum and any-type filter and concat as
 parallel multi-pass schedules (block scan, stable radix sort, partial sums,
@@ -90,14 +91,14 @@ that admission boundary. See [checked representations](database-representations.
 ## Validation and trust
 
 `tests/lowering_parity.rs` compares complete native Rust, JavaScript,
-C/Wasm and Rust/Wasm with the reference evaluator. It covers 68 mixed-module
+Rust/Wasm with the reference evaluator. Earlier C/Wasm receipts are historical. It covers 68 mixed-module
 requests plus 10 query/Result-keep boundary requests, including snapshots after
 every result, rollback, near-u64-max versions, events, full-width values, Unicode
 and recursive records. Compiled Rust hosts check the native ABI lifecycle.
 
 ```sh
 cargo test --test lowering_parity
-INK_TEST_ZIG=/path/to/zig cargo test --test lowering_parity -- --nocapture
+INK_TEST_WASM=1 INK_PARITY_REQUIRE_ALL=1 cargo test --test lowering_parity -- --nocapture
 INK_TEST_WGPU=1 cargo test --test lowering_parity -- --nocapture
 ```
 
@@ -143,7 +144,7 @@ coverage contract, not proof that a status label implements a capability.
 # Full audit defaults to ALL targets and currently exits nonzero on GPU gaps.
 python3 tools/check_feature_parity.py --receipt build/enforced-parity/all-audit.json
 # Complete CPU conformance; Wasm must be configured and cannot silently skip.
-INK_TEST_ZIG=/path/to/zig python3 tools/check_feature_parity.py --scope cpu --run
+INK_TEST_WASM=1 INK_PARITY_REQUIRE_ALL=1 python3 tools/check_feature_parity.py --scope cpu --run
 ```
 
 CPU CI uses the second command. GPU CI requires actual dispatch for the eligible
@@ -172,7 +173,7 @@ is unchanged; recursive state executes on the host. The narrower fixed source
 representation model is described in [database representations](database-representations.md).
 
 `tests/representation_parity.rs` supplies the shared replies/errors/events/exact
-snapshot gate. It runs Wasm lanes when INK_TEST_ZIG is set, including in CI.
+snapshot gate. It runs Wasm lanes when INK_TEST_WASM is set; INK_PARITY_REQUIRE_ALL=1 forbids silently skipping them.
 No backend emitter is mechanically verified by that differential gate.
 
 Resident stage-graph feedback now captures source buffers before simultaneous

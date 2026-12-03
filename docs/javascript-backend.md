@@ -84,7 +84,8 @@ reference interpreter's exact fuel accounting.
 
 ## Browser backend selection
 
-WebGPU bundles include `program.mjs`, `cpu.wasm` and shaders. Explicit JavaScript,
+WebGPU bundles include `program.mjs`, shaders and compiled Rust/Wasm CPU state
+at the path recorded in `manifest.cpu`. Explicit JavaScript,
 CPU or GPU selection remains available. Automatic selection applies `ink-abi`'s
 Rust decision implementation through Wasm to already eligible candidates and
 saved, target-bound profiles. Missing comparable evidence retains the compiled
@@ -98,7 +99,7 @@ resident; typed bridges and complete output materialisation are included in
 training. Measured startup is amortised over expected calls. Missing comparable
 CPU evidence or workload domains retain CPU. See
 [execution policies and mixed placement](adaptive-execution.md) for limits,
-profiling and frozen holdout evidence. Native wgpu bundles use their C CPU fallback.
+profiling and frozen holdout evidence. Native wgpu bundles use their generated Rust CPU fallback.
 Browser source editing remains separate work. Stateful calls never enter
 speculative selection.
 

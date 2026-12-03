@@ -1,25 +1,27 @@
 # WebAssembly ABIs
 
-The current `wasm32` target compiles the same pure collection programs as the native target. Stateful programs use the separate typed Rust path described below.
+Current native and Wasm builds use the same typed Rust state/pure emission.
+The former pure C/Zig pointer ABI is retired. Rust/Cargo and the
+`wasm32-unknown-unknown` target are required:
 
 ```sh
-lang build examples/kernels.lang --target wasm32 --zig /path/to/zig -o build/kernels.wasm
+rustup target add wasm32-unknown-unknown
+ink build examples/hello.ink --target wasm32 -o build/hello.wasm
 ```
 
-The compiler emits portable C and invokes Zig's Clang/LLD toolchain for a freestanding wasm32 module with SIMD enabled. It requires no WASI or JavaScript imports. JavaScript hosts instantiate it using the standard WebAssembly API.
+The build retains generated Rust project/source and plan metadata beside the
+module. Use the generated host adapters and shared value/wire ABI, rather than
+assuming old `lang_fn_NAME` scalar exports or a borrowed raw-list pointer layout.
+Compiled state modules have no WASI/JavaScript imports; standard WebAssembly
+hosts instantiate them. The `lang_*` names below are retained ABI symbols and
+are independent of the primary CLI name `ink`.
 
-Each exported source function is named `lang_fn_NAME`. Scalar `u64` parameters and results use Wasm `i64`, exposed as JavaScript BigInt. Interpret the result with `BigInt.asUintN(64, result)` for unsigned semantics. Boolean values use Wasm `i32` with 0/1 values.
-
-The latest [filtered pure validation](../reports/filter-proof-wasm-phase1/REPORT.md) passes 4,476 shared checks over three import-free modules in each of Node/V8 and an actual Chromium browser. It covers checked filter implementations, scalar calls, lazy branches, conditional right folds, nested temporary collections, borrowed-input preservation and memory growth. Run `python3 bench/filter-wasm.py`, then `python3 bench/filtered/serve.py` and open the printed URL for browser reproduction. The archived results are correctness observations, not a Wasm execution-speed ranking.
-
-A `List<u64>` parameter becomes two `i32` parameters: a byte offset into exported linear memory and an element count. Elements are little-endian 64-bit unsigned integers, eight-byte aligned. The host must supply a valid, non-overflowing range inside memory. A list is read-only for the duration of the call. The module does not retain the pointer.
-
-The host can use exported `__heap_base` as the start of host-owned input buffers and grow exported `memory` as needed. Recreate JavaScript typed-array views after memory growth. Do not place inputs inside the stack or static-data region below `__heap_base`. Literal collection stages now use an internal frame-based bump allocator that grows memory and protects the ranges of every borrowed input. It reclaims released trailing blocks and resets temporary storage at function return; input pointers are never retained. Freed holes can remain until the frame exits. Allocation/overflow failures trap. There is no host allocation API or concurrent access protocol in this pure ABI.
-
-The pure-module tests run in Node/V8. The stateful path below has also been exercised in an actual browser. Neither path currently imports host capabilities.
-
-`python3 bench/wasm.py` builds both the baseline and imported-knowledge variants, validates their binary format and checks them against independent BigInt arithmetic, including overflow and empty arrays. This correctness test is not a browser performance benchmark. `python3 bench/collection-wasm.py` additionally checks database-selected folds, right-fold ordering, shadowing, temporary list arguments, multiple borrowed inputs and memory growth; its 4,416 Node/V8 checks are archived under `reports/collection-proof-wasm-phase1`.
-
+Browser application builds can explicitly select `--web-cpu wasm32` through
+[build-app](applications.md). Complete GPU bundles use Rust/Wasm CPU state at
+`manifest.cpu`; it is CPU execution, not GPU conformance. Exact integers,
+float payloads, events, rollback and portable checkpoints retain the shared ABI.
+Historical collection/state validation reports keep their original toolchains,
+counts and scope; they are not fresh validation of the current build.
 
 ## Stateful modules: ABI version 1
 
@@ -27,12 +29,14 @@ The pure-module tests run in Node/V8. The stateful path below has also been exer
 
 ```sh
 rustup target add wasm32-unknown-unknown
-python3 dev.py build --bin lang
-target/debug/lang emit-state examples/inventory.lang --wasm-abi -o build/inventory-wasm
-python3 dev.py build --release --lib --target wasm32-unknown-unknown --manifest-path build/inventory-wasm/Cargo.toml
+cargo build --locked --bin ink
+target/debug/ink emit-state examples/inventory.ink --wasm-abi -o build/inventory-wasm
+cargo build --release --lib --target wasm32-unknown-unknown --manifest-path build/inventory-wasm/Cargo.toml
 ```
 
-The result is `build/inventory-wasm/target/wasm32-unknown-unknown/release/compiled_state.wasm`. `--maintenance PACKAGE.json` and `--bounded-totals` select the same existing certificate and range-checked cache choices as native execution. These choices still use the transitional domain-specific checkers; this ABI does not move optimisation laws into the general proof database.
+The result is `build/inventory-wasm/target/wasm32-unknown-unknown/release/compiled_state.wasm`. Legacy `--maintenance`, `--bounded-totals` and storage-policy flags are removed.
+Current [source-bound representations](database-representations.md) require
+separate checked evidence; an ABI does not grant optimisation authority.
 
 The module exports memory and the following functions, with no WASI or JavaScript imports. It is single-threaded. State and buffer handles occupy one monotonic, nonzero u32 identity space and are never reused. Passing the wrong kind of handle is rejected. This is a trusted-host interface: a host can directly overwrite linear memory, so it must access only its allocated buffers.
 
@@ -81,7 +85,7 @@ The ABI reserves an output slot and enough byte accounting capacity before invok
 
 Portable snapshots have identical bytes across the reference interpreter, native executables and Wasm implementations of the same program. Physical caches are rebuilt on restore. The format preserves commit version and pending outbox entries. It is a checkpoint protocol, not a storage adapter, write-ahead log or schema migration mechanism.
 
-### Reproduction and evidence
+### Historical reproduction and evidence
 
 `python3 bench/state-wasm.py` builds five implementations: inventory scanning/maintenance and u64-key scanning/maintenance/bounded u128 maintenance. It produces independent reference fixtures, runs native continuation, restores those checkpoints in a different Wasm implementation of the same program, compares every subsequent outcome and full snapshot bytes, acknowledges pending events, and returns a Wasm checkpoint to another native implementation for more future calls. The generated fixtures require nontrivial pending outboxes and acknowledgement that retains the newest event; operation and key selection use distinct bits of the deterministic generator.
 

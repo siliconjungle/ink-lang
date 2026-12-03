@@ -1,12 +1,17 @@
 # Ink Language Specification Draft
 
-**Draft 0.1 — implementation overview updated 12 October 2026**
+**Draft 0.1 — design draft; current-development cross-check 3 December 2026**
 
 This language describes data, permitted changes, and required results. Its compiler may change algorithms, storage layouts and execution schedules when it can establish that observable behaviour is preserved. A growing database distributes reusable transformations together with machine-checkable proofs. Local measurements help select the implementations that actually perform well.
 
 The performance ambition is to compete with expert implementations on specified workloads and hardware, then extend that coverage. No language can promise to be the fastest on every program. The engineering objective is to remove avoidable work, approach hardware limits on the remaining work, and make improvements reusable.
 
 This is the full design draft for Ink. The compiler implements the subset described in [STATUS.md](../STATUS.md); the draft is not a claim that every feature below exists. [Philosophy and ambitions](vision.md) explains the organising ideas and current research direction. The executable core contract below describes the current shared representation. The `ink` command is primary; `lang` remains a compatibility command for archived experiments.
+
+Current graphics, application and numerical work is summarized separately in
+[current development](current-development.md). Proposed commands/constructs later
+in this draft are not a current CLI reference. Use [installation](installation.md)
+and the domain guides for executable examples.
 
 ## Implemented architecture
 
@@ -26,7 +31,7 @@ execution and general evidence checking. It builds independently. The
 | --- | --- |
 | [ink-knowledge](https://github.com/siliconjungle/ink-knowledge) | Immutable entries, authenticated snapshots, typed discovery and performance observations |
 | [ink-planner](https://github.com/siliconjungle/ink-planner) | Bounded compositional search, applicability proofs and plan selection |
-| [ink-runtime](https://github.com/siliconjungle/ink-runtime) | Checked-graph execution, host ABIs, scheduling, profiling, bundle assembly and pure fallback |
+| [ink-runtime](https://github.com/siliconjungle/ink-runtime) | Checked-graph execution, host ABIs, scheduling, saved-profile decisions, bundle assembly and pure fallback |
 | [Lowerings](backend-packages.md) | Rust/Wasm/JavaScript target emission and WGSL/WebGPU/wgpu device operations |
 
 Each canonical knowledge entry has a content identity, kind, semantics version,
@@ -900,7 +905,7 @@ The criterion for success is a measured advantage on declared workload classes a
 | Initial knowledge store | Immutable rules, local import, pinned dependencies | Imported rules are checked and demonstrably change eligible compilation plans |
 | Incremental execution | Proved sum/count maintenance and basic fusion | Certificates cover all supported update and error paths |
 | Persistence and Wasm | Logical snapshots, recovery, host ABI, browser example | Native-to-Wasm state round trips preserve logical observations |
-| Adaptive runtime | Profiling, bounded search, safe migration, rollback of implementation choice | Distribution shifts preserve behaviour and adaptation costs are measured |
+| Adaptive execution design | Offline profiling/search, checked plans, explicit safe migration | Distribution shifts preserve behaviour and adaptation costs are measured |
 | Expanded search | Representation synthesis, richer operators, shared registry | New knowledge improves selected workloads without widening the trust policy |
 | Deeper verification | Lowering/runtime models and checked executable paths | Stronger claims are supported by an explicit end-to-end argument |
 

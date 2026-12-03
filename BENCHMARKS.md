@@ -1,5 +1,21 @@
 # Benchmark evidence
 
+## Current graphics and numerical validation
+
+The [graphics/application development summary](docs/current-development.md)
+separates shader diagnostics from complete-game acceptance. The strict game
+performance gate remains open. The latest retained integer-grid shader candidate
+matches 165 frozen native images, but three alternating paired shader-only rounds
+include higher medians: entrance p50 +0.66% and p95 +4.05%. The candidate is not
+adopted as the normal release. These are one-host shader-isolation observations,
+not complete game FPS or cross-platform performance results.
+
+The [numerical libraries](docs/numerical-libraries.md) have 38,788 exact finite
+algorithm comparisons across four CPU implementations. These are correctness
+observations, not performance benchmarks, universal error proofs or evidence that
+native game maths can be replaced. Earlier benchmark reports below remain tied
+to their recorded sources, toolchains and workloads.
+
 Ink's performance ambition is competitive complete execution on specified
 workloads and hardware. Current evidence shows reusable improvements over earlier
 Ink, sometimes approaching strong handwritten controls. It does not establish

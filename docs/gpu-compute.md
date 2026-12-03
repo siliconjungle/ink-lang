@@ -7,22 +7,22 @@ source types. Build `examples/particles.ink` to produce browser WebGPU, native
 wgpu and compiled CPU implementations of the same program.
 
 ```sh
-cargo run -- build examples/particles.ink --target webgpu --zig /path/to/zig -o build/particles
+cargo run -- build examples/particles.ink --target webgpu -o build/particles
 cargo build --release --locked --manifest-path build/particles/native/Cargo.toml
 build/particles/native/target/release/ink-gpu-program --pipeline examples/particles.pipeline.json --backend auto
 ```
 
 The semantic core builds without knowledge or lowering packages. The distribution
-assembles pinned planner, runtime and lowerers. C emits compiled CPU fallback;
+assembles pinned planner, runtime and lowerers. Rust emits compiled CPU fallback;
 GPU emits WGSL and owns device adapters; `ink-runtime` owns bundle assembly,
 browser/native host assembly, shared saved-model decisions, scheduling and fallback.
 GPU shader emission is independent; general recursive host lanes reuse literal
-C and JavaScript representation emission. `ink-abi` owns packed layouts and the
+Rust and JavaScript representation emission. `ink-abi` owns packed layouts and the
 common decision implementation.
 
 A GPU bundle contains a standalone pinned wgpu project. Compatible adapters and
 drivers are required for GPU execution. The browser uses Wasm CPU fallback; the
-native host links generated C. Neither host links an Ink interpreter.
+native host links generated Rust. Neither host links an Ink interpreter.
 
 ## Source operations
 
@@ -105,9 +105,10 @@ each statement counts toward the total emission budget.
 
 Stateful programs, exact Int arrays, opaque values and nested heap structures
 use the complete CPU host. See [lowering parity](lowering-parity.md) for mixed
-module assembly, host APIs and resource boundaries. There is no source-level
-scatter, f32 reduction tree, graphics renderer or stateful GPU execution, and
-feedback that grows a list (for example `xs.concat(ys)` fed back to `xs`) runs
+module assembly, host APIs and resource boundaries. This pure-compute interface supplies no source-level scatter, f32 reduction tree
+or stateful GPU execution. Raster rendering uses the separate [typed graphics](graphics-source.md)
+and [render-frame](render-frames.md) interfaces. Feedback
+that grows a list (for example `xs.concat(ys)` fed back to `xs`) runs
 on the CPU.
 
 `matrix4` in the particle example demonstrates indexed reads and a bounded
@@ -134,7 +135,7 @@ and tree order, so their summaries can differ from CPU reductions. They do not
 change the stored source values or grant source rewrite authority.
 
 The reference evaluator and generated CPU code use binary32 arithmetic without
-fast-math; C contraction is disabled. Hosts round finite JSON numbers to f32 at
+fast-math; source multiply/add boundaries are preserved. Hosts round finite JSON numbers to f32 at
 input. Explicit `{"F32Bits": unsigned_32_bit_value}` preserves exceptional CPU
 values; a non-finite input forces the entire pipeline to CPU. A finite input does
 not prove that every intermediate stays finite. Programs relying on overflow,
@@ -294,12 +295,11 @@ for offline measurement. `INK_GPU_DISABLE=1` exercises compiled native CPU fallb
 ## Ownership, limits and selection
 
 The packed ABI is little-endian 32-bit lanes, with record fields in declaration
-order and vectors unpadded. Each generated C type has a layout size assertion.
-The C boundary copies inputs into aligned call storage, preserving borrowed
-inputs. Results are owned by the call arena until `ink_compute_reset`; native
-and Wasm hosts copy results before resetting. Direct C callers must reset their
-thread-local arena after consuming returned values. Nested/recursive layouts
-are rejected before lowering.
+order and vectors unpadded. The shared ABI derives and checks layouts; typed
+Rust/native and Rust/Wasm CPU bridges preserve captured inputs and copy results
+before releasing temporary call storage. The retired C call-arena/reset API is
+not a current build interface. Unsupported nested/recursive device layouts
+retain the complete compiled CPU path rather than acquiring a GPU representation.
 
 Pipelines are limited to 64 steps, 1,000,000 iterations (per `pipeline` call or
 per session `step`), 64Mi total dispatches and a 256 MiB GPU live-buffer budget

@@ -41,8 +41,8 @@ The next step is to connect actual source row codecs and map operations to a sha
 
 ```sh
 python3 dev.py test
-target/release/lang verify-library knowledge/research/table-undo/lock.json
-target/release/lang verify-library knowledge/research/table-undo-snapshot/lock.json
+target/release/ink verify-library knowledge/research/table-undo/lock.json
+target/release/ink verify-library knowledge/research/table-undo-snapshot/lock.json
 python3 tools/audit_table_undo.py
 ```
 

@@ -102,7 +102,7 @@ which the generated `&mut self` invocation excludes.
 ### P3: always-abort elimination (work skipping)
 
 *Applicability.* A proof that every path through the body ends in `Err`. The plan
-then evaluates only the error decision. In `examples/state-benchmark.lang`:
+then evaluates only the error decision. In `examples/state-benchmark.ink`:
 
 ```text
 change fail(key) { restock(key,7)?; restock(key,9)?; return Err(Error.Overflow); }
