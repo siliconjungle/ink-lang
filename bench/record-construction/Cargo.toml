@@ -1,0 +1,13 @@
+[package]
+name="ink-record-construction-bench"
+version="0.1.0"
+edition="2021"
+publish=false
+[workspace]
+[dependencies]
+ink-core={path="../../core"}
+serde_json={version="1",features=["float_roundtrip"]}
+sha2="0.10"
+[[bin]]
+name="ink-record-construction-bench"
+path="main.rs"

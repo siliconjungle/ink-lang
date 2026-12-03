@@ -84,6 +84,14 @@ a base of a different nominal type. Updates elaborate to existing typed lexical
 bindings, field projections and record constructors; no new core operation or
 optimisation authority is introduced.
 
+The frontend constructs the generated projections once, while source bases and
+overrides still pass through ordinary lexical elaboration. Private construction
+continuations disappear before core admission. Generated names, field order,
+ownership checks and the deepest generated nesting remain unchanged; the
+200,000-step elaboration and independent source/core bounds are retained. This
+is compiler construction machinery, not a program rewrite, layout choice or
+profitability decision.
+
 Executable callbacks accept `fn(a,b)=>a+b` and signatures `fn(T,T)->T`, as do
 external laws. They elaborate to existing curried lambdas. Callback templates
 check every argument and the final result, preserve lexical capture and evaluate

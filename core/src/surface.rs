@@ -69,6 +69,7 @@ impl SurfaceProgram {
             instances: BTreeMap::new(),
             pending_functions: Vec::new(),
             work: MAX_ELABORATION_STEPS,
+            prepared_records: BTreeMap::new(),
             locals: BTreeSet::new(),
             callback_types: self.callback_types,
             fresh: 0,
@@ -300,6 +301,7 @@ impl SurfaceProgram {
             e.replace_function(index, function);
             e.instance_contract(&base, &instance, &bindings, &args, 0)?;
         }
+        if !e.prepared_records.is_empty(){return Err("unconsumed record construction continuation".into());}
         p.contracts.learning.adaptive.extend(e.output.contracts.learning.adaptive);
         p.contracts.specifications.extend(e.output.contracts.specifications);
         p.contracts.implementations.extend(e.output.contracts.implementations);
@@ -336,6 +338,10 @@ struct Elaborator {
     instances: BTreeMap<String, String>,
     pending_functions: Vec<(usize, Function, BTreeMap<String, Type>, String, Vec<Type>)>,
     work: usize,
+    // Private construction continuations for record-spread projections. Source
+    // operands still elaborate in ordinary lexical order; these entries never
+    // enter executable core or grant checking/rewrite authority.
+    prepared_records: BTreeMap<String,(String,Vec<(String,Expr)>)>,
     locals: BTreeSet<String>,
     callback_types: BTreeMap<String, (Type, Type)>,
     local_types: BTreeMap<String, Type>,
@@ -593,6 +599,28 @@ impl Elaborator {
                 *e = Expr::Num(constant(&env[n]).unwrap() as u64);
             }
             Expr::Call(n, args) => {
+                if let Some((name,fields))=self.prepared_records.remove(n) {
+                    if !args.is_empty(){return Err("record construction continuation arguments".into());}
+                    let Type::Named(target)=self.ty(&Type::Named(name),env,depth+1)? else {
+                        return Err("record constructor requires a record type".into());
+                    };
+                    for (_,value) in &fields {
+                        // Each projection is constructed once. Retain the
+                        // former tree's deepest nesting check and fresh-name
+                        // sequence without revisiting its already bound base.
+                        match value {
+                            Expr::Var(local) if self.locals.contains(local) && !env.contains_key(local)=>{
+                                self.step(depth+1)?;self.fresh_prefix();
+                            }
+                            Expr::Field(base,_) if matches!(base.as_ref(),Expr::Var(local) if self.locals.contains(local) && !env.contains_key(local))=>{
+                                self.step(depth+2)?;self.fresh_prefix();self.fresh_prefix();
+                            }
+                            _=>return Err("record construction continuation scope".into()),
+                        }
+                    }
+                    *e=Expr::Record(target,fields);
+                    return Ok(());
+                }
                 if self.matches.contains_key(n) {
                     *e = self.elaborate_match(n, args, env, depth + 1)?;
                     return self.expr(e, env, depth + 1);
@@ -688,14 +716,30 @@ impl Elaborator {
                         }
                         bindings.push((local, ty, value.clone()));
                     }
-                    let mut body = Expr::Record(n.clone(), fields.into_iter().map(|(field, _)| {
+                    let fields = fields.into_iter().map(|(field, _)| {
                         let value = if let Some(local) = overrides.get(&field) {
                             Expr::Var(local.clone())
                         } else {
                             Expr::Field(Box::new(base_expression.clone()), field.clone())
                         };
                         (field, value)
-                    }).collect());
+                    }).collect::<Vec<_>>();
+                    let direct=fields.iter().all(|(_,value)|{
+                        let local=match value {
+                            Expr::Var(local)=>Some(local),
+                            Expr::Field(base,_)=>if let Expr::Var(local)=base.as_ref(){Some(local)}else{None},
+                            _=>None,
+                        };
+                        local.is_some_and(|local|!env.contains_key(local) &&
+                            (self.locals.contains(local)||bindings.iter().any(|(name,_,_)|name==local)))
+                    });
+                    let mut body=if direct {
+                        // The spread prefix is already hygienic against every
+                        // source name, including names with this suffix.
+                        let marker=format!("{prefix}_record");
+                        self.prepared_records.insert(marker.clone(),(n.clone(),fields));
+                        Expr::Call(marker,vec![])
+                    }else{Expr::Record(n.clone(),fields)};
                     // Evaluate the base once, then overrides in written order.
                     // Ordinary typed lets/fields retain affine ownership checks;
                     // no record update operation enters executable core.
