@@ -247,6 +247,7 @@ jobs:
         subprocess.run(['git','fetch','--no-recurse-submodules','--depth=1','origin',r['commit'],r['source']],check=True)
         PYCORE
         cargo test --test contract_fixtures --test checked_emission -- --nocapture
+        cargo test --test projected_arrays -- --nocapture
         cargo test --manifest-path core/Cargo.toml --offline
         python3 tools/check_core_package.py core-package.json --log build/private-core-validation.log --receipt build/private-core-validation.json
         python3 reports/learned-programs-2026-10-16/audit.py --ink target/debug/ink
@@ -1397,6 +1398,12 @@ jobs:
           build/frozen-composition-128-browser.json
           build/composed-artifact-browser.json
           build/composed-512-artifact-browser.json
+          build/composed-512-artifact/*.json
+          build/composed-512-artifact/*.snapshot
+          build/composed-512-artifact/program/*.json
+          build/composed-512-artifact/program/gpu/**/*.wgsl
+          build/composed-512-artifact/program/gpu/**/ink-device.mjs
+          build/composed-512-artifact/program/gpu/**/checks.json
           build/shared-model-prefix-browser.json
           build/shared-model-prefix-history/scope.json
           build/trained-build-validation/composed-browser-artifact.json
