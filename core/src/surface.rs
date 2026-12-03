@@ -1782,6 +1782,12 @@ fn constant(t: &Type) -> Option<u32> {
 }
 
 fn surface_names(p: &Program) -> LangResult<BTreeSet<String>> {
+    // Literal leaves cannot reserve an identifier. Do not enqueue them for a
+    // second visit; ordinary elaboration/checking still processes every value.
+    // All name-bearing forms and their children retain the existing bound.
+    fn push<'a>(work:&mut Vec<&'a Expr>,e:&'a Expr){
+        if !matches!(e,Expr::Num(_)|Expr::Float(_)|Expr::Double(_)|Expr::Bool(_)|Expr::String(_)|Expr::Unit){work.push(e);}
+    }
     let mut names = BTreeSet::new();
     let mut expressions = vec![];
     let mut statements = vec![];
@@ -1790,7 +1796,7 @@ fn surface_names(p: &Program) -> LangResult<BTreeSet<String>> {
         for (n, _) in &f.params {
             names.insert(n.clone());
         }
-        expressions.push(&f.body);
+        push(&mut expressions,&f.body);
     }
     for a in &p.actions {
         names.insert(a.name.clone());
@@ -1801,13 +1807,14 @@ fn surface_names(p: &Program) -> LangResult<BTreeSet<String>> {
     }
     for d in p.states.iter().chain(&p.keeps) {
         names.insert(d.name.clone());
-        expressions.push(&d.value);
+        push(&mut expressions,&d.value);
     }
     for r in &p.rules {
         for (n, _) in &r.params {
             names.insert(n.clone());
         }
-        expressions.extend([&r.from, &r.to]);
+        push(&mut expressions,&r.from);
+        push(&mut expressions,&r.to);
     }
     let mut remaining = 100_000usize;
     while let Some(s) = statements.pop() {
@@ -1817,11 +1824,11 @@ fn surface_names(p: &Program) -> LangResult<BTreeSet<String>> {
         match s {
             Statement::Let(n, _, e) | Statement::Emit(n, e) => {
                 names.insert(n.clone());
-                expressions.push(e);
+                push(&mut expressions,e);
             }
-            Statement::Return(e) | Statement::Expr(e) => expressions.push(e),
+            Statement::Return(e) | Statement::Expr(e) => push(&mut expressions,e),
             Statement::If(c, a, b) => {
-                expressions.push(c);
+                push(&mut expressions,c);
                 statements.extend(a);
                 statements.extend(b);
             }
@@ -1837,25 +1844,26 @@ fn surface_names(p: &Program) -> LangResult<BTreeSet<String>> {
             }
             Expr::Let(n, _, a, b) => {
                 names.insert(n.clone());
-                expressions.extend([a.as_ref(), b.as_ref()]);
+                push(&mut expressions,a);
+                push(&mut expressions,b);
             }
             Expr::Lambda(n, b) => {
                 names.insert(n.clone());
-                expressions.push(b);
+                push(&mut expressions,b);
             }
-            Expr::Neg(x) | Expr::Try(x) | Expr::Field(x, _) => expressions.push(x),
-            Expr::Binary(_, a, b) => expressions.extend([a.as_ref(), b.as_ref()]),
+            Expr::Neg(x) | Expr::Try(x) | Expr::Field(x, _) => push(&mut expressions,x),
+            Expr::Binary(_, a, b) => {push(&mut expressions,a);push(&mut expressions,b);},
             Expr::Call(n, args) => {
                 names.insert(n.clone());
-                expressions.extend(args);
+                for a in args{push(&mut expressions,a);}
             }
             Expr::Method(x, _, args) => {
-                expressions.push(x);
-                expressions.extend(args);
+                push(&mut expressions,x);
+                for a in args{push(&mut expressions,a);}
             }
             Expr::Record(n, fields) => {
                 names.insert(n.clone());
-                expressions.extend(fields.iter().map(|(_, e)| e));
+                for (_,e)in fields{push(&mut expressions,e);}
             }
             _ => (),
         }
@@ -1911,5 +1919,33 @@ mod tests {
         assert_eq!(module.program().functions.len(),1400);
         let error = large_surface(2800).elaborate().unwrap_err();
         assert!(error.contains("surface elaboration budget exceeded"), "{error}");
+    }
+    #[test]
+    fn name_collection_skips_literal_leaves_but_keeps_all_identifier_forms(){
+        let mut args=vec![Expr::Num(0);100_001];
+        args.extend([
+            Expr::Float(0),Expr::Double(0),Expr::Bool(false),Expr::String("__ink_surface_0".into()),Expr::Unit,
+            Expr::Var("__ink_surface_1".into()),
+            Expr::Let("__ink_surface_2_base".into(),None,Box::new(Expr::Num(1)),Box::new(Expr::Var("local".into()))),
+            Expr::Lambda("__ink_surface_3".into(),Box::new(Expr::Var("lambda_body".into()))),
+            Expr::Neg(Box::new(Expr::Var("negated".into()))),
+            Expr::Try(Box::new(Expr::Var("tried".into()))),
+            Expr::Field(Box::new(Expr::Var("receiver".into())),"not_a_variable".into()),
+            Expr::Binary("+".into(),Box::new(Expr::Var("left".into())),Box::new(Expr::Var("right".into()))),
+            Expr::Method(Box::new(Expr::Var("list".into())),"not_a_variable".into(),vec![Expr::Var("argument".into())]),
+            Expr::Record("RecordType".into(),vec![("not_a_variable".into(),Expr::Var("field_value".into()))]),
+        ]);
+        let mut p=large_surface(1).program;
+        p.functions[0].params=vec![("parameter".into(),Type::U32)];
+        p.functions[0].body=Expr::Call("callee".into(),args);
+        let expected=["entry_0","parameter","callee","__ink_surface_1","__ink_surface_2_base","local","__ink_surface_3","lambda_body","negated","tried","receiver","left","right","list","argument","RecordType","field_value"].into_iter().map(str::to_owned).collect();
+        assert_eq!(surface_names(&p).unwrap(),expected);
+    }
+
+    #[test]
+    fn name_bearing_nodes_still_exhaust_the_unchanged_collection_bound(){
+        let mut p=large_surface(1).program;
+        p.functions[0].body=Expr::Call("callee".into(),vec![Expr::Var("same_name".into());100_000]);
+        assert_eq!(surface_names(&p).unwrap_err(),"surface node budget exceeded");
     }
 }

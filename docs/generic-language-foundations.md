@@ -599,3 +599,11 @@ observations. The general affine analysis must establish the loan; consuming,
 mutating or escaping a captured owner still rejects. Collection and borrowed-range
 callbacks receive their lexical parameter types before payload matching is
 elaborated. These are general source mechanisms used by prepared reverse graphs.
+
+Name collection does not enqueue numeric, Boolean, string or Unit literal
+leaves, because they contain no identifiers. Every name-bearing form and its
+children still participate in collision avoidance. The existing 100,000 queued
+name-node bound and 200,000 elaboration-work bound remain; literal values still
+undergo ordinary elaboration and checking. Tests cover every identifier form,
+generated-prefix collisions and exhaustion by repeated variable references.
+Previously accepted source retains its executable core bytes.
