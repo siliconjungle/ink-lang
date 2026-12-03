@@ -1,0 +1,41 @@
+name: Ordered scalar staging diagnostic
+'on':
+  push:
+    branches: [ink-diagnostics/scalar-staging-20261204]
+  workflow_dispatch: null
+permissions:
+  contents: read
+jobs:
+  original-frozen-scalar:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [before, after]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.1'
+      - name: Install the existing pinned browser driver
+        run: npm ci --prefix tools/engine-gate --ignore-scripts --no-audit --no-fund
+      - name: Check all 640 independent raw-word cases
+        env:
+          INK_PLAYWRIGHT_MODULE: ${{ github.workspace }}/tools/engine-gate/node_modules/playwright-core/index.mjs
+          DEBUG: pw:browser
+        run: |
+          google-chrome --version
+          node --check bench/diagnostics/scalar-staging/run.mjs
+          node bench/diagnostics/scalar-staging/run.mjs "$(command -v google-chrome)" '${{ matrix.variant }}' '${{ matrix.variant }}-linux.json' 2>&1 | tee '${{ matrix.variant }}-linux.log'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: scalar-staging-${{ matrix.variant }}
+          path: |
+            bench/diagnostics/scalar-staging/${{ matrix.variant }}-linux.json
+            ${{ matrix.variant }}-linux.log
+          retention-days: 30

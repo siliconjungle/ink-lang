@@ -1,0 +1,145 @@
+--- a/src/compute.rs
++++ b/src/compute.rs
+@@ -163,6 +163,7 @@
+     lines: String,
+     next: usize,
+     budget: usize,
++    float_work: usize,
+     depth: usize,
+     views: Vec<(Expr, Env)>,
+     local_lists: BTreeMap<String, (String, usize)>,
+@@ -358,6 +359,13 @@
+                     check::hint(a, &Self::types(env), self.p)
+                         .or_else(|| check::hint(b, &Self::types(env), self.p))
+                         .unwrap_or(Type::Bool)
++                };
++                // Count statically emitted software-float work, including
++                // comparisons, while preserving the existing literal emission.
++                self.float_work += match &ot {
++                    Type::F32 => 1,
++                    Type::Vector(inner, lanes) if **inner == Type::F32 => *lanes as usize,
++                    _ => 0,
+                 };
+                 let x = self.scalar(a, env, &ot)?;
+                 let x = self.bind(&ot, &x)?;
+@@ -393,6 +401,9 @@
+             Expr::Call(n,a) if ink_core::primitives::primitive(n) => {
+                 let first=if ink_core::primitives::bit_count(n){a.first().map(|a|check::infer(a,&Self::types(env),self.p)).transpose()?}else{None};
+                 let (params,_)=ink_core::primitives::signature(n,first.as_ref())?;
++                if *t == Type::F32 || params.iter().any(|ty| *ty == Type::F32) {
++                    self.float_work += 1;
++                }
+                 let values=a.iter().zip(params).map(|(a,t)|self.scalar(a,env,&t)).collect::<LangResult<Vec<_>>>()?;
+                 crate::primitive_emit::expression(n,&values,first.as_ref())
+             }
+@@ -1376,6 +1387,7 @@
+         lines: String::new(),
+         next: 0,
+         budget: 100000,
++        float_work: 0,
+         depth: 0,
+         views: vec![],
+         local_lists: BTreeMap::new(),
+--- a/src/compute_graph.rs
++++ b/src/compute_graph.rs
+@@ -404,6 +404,7 @@
+             lines: String::new(),
+             next: 0,
+             budget: 100000,
++        float_work: 0,
+             depth: 0,
+             views: vec![],
+             local_lists: BTreeMap::new(),
+@@ -578,6 +579,7 @@
+             lines: String::new(),
+             next: 0,
+             budget: 100000,
++        float_work: 0,
+             depth: 0,
+             views: vec![],
+             local_lists: BTreeMap::new(),
+@@ -758,6 +760,12 @@
+             }
+             "scalar" => {
+                 let v = em.scalar(expression.ok_or("scalar expression missing")?, &local, ty)?;
++                // Large exact binary32 helpers can overwhelm a device compiler
++                // after inlining. Retry the existing ordered graph walk at
++                // eager call/let boundaries; never pull work out of lazy arms.
++                if em.float_work > 64 {
++                    return Err("grouped scalar software-float work exceeds 64 operations; ordered staging required".into());
++                }
+                 let v = em.bind(ty, &v)?;
+                 em.line(store(ty, &v, "0u", &mut 0, self.p)?);
+             }
+@@ -785,8 +793,8 @@
+             "filter"=>format!("if(gid.x!=0u){{return;}}var used=0u;for(var i=0u;i<{};i++){{\n{}\n}}output[0]=used;",len.unwrap(),em.lines),
+             "concat"=>{let second=load_list(et,&format!("a{}",slots[1]),"i",self.p)?;format!("if(gid.x!=0u){{return;}}let n={};output[0]=n+a{}[0];for(var i=0u;i<n;i++){{{}}}for(var i=0u;i<a{}[0];i++){{{}}}",len.unwrap(),slots[1],em.lines,slots[1],store(et,&second,&format!("1u+(n+i)*{}u",lanes(et,self.p,true)?),&mut 0,self.p)?)},
+             "sum"|"scan"=>format!("if(gid.x!=0u){{return;}}var acc:{}={};{}for(var i=0u;i<{};i++){{\n{}\n}}{}",wg(et)?,if *et==Type::F32{"0u"}else if *et==Type::U64{"InkU64(0u,0u)"}else if *et==Type::I32{"0i"}else{"0u"},if op=="scan"{format!("output[0]={};",len.as_ref().unwrap())}else{String::new()},len.unwrap(),em.lines,if op=="sum"{store(ty,"acc","0u",&mut 0,self.p)?}else{String::new()}),
+-            "foldl"=>{let mut start=Emitter{p:self.p,lines:String::new(),next:10000,budget:100000,depth:0,views:vec![],local_lists:BTreeMap::new(),private:Default::default(),buffers:BTreeMap::new()};let init=start.scalar(initial.ok_or("fold initial missing")?,&bindings,ty)?;format!("if(gid.x!=0u){{return;}}{}var acc:{}={init};for(var i=0u;i<{};i++){{\n{}\n}}{}",start.lines,wg(ty)?,len.unwrap(),em.lines,store(ty,"acc","0u",&mut 0,self.p)?)},
+-            "foldr"=>{let mut start=Emitter{p:self.p,lines:String::new(),next:10000,budget:100000,depth:0,views:vec![],local_lists:BTreeMap::new(),private:Default::default(),buffers:BTreeMap::new()};let init=start.scalar(initial.ok_or("fold initial missing")?,&bindings,ty)?;format!("if(gid.x!=0u){{return;}}{}var acc:{}={init};var cursor={};loop{{if(cursor==0u){{break;}}cursor--;let i=cursor;\n{}\n}}{}",start.lines,wg(ty)?,len.unwrap(),em.lines,store(ty,"acc","0u",&mut 0,self.p)?)},
++            "foldl"=>{let mut start=Emitter{p:self.p,lines:String::new(),next:10000,budget:100000,float_work:0,depth:0,views:vec![],local_lists:BTreeMap::new(),private:Default::default(),buffers:BTreeMap::new()};let init=start.scalar(initial.ok_or("fold initial missing")?,&bindings,ty)?;format!("if(gid.x!=0u){{return;}}{}var acc:{}={init};for(var i=0u;i<{};i++){{\n{}\n}}{}",start.lines,wg(ty)?,len.unwrap(),em.lines,store(ty,"acc","0u",&mut 0,self.p)?)},
++            "foldr"=>{let mut start=Emitter{p:self.p,lines:String::new(),next:10000,budget:100000,float_work:0,depth:0,views:vec![],local_lists:BTreeMap::new(),private:Default::default(),buffers:BTreeMap::new()};let init=start.scalar(initial.ok_or("fold initial missing")?,&bindings,ty)?;format!("if(gid.x!=0u){{return;}}{}var acc:{}={init};var cursor={};loop{{if(cursor==0u){{break;}}cursor--;let i=cursor;\n{}\n}}{}",start.lines,wg(ty)?,len.unwrap(),em.lines,store(ty,"acc","0u",&mut 0,self.p)?)},
+             "count"=>format!("if(gid.x!=0u){{return;}}output[0]={};output[1]=0u;",len.unwrap()),
+             _=>format!("if(gid.x!=0u){{return;}}{}",em.lines)
+         }
+@@ -858,7 +866,7 @@
+     };
+     // Full u64 arithmetic uses exact two-lane helpers in literal stages.
+     Ok((
+-        json!({"schema":1,"nodes":g.nodes,"output":out.id,"result":desc(&f.result,p)?,"semantics":"eager array stages; integer scans/sums (exactly wrapping), stable filters, integer radix sorts and concatenation run as parallel multi-pass schedules; float scans/sums, foldr, foldl and fold_until keep their ordered serial stage; no float reassociation or fusion","limitations":["bounded 64 stages and 24 traversal depth","parallel schedules support capacities up to 256^3 elements","ordered float reductions and folds run serially","exact integer-lane binary32; canonical arithmetic NaN","feedback requires matching bounded capacities and all stages to have graph descriptors"]}),
++        json!({"schema":1,"nodes":g.nodes,"output":out.id,"result":desc(&f.result,p)?,"semantics":"eager array stages; integer scans/sums (exactly wrapping), stable filters, integer radix sorts and concatenation run as parallel multi-pass schedules; float scans/sums, foldr, foldl and fold_until keep their ordered serial stage; no float reassociation or fusion","limitations":["bounded 64 stages and 24 traversal depth","grouped scalar software-float work is bounded by 64 statically emitted operations","parallel schedules support capacities up to 256^3 elements","ordered float reductions and folds run serially","exact integer-lane binary32; canonical arithmetic NaN","feedback requires matching bounded capacities and all stages to have graph descriptors"]}),
+         g.shaders,
+     ))
+ }
+--- a/tests/scalar_statements.rs
++++ b/tests/scalar_statements.rs
+@@ -15,7 +15,7 @@
+ }
+ 
+ #[test]
+-fn balanced_scalar_calls_keep_one_stage_and_valid_exact_word_shaders() {
++fn balanced_scalar_calls_keep_bounded_ordered_stages_and_valid_exact_word_shaders() {
+     let mut source = String::from("module ScalarStatements;record Coeff{scale:f32,bias:f32,}fn leaf(w:Coeff,x:f32)->f32{let a=x*w.scale;let b=a+w.bias;return choose(b<0.0,-b,b);}fn word(x:u64)->u64{return (x*18446744073709551615)+7;}fn signed(x:i32)->i32{return (x*2147483647)+1;}fn scoped(x:u32)->u32{let y=quot_or(x,0,7);return choose(x==0,y,x+y);} ");
+     let mut previous = "leaf".to_string();
+     for index in 0..8 {
+@@ -29,9 +29,8 @@
+     let root = function(&e, &previous);
+     assert!(root["graph"].is_object(), "{}", root["fallback_reason"]);
+     let nodes = root["graph"]["nodes"].as_array().unwrap();
+-    assert_eq!(nodes.len(), 1);
+-    assert_eq!(nodes[0]["op"], "scalar");
+-    assert_eq!(nodes[0]["capacity"]["kind"], "one");
++    assert!(nodes.len() > 1 && nodes.len() <= 64);
++    assert!(nodes.iter().all(|node| node["op"] == "scalar" && node["capacity"]["kind"] == "one"));
+     for (name, code) in &e.shaders {
+         let module = naga::front::wgsl::parse_str(code)
+             .unwrap_or_else(|error| panic!("{name}: {}", error.emit_to_string(code)));
+@@ -65,6 +64,28 @@
+             1
+         );
+     }
++}
++
++#[test]
++fn wide_integer_groups_stay_single_stage_and_large_lazy_float_arms_do_not_escape() {
++    let mut source=String::from("module Capacity;fn word(x:u64)->u64{return x*18446744073709551615+7;}fn float(x:f32)->f32{return x*1.0009765625+0.125;}");
++    let(mut word,mut float)=("word".to_string(),"float".to_string());
++    for i in 0..8{
++        let(w,f)=(format!("w{i}"),format!("f{i}"));
++        source.push_str(&format!("fn {w}(x:u64)->u64{{return {word}({word}(x));}}fn {f}(x:f32)->f32{{return {float}({float}(x));}}"));
++        word=w;float=f;
++    }
++    source.push_str(&format!("fn guarded(c:Bool,x:f32)->f32{{return choose(c,{float}(x),x);}}fn discarded(x:f32)->f32{{let unused={float}(x);return x;}}"));
++    let bundle=emission(&source);
++    assert_eq!(function(&bundle,&word)["graph"]["nodes"].as_array().unwrap().len(),1,"integer groups retain their existing literal shader");
++    let float_nodes=function(&bundle,&float)["graph"]["nodes"].as_array().unwrap();
++    assert!(float_nodes.len()>1);
++    let guarded=function(&bundle,"guarded");
++    assert!(guarded["graph"].is_null(),"a lazy arm must never become an eager graph dependency");
++    assert!(guarded["fallback_reason"].as_str().unwrap().contains("software-float"));
++    let unused=function(&bundle,"discarded")["graph"]["nodes"].as_array().unwrap();
++    assert_eq!(unused.len(),float_nodes.len(),"unused eager source work remains in the graph before its returned input");
++    assert_eq!(function(&bundle,"discarded")["graph"]["output"],json!({"param":0}));
+ }
+ 
+ #[test]
