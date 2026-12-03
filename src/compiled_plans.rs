@@ -285,6 +285,13 @@ export async function loadInk(base,options={{}}){{
     )?;
     crate::representations::emit(representation, "wgpu", &output.join("state"))?;
     write(&output.join("Cargo.toml"),"[package]\nname=\"ink-composed-plan\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[workspace]\nexclude=[\"state\",\"route/native\"]\n[dependencies]\nmaintained={package=\"ink-compiled-representation\",path=\"state\"}\nrouted={package=\"ink-gpu-program\",path=\"route/native\"}\nnum-bigint=\"0.4\"\nsha2=\"0.10\"\nserde_json={version=\"1\",features=[\"float_roundtrip\"]}\n")?;
+    // Cargo resolves the complete facade in its own workspace. A dependency's
+    // lockfile does not pin that resolution, so retain the routed host graph
+    // and add the two fixed facade package manifests emitted above.
+    let mut lock = fs::read_to_string(output.join("route/native/Cargo.lock"))
+        .map_err(|e| e.to_string())?;
+    lock.push_str("\n[[package]]\nname = \"ink-compiled-representation\"\nversion = \"0.1.0\"\ndependencies = [\n \"num-bigint\",\n \"serde_json\",\n \"sha2\",\n]\n\n[[package]]\nname = \"ink-composed-plan\"\nversion = \"0.1.0\"\ndependencies = [\n \"ink-compiled-representation\",\n \"ink-gpu-program\",\n \"num-bigint\",\n \"serde_json\",\n \"sha2\",\n]\n");
+    write(&output.join("Cargo.lock"), lock)?;
     let pure = ink_lowering_rust::state_native::project_checked(
         plan.module(), ink_lowering_rust::state_native::TableStorage::Ordered,
     )?;

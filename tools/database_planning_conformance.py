@@ -98,7 +98,7 @@ def main():
  runner=(ROOT/'tests/representation-parity-runner.rs.txt').read_text().replace(' ink_compiled_representation::check_calls_do_not_encode_snapshot();','')
  runner=runner.replace(' println!("{} exact standalone requests passed",oracle.len());',''' let before=state.checkpoint().unwrap();let values:Vec<u32>=(0..4096).collect();let result=state.call_json("total",&json!([values])).unwrap();assert_eq!(result["value"],json!(8386560));assert!(result["stages"].as_array().unwrap().iter().any(|s|s["backend"]=="gpu"),"actual routed GPU required: {result}");assert_eq!(state.checkpoint().unwrap(),before);println!("state history and actual routed GPU passed");''')
  (project/'src/bin/check.rs').write_text('use ink_composed_plan::State;use serde_json::{Value as Json,json};const ORACLE:&str='+json.dumps(oracle)+';\n'+runner)
- run('cargo','build','--offline','--quiet','--manifest-path',project/'Cargo.toml','--target-dir',d/'gpu-target',env=dict(CARGO_INCREMENTAL='0'));run(d/'gpu-target/debug/check')
+ run('cargo','build','--locked','--offline','--quiet','--manifest-path',project/'Cargo.toml','--target-dir',d/'gpu-target',env=dict(CARGO_INCREMENTAL='0'));run(d/'gpu-target/debug/check')
  # CPU lane must reject an unimplemented placement rather than ignore it.
  result=subprocess.run([str(compiler),'emit-plan',str(original),str(frozen),'--core','--target','-o',str(d/'bad-c')],capture_output=True,text=True)
  assert result.returncode and 'placement requires'in result.stderr
