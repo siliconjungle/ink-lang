@@ -1,0 +1,58 @@
+# Four Ink expansion implementation and adoption gates
+
+Goal: implement all four proposed expansions and retain those with meaningful
+measured gains. The prior nested-demand improvement is a baseline, not completion
+of this new goal. No executable-core type or semantic change is planned.
+
+| Expansion | Required implementation | Required acceptance evidence |
+| --- | --- | --- |
+| Composed incremental execution | Shared maintained filter/map/group/join graphs, both-input edits, transactional rollback and portable restore/migration | Complete reference histories and outputs; setup, mixed queries/edits, migration, memory and teardown measured; high-churn and short-lifetime controls |
+| Cross-module facts | Source-bound ordering/uniqueness/demand summaries with scope, dependencies and invalidation preserved, consumed across library boundaries | Independent library/importer examples with removed repeated work; forged/stale summaries reject or fall back; exact complete results and measured compilation/runtime costs |
+| Complete execution costing | Joint accounting of computation, conversion, transfer, residency, resource lifetime, dispatch, setup and output materialization | Compatible offline measurements over complete histories; no missing-cost-as-zero, no live probes; held-out workload decisions and baseline retention on incomplete evidence |
+| Checked procedural generators | Bounded reusable generators/constant sharing candidates admitted against complete exact immutable data | Complete deployable artifact bytes, decoder/runtime overhead, startup and memory; incompressible/short/warm controls; exact regeneration and explicit unsupported forms |
+
+Every expansion must be implemented and benchmarked before the goal can close.
+Publication/adoption requires relevant regression suites, coherent package pins,
+matching standalone core receipt if analysis changes, and completed green CI.
+Performance observations do not establish compiler correctness or prove rewrites.
+Broad ambitions are not closed by a single designed microbenchmark. Adverse
+measurements and declined candidates must remain visible in the reproducibility
+material. Retained defaults require compatible measured benefit; missing evidence
+keeps the existing baseline.
+
+## Authoritative starting points
+
+- Distribution main: 48a752ceb6eedd9c2bf8235aab29ed83c28ac056.
+- JavaScript main: ad36a12d88f2930611d1cc24b0136bbaafc974fa.
+- Knowledge main/pin: 334ad8c7f579d2f62e2f6b13126ab618cb78e406.
+- Planner current main: e6f9584d09a414b612547b81c93a8a09ca890f26;
+  distribution's older pin: abd2809ff7248f8beecdcb234309278b0470d9dc.
+- Maintained admission currently allows independent closed scalar folds over one
+  source table per view. Existing delta laws do not implement a shared graph.
+- Existing lifecycle selection already prices named setup/teardown/check/compile/
+  action/migration phases. Extension must use its authority and evidence rules.
+
+## Progress
+
+Implementation and measurement are in progress. No new expansion is adopted yet.
+
+- Complete costing: added opt-in execution schedules to the existing selector,
+  per-candidate frequencies, source-independent exact buffer-lifetime accounting,
+  whole-schedule-bound phase/migration measurements, and mandatory empirical guards.
+  Eight new policy tests and twelve legacy selection tests pass. Runtime schedule
+  export, complete acquisition, measured gains and held-out decisions are pending.
+- Procedural data: added bounded exact affine/linear/shift/periodic proposals in
+  planner and an ordinary Ink word decoder in knowledge. Five proposal tests pass;
+  a reference/native/JavaScript/Rust-Wasm fixture is being brought up. Full-artifact
+  integration, startup/memory measurements and adoption remain pending.
+- Incremental composition: inspected existing source delta laws, factorisation
+  producers and scalar maintained views. The shared graph/controller and its
+  source-bound proof/representation bridge remain unimplemented.
+- Cross-module facts: inspected source linking, invariant interfaces and lexical
+  analyses. New reusable fact transport/consumers remain unimplemented.
+
+Planner source input is a minimal materialization at its exact current main. The
+original planner/knowledge working trees are preserved. The broad knowledge
+export was cancelled after fetching unrelated producer inputs; active tests use
+37 exact package files verified against the pinned Git tree, without copied proof
+stores. Required compiler validation is running with debug/incremental output off.
