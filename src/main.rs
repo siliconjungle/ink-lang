@@ -242,6 +242,7 @@ fn run() -> LangResult<()> {
         "--measure-timeout",
         "--reference-budget",
         "--evaluation-budget",
+        "--data-images",
         "--input-receipt",
         "--measurement-mode",
         "--planning-cache",
@@ -316,6 +317,14 @@ fn run() -> LangResult<()> {
     }
     let gpu_limits = gpu_compile_limits(&args,cmd)?;
     let input_receipt = args.iter().any(|arg| arg == "--input-receipt");
+    if arg_value(&args,"--data-images")?.is_some() {
+        if cmd != "build" || arg_value(&args,"--target")?.as_deref() != Some("javascript") {
+            return Err("--data-images requires build --target javascript".into());
+        }
+        if args.iter().any(|arg| matches!(arg.as_str(), "--initial-state"|"--selection"|"--replacement"|"--implementation"|"--plan"|"--optimise"|"--route")) {
+            return Err("--data-images currently requires an ordinary unchanged stateless module".into());
+        }
+    }
     if arg_value(&args, "--projection")?.is_some() && cmd != "emit-action-model" {
         return Err("--projection requires emit-action-model".into());
     }
@@ -1563,6 +1572,14 @@ ink train SOURCE --objective NAME --data DATA.json [--method coordinate|relaxed]
                 "trust":"Conservative source-body effects from trusted checking. Not a whole-action refinement proof or replacement authority"})
             );
         }
+        "emit-data-image-sites" => {
+            let module = core::CheckedModule::from_source(p)?;
+            let subjects = verified_language::data_images::subjects(&module)?;
+            let value = serde_json::json!({"schema":1,"source":module.identity()?,"sites":subjects});
+            let bytes = serde_json::to_string(&value).map_err(|e|e.to_string())?;
+            if let Some(out) = arg_value(&args,"-o")? { write(&out,&bytes)?; }
+            else { println!("{bytes}"); }
+        }
         "emit-core" | "check-core" => {
             let module = core::CheckedModule::from_source(p)?;
             if cmd == "emit-core" {
@@ -2087,14 +2104,21 @@ ink train SOURCE --objective NAME --data DATA.json [--method coordinate|relaxed]
                 if cmd != "build" {
                     return Err("JavaScript requires build --target javascript".into());
                 }
-                let emission = if let Some(selected) = &semantic_selection {
-                    verified_language::javascript::lower_selected(selected)?
+                let (emission, data_receipt) = if let Some(packet) = arg_value(&args,"--data-images")? {
+                    let images = verified_language::data_image_packets::load(checked, Path::new(&packet))?;
+                    let (emission, receipt) = verified_language::runtime::emit_javascript_data_images(checked, &images, Path::new(&out))?;
+                    (emission, Some(receipt))
+                } else if let Some(selected) = &semantic_selection {
+                    (verified_language::javascript::lower_selected(selected)?, None)
                 } else {
-                    verified_language::javascript::lower(checked)?
+                    (verified_language::javascript::lower(checked)?, None)
                 };
-                if let Some(seed)=&initial {verified_language::initial_state::javascript(Path::new(&out),&emission.javascript,seed)?;}
-                else {write(&out, &emission.javascript)?;}
-                let plan = serde_json::json!({"source":path,"target":target,"backend":emission.manifest,"semantic_selection":semantic_selection.as_ref().map(|s|s.evidence()),"semantic_package":semantic_selection.as_ref().map(|s|s.package()),"checked_replacement":replacement,"checked_implementation":implementation,"applied_rule_ids":used,"initial_state":initial_metadata,"input_core_sha256":input_core_sha256,"selected_core_sha256":selected_core_sha256,"trust":"checked transformations; JavaScript emission and engine remain trusted"});
+                if data_receipt.is_none() {
+                    if let Some(seed)=&initial {verified_language::initial_state::javascript(Path::new(&out),&emission.javascript,seed)?;}
+                    else {write(&out, &emission.javascript)?;}
+                }
+                let mut plan = serde_json::json!({"source":path,"target":target,"backend":emission.manifest,"semantic_selection":semantic_selection.as_ref().map(|s|s.evidence()),"semantic_package":semantic_selection.as_ref().map(|s|s.package()),"checked_replacement":replacement,"checked_implementation":implementation,"applied_rule_ids":used,"initial_state":initial_metadata,"input_core_sha256":input_core_sha256,"selected_core_sha256":selected_core_sha256,"trust":"checked transformations; JavaScript emission and engine remain trusted"});
+                if let Some(receipt) = data_receipt { plan["data_images"] = receipt; }
                 write(
                     &format!("{out}.plan.json"),
                     &serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?,

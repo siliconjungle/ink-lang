@@ -251,7 +251,7 @@ jobs:
         subprocess.run(['git','fetch','--no-recurse-submodules','--depth=1','origin',r['commit'],r['source']],check=True)
         PYCORE
         cargo test --test contract_fixtures --test checked_emission -- --nocapture
-        cargo test --test projected_arrays --test record_preparation --test nested_input_demand -- --nocapture
+        cargo test --test projected_arrays --test record_preparation --test nested_input_demand --test data_images -- --nocapture
         cargo test --manifest-path core/Cargo.toml --offline
         python3 tools/check_core_package.py core-package.json --log build/private-core-validation.log --receipt build/private-core-validation.json
         python3 reports/learned-programs-2026-10-16/audit.py --ink target/debug/ink

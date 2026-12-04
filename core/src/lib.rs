@@ -104,3 +104,4 @@ mod differentiation;
 mod reverse_differentiation;
 
 pub mod proof_units;
+pub mod data_images;

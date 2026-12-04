@@ -86,6 +86,24 @@ public interfaces/metadata and include every provider/bundle byte in remeasureme
 Cross-module fact transport and the maintained shared graph remain required;
 the costing profile still needs runtime schedule export and acquisition.
 
+## Exact data-image integration in progress
+
+Added a sealed, backend-independent complete finite-data checker, a bounded
+typed literal-site exporter, explicit JS provider emission, runtime assembly and
+CLI packet replay for unchanged stateless source modules. Four isolated core
+checks and two compiled CLI/Node integration tests pass. Identical generator
+modules share their artifact while every source construction stays fresh. Public
+exports/logical metadata, borrowed getter behavior and destination tails are
+checked. See [the exact domain and remaining gates](exact-data-images.md).
+
+The integrated acquisition now compares the same unchanged source across 12
+cells, retaining 100 process observations and 700 raw warm rounds. Large regular
+assets improve compressed size and cold construction; small, warm and build-cost
+controls preserve losses. See [all integrated results](../bench/four-expansions/DATA-IMAGE-RESULTS.md).
+The complete isolated core suite and actual planner/compiler proposal integration
+pass. The four-expansion goal remains active: automatic selection, publication/CI
+and the other three integrations remain open.
+
 Updated staged validated source receipts:
 - planner: `d974cfd01108ba2878612754a989f74f9a7a43e1`.
 - knowledge: `1dbdc42113c5d6f41e9389fa842454c4218d0f52`.
