@@ -71,8 +71,8 @@ try {
         if(JSON.stringify(r.values)!==JSON.stringify({ordered:want}))throw Error(`resident/${backend}: value mismatch`);
         if(backend==='gpu') {
           if(r.backend!=='gpu')throw Error(`resident fallback: ${r.reason}`);
-          // Match the native fixture: 7 filter + 5 scan + 29 radix-sort passes per iteration.
-          if(r.counters.upload_bytes!==4*(input.length+1)||r.counters.readback_bytes!==4*(want.length+1)||r.counters.dispatches!==123||r.counters.resident_copy_bytes!==16*(input.length+1))throw Error('resident counters mismatch: '+JSON.stringify({input,counters:r.counters}));
+          // Match the native fixture: 5 filter + 5 scan + 29 radix-sort passes per iteration.
+          if(r.counters.upload_bytes!==4*(input.length+1)||r.counters.readback_bytes!==4*(want.length+1)||r.counters.dispatches!==3*(5+5+29)||r.counters.resident_copy_bytes!==16*(input.length+1))throw Error('resident counters mismatch: '+JSON.stringify({input,counters:r.counters}));
         }
         replies.push(r);
       }
@@ -84,7 +84,7 @@ try {
         const r=await ink.pipeline(pipeline,{backend});
         const expected=iterations%2?{left:a,right:b}:{left:b,right:a};
         if(JSON.stringify(r.values)!==JSON.stringify(expected))throw Error(`swap/${backend}: value mismatch`);
-        if(backend==='gpu'&&(r.backend!=='gpu'||r.counters.upload_bytes!==32||r.counters.readback_bytes!==32||r.counters.dispatches!==7*iterations||r.counters.resident_copy_bytes!==64*(iterations-1)))throw Error('swap backend/counters mismatch: '+JSON.stringify(r));
+        if(backend==='gpu'&&(r.backend!=='gpu'||r.counters.upload_bytes!==32||r.counters.readback_bytes!==32||r.counters.dispatches!==5*iterations||r.counters.resident_copy_bytes!==64*(iterations-1)))throw Error('swap backend/counters mismatch: '+JSON.stringify(r));
         replies.push(r);
       }
     }
