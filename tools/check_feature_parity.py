@@ -23,6 +23,7 @@ def audit(catalog, scope):
     if catalog["schema"] != 1 or catalog["complete_cpu_targets"] != cpu or catalog["gpu_targets"] != gpu:
         raise ValueError("parity target inventory changed or omits a required target")
     required_suites = {
+        "nested_input_demand",
         "binary64",
         "reverse_learning",
         "source_reverse",

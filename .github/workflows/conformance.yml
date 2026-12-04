@@ -251,7 +251,7 @@ jobs:
         subprocess.run(['git','fetch','--no-recurse-submodules','--depth=1','origin',r['commit'],r['source']],check=True)
         PYCORE
         cargo test --test contract_fixtures --test checked_emission -- --nocapture
-        cargo test --test projected_arrays --test record_preparation -- --nocapture
+        cargo test --test projected_arrays --test record_preparation --test nested_input_demand -- --nocapture
         cargo test --manifest-path core/Cargo.toml --offline
         python3 tools/check_core_package.py core-package.json --log build/private-core-validation.log --receipt build/private-core-validation.json
         python3 reports/learned-programs-2026-10-16/audit.py --ink target/debug/ink
@@ -259,7 +259,7 @@ jobs:
         python3 reports/modular-action-projection-2026-10-17/audit.py
         python3 reports/owned-graph-projection-2026-10-17/audit.py --ink target/debug/ink
         cargo fetch --locked --manifest-path lowerings/js/Cargo.toml
-        cargo test --manifest-path lowerings/js/Cargo.toml --locked --lib --test prepared_calls --test prepared_residual --test prepared_loops --test prepared_fields --test prepared_sums --test sum_spines --test binary32_literals --test native_f32 --test f32_carriers --test record_shapes --test record_elision --test compiled_guarantees --test conversion_cache --test call_boundaries
+        cargo test --manifest-path lowerings/js/Cargo.toml --locked --lib --test prepared_calls --test prepared_residual --test prepared_loops --test prepared_fields --test prepared_sums --test sum_spines --test binary32_literals --test native_f32 --test f32_carriers --test record_shapes --test record_elision --test compiled_guarantees --test conversion_cache --test input_projection --test nested_input_demand --test call_boundaries
         python3 reports/conversion-and-f32-literals-2026-10-17/audit.py
         python3 reports/composed-frozen-graph-2026-10-17/audit.py --ink target/debug/ink
         # Retain exact historical image checks, then exercise today's emitter
@@ -1347,6 +1347,7 @@ jobs:
         python3 -m unittest discover -s bench/gpu -p 'test_prepare_browser.py'
         INK_TEST_WASM=1 cargo test --test feature_parity gpu -- --nocapture --test-threads=1
         INK_TEST_WASM=1 cargo test --test bend_features parallel_buffers_recursion_and_scratch_agree_on_all_backends -- --nocapture
+        INK_TEST_WASM=1 cargo test --test nested_input_demand -- --nocapture --test-threads=1
         INK_TEST_WASM=1 cargo test --test source_contracts -- --nocapture --test-threads=1
         INK_TEST_WASM=1 cargo test --test lowering_parity resident_collection_lengths_survive_feedback -- --exact --nocapture
         INK_TEST_WASM=1 cargo test --test lowering_parity grouped_scalar_helpers_preserve_wide_words_lazy_defaults_and_records -- --exact --nocapture
