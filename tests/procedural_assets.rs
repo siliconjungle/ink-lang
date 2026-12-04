@@ -40,12 +40,15 @@ fn exact_recipes_errors_and_limits_match_reference_and_generated_hosts() {
         let mut raw=vec![0,count];raw.extend(affine.clone());
         push(raw,count,json!({"Ok":affine}));
     }
+    let large:Vec<u32>=(0..65537u32).map(|i|(u32::MAX-8).wrapping_add(13u32.wrapping_mul(i))).collect();
+    push(vec![1,65537,u32::MAX-8,13],65537,json!({"Ok":large}));
     // Independent error constructors use the checked module's nominal type name.
     for recipe in [vec![], vec![0], vec![0,2,7], vec![1,1,0], vec![2,1,0,1],
                    vec![3,1,0,0,17,5], vec![3,1,0,13,32,5], vec![4,1,0,7], vec![99,0]] {
         push(recipe,100,invalid.clone());
     }
-    push(vec![1,11,0,1],10,limit);
+    push(vec![1,11,0,1],10,limit.clone());
+    push(vec![1,1048577,0,1],u32::MAX,limit);
     steps.push(json!({"pure":"numeric","args":[[0.0,0.5,1.0]],"expect_gpu":true}));
     expected.push(json!({"reply":{"value":[0.5,0.75,1.5]},"snapshot":snapshot}));
     let source = include_str!("../examples/procedural-assets.ink").replace("../knowledge/", "../../knowledge/");

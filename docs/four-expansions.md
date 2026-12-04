@@ -65,3 +65,27 @@ stores. Required compiler validation is running with debug/incremental output of
 Both use `codex/four-expansions-20261204`; these are unadopted prototypes.
 Distribution main remains unchanged. Knowledge was published by an exact remote
 Git tree update, avoiding unrelated object-store hydration.
+
+## Current measured milestone
+
+The decoder's 31-case complete reference/native/JavaScript/Rust-Wasm history
+passes. A separate 65,537-word wrapping reference check also passes, without
+changing source limits. The expanded 33-case reference/native/JavaScript/Rust-Wasm history now passes, including the 65,537-word result and hard output-cap rejection.
+
+The full prototype constructor matrix covers 3 families, 4 sizes, 5 alternating
+fresh-process pairs, 120 cold observations and 840 warm rounds. At 16,384 words,
+affine/shift gzip artifacts shrink by about 84–87%, observed cold construction
+improves by about 4.0–4.5×, and warm calls improve by about 17%. Small/opaque cells
+lose. Complete artifacts include decoder/runtime and plan sidecars. See
+[all results and limitations](../bench/four-expansions/PROCEDURAL-RESULTS.md).
+
+These are separately authored entry constructors, not yet a checked transform of
+one unchanged complete module. No new default is adopted. Next implementation
+must add the exact immutable-literal binding, preserve the complete existing
+public interfaces/metadata and include every provider/bundle byte in remeasurement.
+Cross-module fact transport and the maintained shared graph remain required;
+the costing profile still needs runtime schedule export and acquisition.
+
+Updated staged validated source receipts:
+- planner: `d974cfd01108ba2878612754a989f74f9a7a43e1`.
+- knowledge: `1dbdc42113c5d6f41e9389fa842454c4218d0f52`.
