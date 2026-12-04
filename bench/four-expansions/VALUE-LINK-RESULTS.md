@@ -54,3 +54,12 @@ Raw observations, complete artifact identities and input fingerprints are in
 python3 bench/four-expansions/value_link_probe.py \
   --compiler target/release/ink --output .runtime/value-links-reproduction
 ```
+
+## Coherent package recheck
+
+A second 320-session run with the coherently pinned compiler is retained in
+`value-link-results-v2.json.gz`. Separate-library artifacts are byte-identical to
+the first run. Host load varied substantially: the 16K / 32-call medians are
+99.04 ms object, 188.71 ms wire, 45.06 ms linked and 18.83 ms whole source.
+The small/churn controls still include losses. These runs are separate evidence
+sets; their absolute times are not pooled into a compiler regression claim.

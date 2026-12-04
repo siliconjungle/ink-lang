@@ -1,0 +1,27 @@
+use @CRATE@::State;
+use serde_json::{Value,json};
+use sha2::{Sha256,Digest};
+use std::time::Instant;
+fn main(){
+ let config:Value=serde_json::from_slice(&std::fs::read(std::env::args().nth(1).unwrap()).unwrap()).unwrap();
+ let bytes=std::fs::read(config["snapshot"].as_str().unwrap()).unwrap();
+ let trace:Vec<Value>=serde_json::from_slice(&std::fs::read(config["trace"].as_str().unwrap()).unwrap()).unwrap();
+ let start=Instant::now();let mut state=State::restore(&bytes).unwrap();let restored=start.elapsed().as_nanos();
+ let history_start=Instant::now();let mut digest=Sha256::new();
+ for step in trace{
+  match step["kind"].as_str().unwrap(){
+   "call"=>{let reply=serde_json::to_value(state.invoke_json(step["name"].as_str().unwrap(),&step["args"]).unwrap()).unwrap();digest.update(serde_json::to_vec(&reply).unwrap());},
+   "begin"=>{state.begin_transaction().unwrap();},
+   "rollback"=>state.rollback_transaction(),
+   "commit"=>state.commit_transaction(),
+   "restore"=>{let bytes=state.checkpoint().unwrap();digest.update(&bytes);state=State::restore(&bytes).unwrap();},
+   "ack"=>state.acknowledge_through(u64::MAX,u64::MAX),
+   other=>panic!("benchmark operation {other}")
+  }
+ }
+ let history_ns=history_start.elapsed().as_nanos();let snapshot_start=Instant::now();
+ let snapshot=state.checkpoint().unwrap();let snapshot_sha=format!("{:x}",Sha256::digest(&snapshot));digest.update(&snapshot);
+ let snapshot_ns=snapshot_start.elapsed().as_nanos();let drop_start=Instant::now();drop(state);let drop_ns=drop_start.elapsed().as_nanos();
+ let total_ns=start.elapsed().as_nanos();
+ println!("{}",json!({"digest":format!("{:x}",digest.finalize()),"snapshot_sha256":snapshot_sha,"total_ns":total_ns.to_string(),"restore_ns":restored.to_string(),"history_ns":history_ns.to_string(),"snapshot_ns":snapshot_ns.to_string(),"drop_ns":drop_ns.to_string(),"boundary":"Owned portable input bytes through restore, complete calls/output hashing, rollback/restore/acknowledgement, final checkpoint and state drop. Parent process wall and RSS reported separately."}));
+}

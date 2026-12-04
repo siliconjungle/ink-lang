@@ -65,3 +65,22 @@ CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_INCREMENTAL=0 cargo build --release --locked
 python3 bench/four-expansions/data_image_probe.py --compiler target/release/ink \
   --output .runtime/data-images-fresh --processes 5
 ```
+
+## Coherent package recheck
+
+The complete 12-cell / 100-process matrix was repeated with the independently
+pinned library-interface core and current JS emitter. Full raw observations and
+updated compiler/provider/artifact fingerprints are in `data-image-results-v2.json`.
+At 16,384 words, paired median recheck ratios are:
+
+- affine: gzip ratio 0.285, cold speedup 3.073, warm speedup 1.219.
+- shift: gzip ratio 0.219, cold speedup 3.259, warm speedup 1.186.
+
+The small/opaque controls and build costs remain part of this acquisition. These
+are separate measurements; no production default or cross-target claim follows.
+
+## Explicit complete-bundle size selection
+
+The opt-in planner now builds ordinary source and each bounded proposed packet, then selects a strict improvement under a full raw-byte or individually gzip-9 encoded-file objective. It prices all provider modules and metadata, copies emitted bytes unchanged, retains replay sources, and keeps ordinary output on ties/failed candidates. Integration checks cover an eight-word loss (ordinary retained), a 16,384-word gain, exact complete outputs, unchanged metadata/exports and detached results.
+
+A coherent-compiler affine 16,384-word acquisition selected candidate-0 at 82268 total gzip-9 bytes versus 289106 ordinary bytes (ratio 0.285). Receipt: `data-size-selection-affine-v1.json`. Build times are single observations; this explicit size choice does not price or assert startup/runtime gains. No latency default changes.

@@ -1,0 +1,124 @@
+{
+  "schema": 1,
+  "status": "development-validated",
+  "parent_distribution": "1eedb78aafc91ec7e14f011fa7da6d8d17f05a6b",
+  "core_tree": "049a2c3408f12376d050063a5c44b334b45d3559",
+  "core_package": "5e886de4ebd8f8b42c80d7db2c1e4d9c10e756d1",
+  "packages": {
+    "knowledge": "299e2a85c2307e98cda0ef7d8d2ef5cc7fa07ae5",
+    "planner": "b9022cd7049dc9d255d536659f22524c71156cb1",
+    "runtime": "123078e7b3a7079bea3293c16ed273f2d0ab9b41",
+    "lowerings/gpu": "dd95214ef1e8433c59852b6f3a339ba883c1506e",
+    "lowerings/js": "7cde9116c1f79ec0438c57e8a92bb503075ed6c7",
+    "lowerings/rust": "a17955dce4459f622cceea6c50911a4e2685b144",
+    "lowerings/wasm": "586b3aad981317e339f114d6ec3ae1baebb92e06"
+  },
+  "checks": [
+    {
+      "command": "node --test runtime/tests/*.mjs",
+      "passed": 139
+    },
+    {
+      "command": "cargo test --locked --offline --manifest-path runtime/Cargo.toml (independent package resolution)",
+      "passed": 16
+    },
+    {
+      "command": "planner data_image_selection/data_images/execution_lifecycle/execution_recordings unittests",
+      "passed": 16
+    },
+    {
+      "command": "INK_TEST_WASM=1 cargo test --locked --test composed_graphs --test data_images --test value_links --test immutable_library_queries",
+      "passed": 8,
+      "ignored": 1
+    },
+    {
+      "command": "node lowerings/gpu/tests/device_graph.mjs",
+      "status": "passed"
+    },
+    {
+      "command": "ordinary representation proposal comparison against pinned knowledge source",
+      "status": "canonical-byte-identical"
+    }
+  ],
+  "logs": {
+    "runtime-final.log": {
+      "sha256": "e677e50d901e172cc96529ba5393988f051b82cfba0a0f8944209ab08e5a9968",
+      "bytes": 12955
+    },
+    "runtime-package-tests.log": {
+      "sha256": "14251665fbc94a9c124f575e6752a52332a2681170954b01da6dfc150f1f2bf1",
+      "bytes": 5223
+    },
+    "planner-final-corrected.log": {
+      "sha256": "69e572de1540f19f456c8ccd49481538aebc16d73112b384a19be26e8ba6f2cb",
+      "bytes": 3240
+    },
+    "planner-lifecycle-final.log": {
+      "sha256": "b2f25b0bf4cb06e38d5f164f9c2f16f330a32d5c707b9f9ab68d187f205ec171",
+      "bytes": 1654
+    }
+  },
+  "acquisitions": {
+    "data-image-results.json": {
+      "encoding": "plain",
+      "sha256": "36a3d072709cb2c40d01b2b0d94a5d0aa3a1fd8f97ce7ec830bffda74add3681",
+      "content_sha256": "36a3d072709cb2c40d01b2b0d94a5d0aa3a1fd8f97ce7ec830bffda74add3681"
+    },
+    "graph-reuse-results-v1.json.gz": {
+      "encoding": "gzip",
+      "sha256": "a58931d480c9fe8ac9e8d0493958934340efe7d1e8e93e8d7e79436aa99fd36e",
+      "content_sha256": "e236b10c43f78e0e0715ea0ea32dfe57c4b654795f8d56968e493b73c176d732"
+    },
+    "device-lifecycle-results-v2.json.gz": {
+      "encoding": "gzip",
+      "sha256": "aa8c8d56d15af3b85f70305ea5161f22b36f2a6feff952928e0e9937ede80315",
+      "content_sha256": "1d388d66de215da3a76753d0604777851d8daad92db85fe1d18310dbd5f79dbe"
+    },
+    "graph-selection-results-v1.json.gz": {
+      "encoding": "gzip",
+      "sha256": "96462667ee3fb0c68d2e1f5e0abb21c3cadec345e23f0c756da4a8907c4a3bc6",
+      "content_sha256": "c20c7e88f8da185f69cc7639e73f6ee3d6151b88927cab4ae6e03f1f8f8b2855"
+    },
+    "value-link-results.json": {
+      "encoding": "plain",
+      "sha256": "86effd2a9c3bd85fb5c09f0ef61222b87ff12e6f1faa77a43eb3344ac2064f89",
+      "content_sha256": "86effd2a9c3bd85fb5c09f0ef61222b87ff12e6f1faa77a43eb3344ac2064f89"
+    },
+    "device-lifecycle-results-v1.json.gz": {
+      "encoding": "gzip",
+      "sha256": "a268899bb2ce61d13cb12e3f384137e53a2069d9dff3ff150962cf0f417b584a",
+      "content_sha256": "a521dce22bf61c851a837e87babf574fb3864bb5bdb9ed64165718f0c7f070c1"
+    },
+    "data-image-results-v2.json": {
+      "encoding": "plain",
+      "sha256": "740effbad1eb957cae1fb2f80856c4340ecef9a3c6b4769f640e20b9e87e755d",
+      "content_sha256": "740effbad1eb957cae1fb2f80856c4340ecef9a3c6b4769f640e20b9e87e755d"
+    },
+    "execution-results-v2.json.gz": {
+      "encoding": "gzip",
+      "sha256": "dc974e6bf314d7ea693c42ccfcab03c5db68e56439e7818925e00dcb1c02a19a",
+      "content_sha256": "18272b3c50e0d07c32848fb6af7b61b2c9814bedde84584ce89833dcf53b533b"
+    },
+    "graph-results-v1.json.gz": {
+      "encoding": "gzip",
+      "sha256": "77e053e80d21288db54ef6bae67f149447bbb574dc128b067f00ee072c2397f9",
+      "content_sha256": "444b2944ea60921d689f7ff4620ec3cbaa51f22be888b4974a6706847f456819"
+    },
+    "procedural-results.json": {
+      "encoding": "plain",
+      "sha256": "5445bbf5487a7e42390735ee56b63e767a5d4b54f2c0c3069d66e19333df21ec",
+      "content_sha256": "5445bbf5487a7e42390735ee56b63e767a5d4b54f2c0c3069d66e19333df21ec"
+    },
+    "execution-results.json": {
+      "encoding": "plain",
+      "sha256": "67f5a687469561e7e901345327181014b55549f87cb66fbd13b8ede958907416",
+      "content_sha256": "67f5a687469561e7e901345327181014b55549f87cb66fbd13b8ede958907416"
+    },
+    "value-link-results-v2.json.gz": {
+      "encoding": "gzip",
+      "sha256": "286b67d212faa372ab1acaec01d733a95292f99b55118e551f81012a99ebb16b",
+      "content_sha256": "7c410beeb43a52629f8f8741e5ccabc4b038ba38a0577febe5182c401a60c48f"
+    }
+  },
+  "scope": "Observed development checks and exact artifact identities. Runtime package tests resolve real pinned Git dependencies rather than root patches. Integrated CI, wider typed relational graph work and final main adoption remain pending. Tests/checked rewrites do not prove emitted JavaScript or machine code."
+}

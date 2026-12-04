@@ -1,0 +1,448 @@
+#!/usr/bin/env python3
+"""Untrusted source-bound physical layouts and migration proposals.
+
+No producer is correctness authority. All universal equations are rechecked.
+An optional checked action-replacement proposal supplies faster action bodies.
+"""
+import argparse,json,sys
+from pathlib import Path
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+from ink_knowledge import Store,identity
+from ink_knowledge.store import entry,read
+from producers.action_replacement import var,call,cons,convert,trans
+from producers.cache_maintenance import variables,unaffected,cases
+MATH='first-order-inductive-equality-v1'
+REP='ink-source-representation-v1'
+MIG='ink-representation-migration-v1'
+def refs(x):
+    if isinstance(x,str):return {x} if len(x)==64 and all(c in '0123456789abcdef' for c in x) else set()
+    if isinstance(x,dict):return set().union(*(refs(v) for k,v in x.items()if k not in ("certificate",))) if x else set()
+    if isinstance(x,(list,tuple)):return set().union(*(refs(v) for v in x)) if x else set()
+    return set()
+def match(x,branches):return {'Match':dict(scrutinee=x,branches=[dict(bindings=ns,body=t) for ns,t in branches])}
+def subst(proof,context):return {'Substitute':dict(variable='replacement',context=context,equality=proof)}
+def unchanged_query(model,action):
+    """Authoring heuristic only: the checker still proves universal preservation."""
+    normal=action['case']['normal'].get('Construct',{})
+    args=normal.get('arguments',[])
+    return (normal.get('constructor')==0 and len(args)==5
+            and args[1]=={'Bool':False} and args[2]==var('version')
+            and args[3]==cons(model['state'],0,[var(n) for n in action['case']['bindings']])
+            and args[4]==cons(model['events'],0,[]))
+def generate(model,directory,replacement=None,cache_query=None,retain_queries=True,preserve_cache=False,compact_queries=False,delta_query=False,aggregate_query=False,dynamic_delta=False,columnar=False,packed_booleans=False,column_points=False,column_mutations=False,ordered_queries=(), indexed=False, fused_queries=(), dense_slots=0, membership_query=False,access=None,source_domain=False,cache_arguments=None,composed_query=False):
+    if source_domain and not model.get('source_domain'):raise ValueError('source domain requires checked source invariants')
+    semantics='ink-source-representation-v2'if source_domain else REP
+    if fused_queries:
+        if replacement:raise ValueError('supply fused queries or a selected action proposal, not both')
+        from producers.aggregate_fusion import replacement as fuse
+        replacement=fuse(model,fused_queries)
+    if (delta_query or aggregate_query or dynamic_delta or membership_query or composed_query) and (not cache_query or not preserve_cache):raise ValueError("delta tactics require --cache-query and --preserve-cache")
+    if composed_query and (replacement or compact_queries or cache_arguments is not None or access is not None or delta_query or aggregate_query or dynamic_delta or membership_query):
+        raise ValueError('composed graphs require their own preserved immutable cache boundary')
+    if preserve_cache and not cache_query:raise ValueError("--preserve-cache requires --cache-query")
+    if access is not None:
+        if not cache_query or not preserve_cache:raise ValueError('access-guided maintenance requires a preserved cache')
+        if replacement or any((delta_query,aggregate_query,dynamic_delta,membership_query)):raise ValueError('access-guided maintenance cannot use a different source or repair tactic')
+    if compact_queries and not retain_queries:raise ValueError("--compact-queries conflicts with --rebuild-queries")
+    if indexed and dense_slots:raise ValueError('choose bucket or dense prefix index')
+    column_mutations=column_mutations or bool(ordered_queries) or indexed or bool(dense_slots)
+    column_points=column_points or column_mutations
+    columnar=columnar or packed_booleans or column_points
+    if columnar and cache_query:raise ValueError('compose column and cache candidates separately')
+    if cache_arguments is not None:
+        if not cache_query or not preserve_cache or compact_queries or replacement:
+            raise ValueError('parameter cache requires preserved queries without compact/replacement composition')
+        if access is not None or any((delta_query,aggregate_query,dynamic_delta,membership_query)):
+            raise ValueError('parameter cache repair composition is not enabled yet')
+        if not unchanged_query(model,model['actions'][cache_query]):
+            raise ValueError('parameter cache requires a direct unchanged source query')
+    objects=dict(model['objects']);L={'Data':model['state']}
+    # Mapped point replies match types inferred from a get's result and a
+    # record field. Those carrier declarations must be explicit dependencies.
+    mapped_cache=bool(cache_query and 'Match'in model['actions'][cache_query]['case']['normal'].get('Construct',{}).get('arguments',[{}])[0])
+    implicit_carriers={i for i,obj in model['objects'].items()if 'Datatype'in obj['payload'].get('declaration',{})}if mapped_cache or column_points else set()
+    if replacement:
+        if replacement['input_core_sha256']!=model['source']:raise ValueError('replacement source mismatch')
+        objects.update(replacement['knowledge']['objects'])
+        # The selected model must be supplied alongside its whole-action proofs.
+        selected=replacement['selected_model']
+    else:selected=model
+    def add(decl,extra=()):
+        payload={'declaration':decl};body=next(iter(decl.values()))
+        e=entry('theorem' if 'Theorem' in decl else 'definition',MATH,payload,refs(payload)|set(extra)|implicit_carriers,parameters=dict(body.get('params',[])),result=body.get('result'),conditions=body.get('conditions',[]))
+        i=identity(e);objects[i]=e;return i
+    def factor_cases(proof,params,conditions=()):
+        # External lemma factoring keeps each independently checked proof bounded.
+        if 'BoolSplit' in proof:
+            x=proof['BoolSplit'];branches={}
+            for key,flag in [('on_false',False),('on_true',True)]:
+                premise={'from':x['condition'],'to':{'Bool':flag}}
+                branches[key]=factor_cases(x[key],params,(*conditions,premise))
+            body={'BoolSplit':{**x,**branches}}
+            theorem=add({'Theorem':dict(params=params,conditions=list(conditions),**{k:x[k]for k in ['from','to']},proof=body)},[i for i,obj in model['objects'].items()if 'Datatype'in obj['payload'].get('declaration',{})])
+            return {'Use':dict(theorem=theorem,arguments=[var(n)for n,_ in params],premises=[{'Hypothesis':i}for i in range(len(conditions))])}
+        if 'Trans'in proof:
+            parts=[factor_cases(p,params,conditions)for p in proof['Trans']]
+            if indexed or dense_slots:
+                from producers.proof_factors import equation
+                factored=[]
+                for p in parts:
+                    left,right=equation(p,objects,conditions)
+                    law=add({'Theorem':dict(params=params,conditions=list(conditions),**{'from':left,'to':right},proof=p)},[i for i,obj in model['objects'].items()if 'Datatype'in obj['payload'].get('declaration',{})])
+                    factored.append({'Use':dict(theorem=law,arguments=[var(n)for n,_ in params],premises=[{'Hypothesis':i}for i in range(len(conditions))])})
+                return {'Trans':factored}
+            return {'Trans':parts}
+        if 'Sym'in proof:return {'Sym':factor_cases(proof['Sym'],params,conditions)}
+        if 'Substitute'in proof:return {'Substitute':{**proof['Substitute'],'equality':factor_cases(proof['Substitute']['equality'],params,conditions)}}
+        return proof
+    def fun(params,result,body,extra=()):
+        # Match scrutinee result carriers may not occur syntactically in a
+        # proposed body (e.g. a dynamic contains guard). Import them explicitly.
+        carriers=[i for i,x in model['objects'].items() if 'Datatype' in x['payload'].get('declaration',{})]
+        return add({'Function':dict(params=params,result=result,body=body,recursive=None)},[*extra,*carriers])
+    requests=[];plans=[];ids=[]
+    # Two genuinely different tuple layouts, chosen entirely by this database
+    # producer. Neither the core nor the native emitter recognises their shape.
+    fields=model['objects'][model['state']]['payload']['declaration']['Datatype']['constructors'][0]['fields']
+    layout=None
+    if columnar:
+        from producers.column_layout import prepare
+        layout=prepare(model,objects,add,packed_booleans,column_points,column_mutations,ordered_queries,indexed,dense_slots)
+    for reverse in [False,True]:
+        order=list(range(len(fields)));order=order[::-1] if reverse else order
+        # The second physical layout has a redundant validity field. It can be
+        # replaced with any database-defined maintained view with the same proofs.
+        cache=model['actions'][cache_query] if reverse and cache_query else None
+        hot_guard=None;hot_equalities=[]
+        if cache and cache_arguments is not None:
+            from producers.parameter_cache import specialize_cache
+            cache,hot_guard,hot_equalities=specialize_cache(cache,cache_arguments,directory)
+
+        if cache and (len(cache['params'])!=2 or cache['case']['normal'].get('Construct',{}).get('constructor')!=0 or cache['case']['normal']['Construct']['arguments'][1]!={'Bool':False}):raise ValueError('producer supports a parameterless query with a direct reply')
+        graph=None
+        if cache and composed_query:
+            from producers.maintained_graphs import setup as composed_setup
+            graph=composed_setup(model,cache,add,objects)
+            if cache_query not in graph['readers']:raise ValueError('composed source query is not a complete graph consumer')
+            implicit_carriers.add(graph['sort']['Data'])
+        cache_sort=graph['sort'] if graph else model['objects'][cache['result']['Data']]['payload']['declaration']['Datatype']['constructors'][0]['fields'][0] if cache else None
+        physical_fields=layout['fields'] if layout else fields
+        Pid=add({'Datatype':dict(constructors=[dict(name='Reversed' if reverse else 'Direct',fields=[physical_fields[i] for i in order]+([cache_sort] if cache else ['Bool'] if reverse else []))])})
+        P={'Data':Pid};names=['root_'+str(i) for i in range(len(fields))]
+        cache_body=substitute_names(graph['body'] if graph else cache['case']['normal']['Construct']['arguments'][0],dict(zip(cache['case']['bindings'],names))) if cache else None
+        physical=lambda xs:cons(Pid,0,[call(layout['encode'][i],[xs[i]]) if layout else xs[i] for i in order]+([cache_body] if cache else [{'Bool':True}] if reverse else []))
+        encode=fun([['logical',L]],P,match(var('logical'),[(names,physical([var(n) for n in names]))]))
+        pnames=[names[i] for i in order]+(['cached_reply'] if cache else ['valid'] if reverse else [])
+        decode=fun([['physical',P]],L,match(var('physical'),[(pnames,cons(model['state'],0,[call(layout['decode'][i],[var(n)]) if layout else var(n) for i,n in enumerate(names)]))]))
+        if cache and (preserve_cache or compact_queries):
+            cache_value=fun([['physical',P]],cache_sort,match(var('physical'),[(pnames,var('cached_reply'))]))
+        lhs=call(decode,[call(encode,[var('logical')])]);rhs=var('logical')
+        bound=cons(model['state'],0,[var(n) for n in names])
+        roundtrip_case=convert(call(decode,[call(encode,[bound])]),bound)
+        if layout:
+            decoded=cons(model['state'],0,[call(layout['decode'][i],[call(layout['encode'][i],[var(n)])]) for i,n in enumerate(names)])
+            roundtrip_case=trans(convert(call(decode,[call(encode,[bound])]),decoded),{'Construct':dict(datatype=model['state'],constructor=0,arguments=[{'Use':dict(theorem=layout['roundtrips'][i],arguments=[var(n)],premises=[])}for i,n in enumerate(names)])})
+        roundtrip=add({'Theorem':dict(params=[['logical',L]],conditions=[],**{'from':lhs,'to':rhs},proof={'Induction':dict(variable='logical',**{'from':lhs,'to':rhs},cases=[dict(bindings=names,proof=roundtrip_case)])})})
+        left=fun([['physical',P],['logical',L]],P,var('physical'))
+        right=fun([['physical',P],['logical',L]],P,call(encode,[var('logical')]))
+        relation=lambda p,l:(call(left,[p,l]),call(right,[p,l]))
+        # Relation is physical = encode(logical); use the hypothesis through
+        # decode, then the generic round-trip theorem.
+        eq={'Hypothesis':0}
+        snapshot=trans(convert(call(decode,[var('physical')]),call(decode,[relation(var('physical'),var('logical'))[0]])),subst(eq,call(decode,[var('replacement')])),convert(call(decode,[relation(var('physical'),var('logical'))[1]]),lhs),{'Use':dict(theorem=roundtrip,arguments=[var('logical')],premises=[])})
+        delta=graph['delta'] if graph else None
+        if cache and (delta_query or aggregate_query or dynamic_delta or membership_query or access is not None):
+            if access is not None:
+                from producers.access_cache import setup
+                delta=setup(model,cache,add,objects,access,cache_query)
+            elif membership_query: from producers.membership_cache import setup
+            elif dynamic_delta: from producers.point_delta_dynamic import setup
+            elif aggregate_query and cache_sort=='Bool': from producers.boolean_delta import setup
+            elif aggregate_query: from producers.aggregate_delta import setup
+            else: from producers.point_delta import setup
+            if access is None:delta=setup(model,cache,add,objects)
+        actions={}
+        for name,a in model['actions'].items():
+            sa=selected['actions'][name];rest=a['params'][1:];params=[['initial',P]]+rest
+            args=[var(n) for n,_ in rest]
+            post=lambda o:match(o,[(['post_reply','post_committed','post_version','post_rows','post_events'],var('post_rows')),(['post_host','post_version','post_rows'],var('post_rows'))])
+            result=a['result']
+            predicted=delta['action'](sa) if delta else None
+            cached_read=bool(cache and (name==cache_query or graph and name in graph['readers']))
+            query=unchanged_query(model,a)
+            column_point=None
+            if column_points and query:
+                from producers.point_delta import free_variables
+                reply=a['case']['normal']['Construct']['arguments'][0].get('Call',{})
+                for index,table in enumerate(model['tables']):
+                    if (reply.get('function')==table['get'] and len(reply.get('arguments',[]))==2
+                        and reply['arguments'][0]==var(a['case']['bindings'][index])
+                        and not (free_variables(reply['arguments'][1])&set(a['case']['bindings']))):
+                        column_point=(index,reply['arguments'][1])
+            retain=retain_queries and query and not (compact_queries and (not cache or cached_read))
+            maintain=bool(cache and not cached_read and
+                          ((preserve_cache and not retain) or (compact_queries and query)))
+            # An access-guided decline uses the literal encode(post-state)
+            # implementation. Do not require the cache tactic to understand the
+            # declined action's control-flow shape merely to provide fallback.
+            if access is not None and predicted is None:maintain=False
+            use_delta=maintain and predicted is not None
+            if use_delta:
+                delta_pair=add({'Datatype':dict(constructors=[dict(name='CacheDelta',fields=[cache_sort,cache_sort])])})
+                delta_sort={'Data':delta_pair}
+            carrier_needed=retain or maintain or (cached_read and (not compact_queries or hot_guard is not None))
+            if carrier_needed:
+                carrier=[delta_sort if use_delta else cache_sort,a['result']] if maintain else [P,a['result']]
+                pair=add({'Datatype':dict(constructors=[dict(name='CacheTransition' if maintain else 'RetainedQuery',fields=carrier)])});result={'Data':pair}
+            direct_proof=None
+            if column_mutations:
+                from producers.column_execution import transform
+                pair=add({'Datatype':dict(constructors=[dict(name='DirectColumnTransition',fields=[P,a['result']])])})
+                result={'Data':pair}
+                direct_layout={**layout,'state_encode':encode}
+                rewrite,_,_=transform(model,sa,direct_layout,Pid,order,[{'Bool':True}] if reverse else [],objects)
+                direct_body,direct_proof,direct_target=rewrite(sa['case']['normal'],pair)
+                execute=fun(params,result,match(var('initial'),[(pnames,direct_body)]))
+                observe=fun([['observation',result]],a['result'],match(var('observation'),[(['direct_state','direct_reply'],var('direct_reply'))]))
+                nextf=fun([['observation',result]],P,match(var('observation'),[(['direct_state','direct_reply'],var('direct_state'))]))
+                carrier_needed=False
+            elif cached_read:
+                obsid=a['result']['Data'];normal=(a if graph else cache)['case']['normal']['Construct']['arguments']
+                cached_result=graph['readers'][name] if graph else var('cached_reply')
+                reply=cons(obsid,0,[cached_result,{'Bool':False},var('version'),cons(model['state'],0,[var(n) for n in names]),normal[4]])
+                if hot_guard is not None:
+                    from producers.point_delta import choice
+                    cold=call(sa['function'],[cons(model['state'],0,[var(n)for n in names])]+args)
+                    reply=choice(hot_guard,reply,cold)
+                body=match(var('initial'),[(pnames,cons(pair,0,[var('initial'),reply]) if carrier_needed else reply)])
+                execute=fun(params,result,body)
+                if not carrier_needed:
+                    observe=fun([['observation',result]],a['result'],var('observation'))
+                    # The cached query's reply already contains its cached value.
+                    # Rebuild the tuple from that reply and its source post-state;
+                    # no previous-state or auxiliary cache carrier is necessary.
+                    newnames=['new_root_'+str(i) for i in range(len(fields))]
+                    carried=match(var('post_rows'),[(newnames,cons(Pid,0,
+                                  [var(newnames[i]) for i in order]+[var('post_reply')]))])
+                    nextf=fun([['observation',result]],P,match(var('observation'),[
+                        (['post_reply','post_committed','post_version','post_rows','post_events'],carried),
+                        (['post_host','post_version','post_rows'],call(encode,[var('post_rows')])),
+                    ]),[model['state']])
+            elif column_point and retain:
+                index,key=column_point
+                reply=cons(a['result']['Data'],0,[call(layout['points'][index],[var(names[index]),key]),
+                    {'Bool':False},var('version'),call(decode,[var('initial')]),cons(model['events'],0,[])])
+                execute=fun(params,result,match(var('initial'),[(pnames,cons(pair,0,[var('initial'),reply]))]))
+            elif retain or maintain:
+                retained=call(cache_value,[var('initial')]) if maintain else var('initial')
+                if use_delta:
+                    retained=match(var('initial'),[(pnames,cons(delta_pair,0,[var('cached_reply'),substitute_names(predicted,dict(zip(sa['case']['bindings'],names)))]))])
+                execute=fun(params,result,cons(pair,0,[retained,call(sa['function'],[call(decode,[var('initial')])]+args)]))
+            else:
+                execute=fun(params,result,call(sa['function'],[call(decode,[var('initial')])]+args))
+                observe=fun([['observation',result]],a['result'],var('observation'))
+                nextf=fun([['observation',result]],P,call(encode,[post(var('observation'))]))
+            if carrier_needed:
+                observe=fun([['observation',result]],a['result'],match(var('observation'),[(['retained','reply_value'],var('reply_value'))]))
+                if maintain:
+                    reads=variables(cache['case']['normal']['Construct']['arguments'][0])
+                    dependencies=[i for i,n in enumerate(cache['case']['bindings']) if n in reads]
+                    reuse=unaffected(sa,dependencies,model['state'])
+                    newnames=['new_root_'+str(i) for i in range(len(fields))]
+                    retained_cache=cons(Pid,0,[var(newnames[i]) for i in order]+[var('cached_reply')])
+                    carried=match(var('post_rows'),[(newnames,retained_cache)])
+                    if use_delta:
+                        predicted_cache=cons(Pid,0,[var(newnames[i]) for i in order]+[var('predicted_reply')])
+                        refreshed=match(var('post_rows'),[(newnames,predicted_cache)])
+                    elif reuse:
+                        refreshed=carried
+                    else:
+                        refreshed=call(encode,[var('post_rows')])
+                    # The complete source observation determines publication.
+                    # Only the cached value crosses the intermediate carrier.
+                    # Source post-state already supplies roots, including on
+                    # abort/host failure; carrying P would duplicate all roots.
+                    commit=carried if reuse else {'If':dict(condition=var('post_committed'),on_true=refreshed,on_false=carried)}
+                    observation_cases=[
+                        (['post_reply','post_committed','post_version','post_rows','post_events'],commit),
+                        (['post_host','post_version','post_rows'],carried),
+                    ]
+                    update_body=match(var('observed'),observation_cases)
+                    if use_delta:
+                        update_body=match(var('delta_pair'),[(['cached_reply','predicted_reply'],update_body)])
+                    update=fun([[('delta_pair' if use_delta else 'cached_reply'),(delta_sort if use_delta else cache_sort)],['observed',a['result']]],P,
+                               update_body,
+                               [model['state']])
+                    nextf=fun([['observation',result]],P,match(var('observation'),[(['retained','reply_value'],call(update,[var('retained'),var('reply_value')]))]))
+                else:nextf=fun([['observation',result]],P,match(var('observation'),[(['retained','reply_value'],var('retained'))]))
+            executed=call(execute,[var('physical')]+args);observed=call(observe,[executed]);original=call(a['function'],[var('logical')]+args)
+            same=call(sa['function'],[var('logical')]+args)
+            if column_mutations:
+                bound=cons(model['state'],0,[var(n)for n in names])
+                encoded=call(encode,[bound])
+                start=call(execute,[encoded]+args)
+                target=cons(pair,0,[call(encode,[post(call(sa['function'],[bound]+args))]),call(sa['function'],[bound]+args)])
+                from producers.point_delta import sub
+                bound_body=sub(direct_body,{names[i]:call(layout['encode'][i],[var(names[i])])for i in range(len(names))})
+                proof_body=trans(convert(start,bound_body),direct_proof,convert(direct_target,target))
+                all_left=call(execute,[call(encode,[var('logical')])]+args)
+                all_right=cons(pair,0,[call(encode,[post(same)]),same])
+                direct_law=add({'Theorem':dict(params=[['logical',L]]+rest,conditions=[],**{'from':all_left,'to':all_right},proof={'Induction':dict(variable='logical',**{'from':all_left,'to':all_right},cases=[dict(bindings=names,proof=factor_cases(proof_body,[[n,t]for n,t in zip(names,fields)]+rest))])})},[i for i,obj in model['objects'].items()if 'Datatype'in obj['payload'].get('declaration',{})])
+                direct_eq=trans(convert(executed,call(execute,[relation(var('physical'),var('logical'))[0]]+args)),subst(eq,call(execute,[var('replacement')]+args)),convert(call(execute,[relation(var('physical'),var('logical'))[1]]+args),all_left),{'Use':dict(theorem=direct_law,arguments=[var('logical')]+args,premises=[])})
+                observation=trans(subst(direct_eq,call(observe,[var('replacement')])),convert(call(observe,[all_right]),same))
+            elif cached_read:
+                bound=cons(model['state'],0,[var(n) for n in names]);start=call(observe,[call(execute,[call(encode,[var('logical')])]+args)])
+                left_bound=call(observe,[call(execute,[call(encode,[bound])]+args)])
+                right_bound=call(sa['function'],[bound]+args)
+                branch_proof=convert(left_bound,right_bound)
+                if graph:branch_proof=graph['read_equality'](left_bound,right_bound,names)
+                if hot_guard is not None:
+                    from producers.point_delta import sub,replace
+                    current=right_bound;steps=[]
+                    for parameter,term,witness in hot_equalities:
+                        context=replace(current,var(parameter),var('hot_cache_argument'))
+                        steps.append({'Substitute':dict(variable='hot_cache_argument',context=context,equality=witness)})
+                        current=sub(current,{parameter:term})
+                    from producers.point_delta import normal
+                    expanded=normal(left_bound,objects)
+                    context=replace(expanded,hot_guard,var('hot_cache_condition'))
+                    split={'Substitute':dict(variable='hot_cache_condition',context=context,equality={'Hypothesis':0})}
+                    branch_proof={'BoolSplit':dict(condition=hot_guard,**{'from':left_bound,'to':right_bound},
+                        on_false=trans(convert(left_bound,expanded),split,convert(replace(expanded,hot_guard,{'Bool':False}),right_bound)),
+                        on_true=trans(convert(left_bound,expanded),split,convert(replace(expanded,hot_guard,{'Bool':True}),current),{'Sym':trans(*steps)}))}
+                equality=add({'Theorem':dict(params=[['logical',L]]+rest,conditions=[],**{'from':start,'to':same},proof={'Induction':dict(variable='logical',**{'from':start,'to':same},cases=[dict(bindings=names,proof=branch_proof)])})})
+                observation=trans(convert(observed,call(observe,[call(execute,[relation(var('physical'),var('logical'))[0]]+args)])),subst(eq,call(observe,[call(execute,[var('replacement')]+args)])),convert(call(observe,[call(execute,[relation(var('physical'),var('logical'))[1]]+args)]),start),{'Use':dict(theorem=equality,arguments=[var('logical')]+args,premises=[])})
+            elif column_point and retain:
+                index,key=column_point
+                bound=cons(model['state'],0,[var(n)for n in names])
+                start=call(observe,[call(execute,[call(encode,[var('logical')])]+args)])
+                start_bound=call(observe,[call(execute,[call(encode,[bound])]+args)])
+                decoded=call(decode,[call(encode,[bound])])
+                direct=call(layout['points'][index],[call(layout['encode'][index],[var(names[index])]),key])
+                source_reply=call(model['tables'][index]['get'],[var(names[index]),key])
+                events=cons(model['events'],0,[])
+                middle=cons(a['result']['Data'],0,[direct,{'Bool':False},var('version'),decoded,events])
+                target=cons(a['result']['Data'],0,[source_reply,{'Bool':False},var('version'),bound,events])
+                branch=trans(convert(start_bound,middle),{'Construct':dict(datatype=a['result']['Data'],constructor=0,arguments=[
+                    {'Use':dict(theorem=layout['point_laws'][index],arguments=[var(names[index]),key],premises=[])},
+                    {'Refl':{'Bool':False}},{'Refl':var('version')},
+                    {'Use':dict(theorem=roundtrip,arguments=[bound],premises=[])},{'Refl':events}])},
+                    convert(target,call(sa['function'],[bound]+args)))
+                equality=add({'Theorem':dict(params=[['logical',L]]+rest,conditions=[],**{'from':start,'to':same},
+                    proof={'Induction':dict(variable='logical',**{'from':start,'to':same},cases=[dict(bindings=names,proof=branch)])})})
+                observation=trans(convert(observed,call(observe,[call(execute,[relation(var('physical'),var('logical'))[0]]+args)])),
+                    subst(eq,call(observe,[call(execute,[var('replacement')]+args)])),
+                    convert(call(observe,[call(execute,[relation(var('physical'),var('logical'))[1]]+args)]),start),
+                    {'Use':dict(theorem=equality,arguments=[var('logical')]+args,premises=[])})
+            else:observation=trans(convert(observed,call(sa['function'],[call(decode,[var('physical')])]+args)),subst(snapshot,call(sa['function'],[var('replacement')]+args)))
+            if replacement:
+                # Existing whole-action proof states original == selected.
+                actionproof=replacement['action_replacement']['proofs'][name]
+                bound_args=[var(n) for n,_ in a['params']]
+                law=add({'Theorem':dict(params=a['params'],conditions=[],**{'from':call(a['function'],bound_args),'to':call(sa['function'],bound_args)},proof=actionproof)})
+                observation=trans(observation,{'Sym':{'Use':dict(theorem=law,arguments=[var('logical')]+args,premises=[])}})
+            else:observation=trans(observation,convert(same,original))
+            before,after=relation(call(nextf,[executed]),post(original))
+            context=call(encode,[post(var('replacement'))])
+            if column_mutations:
+                preservation=trans(convert(before,call(nextf,[executed])),subst(direct_eq,call(nextf,[var('replacement')])),convert(call(nextf,[all_right]),call(encode,[post(same)])))
+                if replacement:preservation=trans(preservation,subst({'Sym':{'Use':dict(theorem=law,arguments=[var('logical')]+args,premises=[])}},context))
+                preservation=trans(preservation,convert(call(encode,[post(original)]),after))
+            elif maintain:
+                bound=cons(model['state'],0,[var(n) for n in names])
+                normal=substitute_names(sa['case']['normal'],dict(zip(sa['case']['bindings'],names)))
+                delta_carried=cons(delta_pair,0,[call(cache_value,[call(encode,[bound])]),substitute_names(predicted,{'cached_reply':'delta_cache',**dict(zip(sa['case']['bindings'],names))})]) if use_delta else None
+                if use_delta:
+                    from producers.point_delta import sub
+                    delta_carried=sub(delta_carried,{'delta_cache':cache_body})
+                before_update=lambda obs:call(update,[delta_carried if use_delta else call(cache_value,[call(encode,[bound])]),obs])
+                leaf_proof=None
+                if use_delta:
+                    def leaf_proof(obs,facts=()):
+                        x=obs['Construct'];args=x['arguments']
+                        if x['constructor']!=0 or args[1]!={'Bool':True}:return convert(before_update(obs),after_update(obs))
+                        roots=args[3]['Construct']['arguments']
+                        from producers.point_delta import sub
+                        equality_args=[roots if delta.get('roots') else roots[delta['index']],names]
+                        if delta.get('contextual_equality'):equality_args.append(facts)
+                        cache_eq=delta['equality'](*equality_args)
+                        cached=delta['recipe'](roots if delta.get('roots') else roots[delta['index']],cache_body,names)
+                        rhs_cache=sub(graph['body'] if graph else cache['case']['normal']['Construct']['arguments'][0],dict(zip(cache['case']['bindings'],roots)))
+                        aphys=cons(Pid,0,[roots[i] for i in order]+[cached]);zphys=cons(Pid,0,[roots[i] for i in order]+[rhs_cache])
+                        bodyproof={'Construct':dict(datatype=Pid,constructor=0,arguments=[{'Refl':roots[i]} for i in order]+[{'Sym':cache_eq}])}
+                        from producers.point_delta import equality as branch_equality,normal as branch_normal
+                        start=delta['start'](before_update(obs),aphys,facts)if 'start'in delta else (convert(before_update(obs),aphys)if branch_normal(before_update(obs),objects)==branch_normal(aphys,objects)else branch_equality(before_update(obs),aphys,objects,facts=facts))
+                        return trans(start,bodyproof,convert(zphys,after_update(obs)))
+                after_update=lambda obs:call(encode,[post(obs)])
+                update_left=call(nextf,[call(execute,[call(encode,[var('logical')])]+args)])
+                update_right=call(encode,[post(same)])
+                branch_proof=trans(
+                    convert(call(nextf,[call(execute,[call(encode,[bound])]+args)]),before_update(normal)),
+                    factor_cases(cases(normal,before_update,after_update,leaf_proof=leaf_proof,
+                                      leaf_facts=leaf_proof if use_delta and 'start'in delta else None),[[n,t]for n,t in zip(names,fields)]+rest),
+                    convert(after_update(normal),call(encode,[post(call(sa['function'],[bound]+args))])),
+                )
+                induction={'Induction':dict(variable='logical',**{'from':update_left,'to':update_right},
+                                           cases=[dict(bindings=names,proof=branch_proof)])}
+                # Match scrutinees infer carrier types not spelled out in the
+                # term. Declare their fixed source datatype dependencies too.
+                carriers=[i for i,obj in model['objects'].items()
+                          if 'Datatype' in obj['payload'].get('declaration',{})]
+                update_law=add({'Theorem':dict(params=[['logical',L]]+rest,conditions=[],
+                                              **{'from':update_left,'to':update_right},proof=induction)},
+                               [Pid,result['Data'],*carriers])
+                lifted=lambda p:subst(p,call(nextf,[call(execute,[var('replacement')]+args)]))
+                preservation=trans(convert(before,call(nextf,[executed])),lifted(eq),{'Use':dict(theorem=update_law,arguments=[var('logical')]+args,premises=[])})
+                if replacement:preservation=trans(preservation,subst({'Sym':{'Use':dict(theorem=law,arguments=[var('logical')]+args,premises=[])}},context))
+                preservation=trans(preservation,convert(call(encode,[post(original)]),after))
+            elif retain or cached_read:
+                bound=cons(model['state'],0,[var(n) for n in names])
+                retained=call(nextf,[executed]);pbound=cons(Pid,0,[var(n) for n in pnames])
+                retention=add({'Theorem':dict(params=[['physical',P]]+rest,conditions=[],**{'from':retained,'to':var('physical')},proof={'Induction':dict(variable='physical',**{'from':retained,'to':var('physical')},cases=[dict(bindings=pnames,proof=convert(call(nextf,[call(execute,[pbound]+args)]),pbound))])})})
+                state_eq=add({'Theorem':dict(params=[['logical',L]]+rest,conditions=[],**{'from':post(original),'to':var('logical')},proof={'Induction':dict(variable='logical',**{'from':post(original),'to':var('logical')},cases=[dict(bindings=names,proof=convert(post(call(a['function'],[bound]+args)),bound))])})},[a['result']['Data']])
+                equality={'Use':dict(theorem=state_eq,arguments=[var('logical')]+args,premises=[])}
+                preservation=trans(convert(before,retained),{'Use':dict(theorem=retention,arguments=[var('physical')]+args,premises=[])},convert(var('physical'),relation(var('physical'),var('logical'))[0]),eq,convert(relation(var('physical'),var('logical'))[1],call(encode,[var('logical')])),{'Sym':subst(equality,call(encode,[var('replacement')]))},convert(call(encode,[post(original)]),after))
+            else:preservation=trans(convert(before,call(encode,[post(observed)])),subst(observation,context),convert(call(encode,[post(original)]),after))
+            actions[name]=dict(execute=execute,result=result,next=nextf,observe=observe,preservation=[preservation],observation=observation)
+        init_a,init_z=relation(call(encode,[var('logical')]),var('logical'))
+        plan=dict(source_objects=sorted(model["objects"]),logical_state=L,physical_state=P,encode=encode,decode=decode,relations=[dict(left=left,right=right)],initialisation=[convert(init_a,init_z)],snapshot=snapshot,actions=actions)
+        if source_domain:plan['source_domain']=True
+        e=entry('representation',semantics,plan,refs(plan),parameters={'logical':L},result=P,effects=['source-transitions'],conditions=[{'source_domain':'checked-source-invariants'}]if source_domain else []);e['interface']['operations']=sorted(actions)
+        rid=identity(e);objects[rid]=e;plans.append(plan);ids.append(rid)
+    old,new=plans
+    migrate=fun([['physical',old['physical_state']]],new['physical_state'],call(new['encode'],[call(old['decode'],[var('physical')])]))
+    r=new['relations'][0];a=call(r['left'],[call(migrate,[var('physical')]),var('logical')]);z=call(r['right'],[call(migrate,[var('physical')]),var('logical')])
+    proof=trans(convert(a,call(new['encode'],[call(old['decode'],[var('physical')])])),subst(old['snapshot'],call(new['encode'],[var('replacement')])),convert(call(new['encode'],[var('logical')]),z))
+    migration=dict(**{'from':ids[0],'to':ids[1]},function=migrate,preservation=[proof]);e=entry('bridge',MIG,migration,refs(migration));e['interface']['operations']=['migrate'];mid=identity(e);objects[mid]=e
+    store=Store.publish(directory,list(objects.values()),{'representations/direct':ids[0],'representations/reversed':ids[1],'migrations/direct-to-reversed':mid})
+    for rid in ids:
+        requests.append(dict(schema=1,semantics=semantics,input_core_sha256=model['source'],knowledge=store.bundle([rid]),representation=rid))
+    output=dict(requests=requests,migration=dict(root=mid,knowledge=store.bundle([mid,*objects])))
+    if composed_query:output['composed_graph']=graph['disclosure']
+    return output
+def substitute_names(x,mapping):
+    if isinstance(x,dict):
+        if set(x)=={'Var'}:return var(mapping.get(x['Var'],x['Var']))
+        return {k:substitute_names(v,mapping) for k,v in x.items()}
+    if isinstance(x,list):return [substitute_names(v,mapping) for v in x]
+    # Induction variable names/binders require renaming too.
+    if isinstance(x,str):return mapping.get(x,x)
+    return x
+def main():
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('model',type=Path);p.add_argument('-o','--output',type=Path,required=True);p.add_argument('--replacement',type=Path);p.add_argument('--selected-model',type=Path);p.add_argument('--cache-query');p.add_argument('--cache-arguments',type=json.loads,help='JSON list of one to four exact U64/Bool arguments, guarded with original-query fallback');p.add_argument('--preserve-cache',action='store_true',help='propose checked cache reuse on aborts and changes to unrelated tables');p.add_argument('--compact-queries',action='store_true',help='propose query transitions without carrying a second copy of table roots');p.add_argument('--aggregate-query',action='store_true',help='propose universal word sum/count or Boolean any/all update proofs');p.add_argument('--delta-query',action='store_true',help='propose proved fixed-key remove/replace cache deltas, retaining refresh fallback');p.add_argument('--dynamic-delta',action='store_true',help='prove guarded dynamic-key remove/replace deltas and skip unrelated insert refresh');p.add_argument('--rebuild-queries',action='store_true',help='comparison candidate: refresh physical state even after ordinary queries')
+    p.add_argument('--columnar',action='store_true',help='propose ordinary key/record-field columns with universal round-trip proofs')
+    p.add_argument('--source-domain',action='store_true',help='admit against exact checked source invariants; logical restore validates before encoding')
+    p.add_argument('--packed-booleans',action='store_true',help='pack record Bool fields into a proved u64 bit column; implies --columnar')
+    p.add_argument('--column-points',action='store_true',help='prove direct point reads over columns; implies --columnar')
+    p.add_argument('--membership-query',action='store_true',help='prove key-only cache retention across payload replacements; refresh membership changes')
+    p.add_argument('--composed-query',action='store_true',help='propose a shared eager word-fold graph across source roots and query consumers')
+    p.add_argument('--dense-slots',type=int,default=0,help='prove prepared slots for keys 0..N-1, exact point fallback elsewhere')
+    p.add_argument('--fuse-query',action='append',default=[],help='prove whole-query aggregate pipeline fusion')
+    p.add_argument('--column-index',action='store_true',help='propose a universally checked two-bucket column point index')
+    p.add_argument('--column-mutations',action='store_true',help='prove direct insert/remove/replace execution over columns; implies --column-points')
+    p.add_argument('--ordered-query',action='append',default=[],help='maintain proved per-row ordered list contributions; implies --column-mutations')
+    a=p.parse_args();a.output.parent.mkdir(parents=True,exist_ok=True)
+    replacement=read(a.replacement) if a.replacement else None
+    if replacement:replacement['selected_model']=read(a.selected_model)
+    result=generate(read(a.model),a.output.parent/'database',replacement,a.cache_query,not a.rebuild_queries,a.preserve_cache,a.compact_queries,a.delta_query,a.aggregate_query,a.dynamic_delta,a.columnar,a.packed_booleans,a.column_points,a.column_mutations,a.ordered_query,a.column_index,a.fuse_query,a.dense_slots,a.membership_query,source_domain=a.source_domain,cache_arguments=a.cache_arguments,composed_query=a.composed_query);a.output.write_text(json.dumps(result,indent=2)+'\n')
+if __name__=='__main__':main()

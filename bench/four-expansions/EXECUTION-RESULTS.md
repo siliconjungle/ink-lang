@@ -55,3 +55,12 @@ python3 bench/four-expansions/execution_probe.py \
   --compiler target/release/ink --base .runtime/value-links-reproduction \
   --output .runtime/execution-reproduction
 ```
+
+## Recheck with coherent independently pinned packages
+
+The same 256-process acquisition was repeated after coherent package pinning and
+fresh standalone core validation. Cold/prepared choices remain identical. The
+16K / 32-call held-out ratios are 0.488 prepared and 0.818 cold; the
+1,024-call ratios are 0.045 and 0.17. Raw recheck observations and exact updated
+compiler/driver/artifact fingerprints are in `execution-results-v2.json.gz`. These
+remain CPU-only observations under the same explicit boundary limitations.
