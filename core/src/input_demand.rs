@@ -3,6 +3,8 @@
 //! demand complete values; whole-value observations never permit field elision.
 use crate::core::{Expr, Function, Program, Type};
 use std::collections::{BTreeMap, BTreeSet};
+mod nested;
+pub use nested::{paths, Demand};
 #[derive(Clone, Default)]
 struct Origin {
     rows: BTreeSet<usize>,
