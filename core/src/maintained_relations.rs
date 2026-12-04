@@ -197,7 +197,19 @@ fn source_domain(module: &CheckedModule) -> LangResult<()> {
     if module.bytes()?.len() > 4_000_000 {
         return Err("relational source byte budget".into());
     }
+    // Bound endpoint/type analysis before synthesizing queries or deriving
+    // projections; optional exhaustion must retain ordinary source execution.
+    if p.states.len() > 16 || p.keeps.len().saturating_add(p.actions.len()) > 128 {
+        return Err("relational endpoint/root budget".into());
+    }
     let mut work = 0usize;
+    for keep in &p.keeps {
+        if crate::local_collections::owned(&keep.ty, p) {
+            return Err("relational projections exclude affine keeps".into());
+        }
+        work += crate::analysis::node_count(&keep.value, 8192usize.saturating_sub(work))
+            .ok_or("relational source work budget")?;
+    }
     for f in &p.functions {
         if f.params
             .iter()
@@ -240,12 +252,7 @@ pub fn subjects(module: &CheckedModule) -> LangResult<Subjects> {
             kind: ActionKind::Query,
             params: vec![],
             result: k.ty.clone(),
-            reads: expanded
-                .states
-                .iter()
-                .chain(&expanded.keeps)
-                .map(|s| s.name.clone())
-                .collect(),
+            reads: vec![k.name.clone()],
             writes: vec![],
             emits: vec![],
             body: vec![Statement::Return(Expr::Var(k.name.clone()))],
@@ -380,7 +387,7 @@ fn payload(objects: &BTreeMap<String, registry::Entry>, id: &str) -> LangResult<
 }
 /// Expected executable declarations defining the index observation literally.
 /// Algorithms cannot authenticate their own meaning by naming a helper.
-pub fn meanings(
+fn meanings(
     s: &Subject,
     j: &Join,
     ps: &[RowProjection],
