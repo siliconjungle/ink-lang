@@ -86,3 +86,10 @@ and the size selector tests. These results do not prove any generated target cod
 Original user worktrees and unrelated retention-file edits remain preserved. The
 current source is a minimal exact package materialization, not a copied proof
 object store. See [remaining architecture requirements](four-expansions-design.md).
+
+Integrated CI on staging `7111cf36` exposed one catalog omission in two jobs:
+`composed_query` needed an implementation-recipe entry. Knowledge revision
+`53b65da89502184af7cf6b544ed02d68063def74` registers the bounded proposal at priority
+100, after existing strategies. Both focused registry/priority checks pass.
+Candidates still require ordinary source proofs and compatible cost evidence;
+this adds discovery, not an execution default. Fresh integrated CI remains required.
