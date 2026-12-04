@@ -476,6 +476,9 @@ jobs:
       run: |
         INK_COMPILER="$PWD/target/debug/ink" PYTHONPATH=planner:knowledge python3 -m unittest knowledge.tests.test_bridge_lemmas knowledge.tests.test_contract_session knowledge.tests.test_carrier_fusion_shapes knowledge.tests.test_contract_generality knowledge.tests.test_proposal_isolation knowledge.tests.test_proposal_view_membership knowledge.tests.test_proof_composition
         PYTHONPATH=planner:knowledge python3 knowledge/tests/bridge_lemma_integration.py --compiler target/debug/ink --output build/bridge-lemmas-ci --full-catalogue
+    - name: Learning benchmark isolation, budgets and checked proof repair
+      run: |
+        INK_COMPILER="$PWD/target/debug/ink" PYTHONPATH=planner:knowledge python3 -m unittest discover -s planner/tests -p test_learning_benchmark.py
     - name: Automatic composition and complete workload selection
       run: |
         cargo test --test indexed_dedup --test independent_batches
