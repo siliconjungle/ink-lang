@@ -107,3 +107,13 @@ and the other three integrations remain open.
 Updated staged validated source receipts:
 - planner: `d974cfd01108ba2878612754a989f74f9a7a43e1`.
 - knowledge: `1dbdc42113c5d6f41e9389fa842454c4218d0f52`.
+
+Staged exact data-image package sources (not adopted defaults):
+- ink-lang: `8abb26f7439b3f5de671e2f95b202dfa36c2c5fe`.
+- ink-lowering-rust: `d7495b62f19d67c91708e5e5b5f44b000ccbcf8b`.
+- ink-lowering-js: `bf0c8a5c031fc147d3a869dbd51de3674effb43b`.
+- ink-lowering-wasm: `ef424bdccf0daae4891201f8dbead0ffb3beaeb0`.
+- ink-lowering-gpu: `7e380cc2bd102e46ebb538eb2aa9ca896be6ce24`.
+- ink-runtime: `0fdde27d055ba7359f165ba607894053762bff28`.
+- ink-knowledge: `d2c8cdf3487019cae5d8fc7fa2cb9ee392925957`.
+- ink-planner: `ad790384321779682b3bbfea3030faf0cdae8013`.
