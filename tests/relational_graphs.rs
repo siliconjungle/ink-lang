@@ -39,7 +39,6 @@ fn checked_indexes_share_projections_and_preserve_complete_histories() {
     run(Command::new("python3")
         .args(["-m", "producers.maintained_relations"])
         .arg(root.join("source.ink"))
-        .arg(root.join("spec.json"))
         .args(["--compiler", env!("CARGO_BIN_EXE_ink"), "-o"])
         .arg(root.join("proposal"))
         .env(

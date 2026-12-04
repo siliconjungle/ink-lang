@@ -17,7 +17,7 @@ facts. No executable source type, primitive, arithmetic rule or proof axiom chan
 
 ```sh
 PYTHONPATH=knowledge python3 -m producers.maintained_relations \
-  examples/two-root-word-join.ink examples/two-root-word-join.relations.json \
+  examples/two-root-word-join.ink \
   --compiler target/debug/ink -o build/indexed-join
 
 target/debug/ink emit-plan examples/two-root-word-join.ink \
@@ -27,8 +27,18 @@ target/debug/ink emit-plan examples/two-root-word-join.ink \
   build/indexed-join/plan.json --target rust-wasm -o build/indexed-join-native
 ```
 
-The supplied JSON specification proposes the active/group field positions and a
-literal pair expression. It does not authenticate their correspondence: changing
+Without a specification, a bounded knowledge scan proposes scalar field policies
+and derives a pair expression from the actual symbolic source. The scan visits at
+most eight endpoints and 32 policy combinations, with at most two complete proof
+attempts. Singleton filtering only avoids wasted authoring work: it supplies no
+semantic fact. The registered `private-row-index` recipe offers the resulting
+package to ordinary planning, which still checks source correspondence, target
+capability and complete compatible cost evidence. Missing evidence retains the
+baseline. A nonlinear outer fold with identical singleton behavior must reject.
+
+An optional JSON specification, such as
+`examples/two-root-word-join.relations.json`, proposes active/group field positions
+and a literal pair expression. It does not authenticate their correspondence: changing
 one to describe a different source query must fail the ordinary proof checks.
 The producer currently captures flat scalar source records with an identity
 projection. The checked interface also permits computed flat word/Boolean record

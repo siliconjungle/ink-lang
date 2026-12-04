@@ -1,0 +1,84 @@
+{
+  "schema": 1,
+  "status": "development-validated",
+  "source_parent": "1825ddfc9071fe919b2a3e352b02140c4f8098d5",
+  "core_package": "bee4708ac5ee40751731958e3865266bc3ed4d05",
+  "core_tree": "f232f65d166fb003e456f26c0c8f27f1fde7e2e8",
+  "packages": {
+    "ink-lowering-gpu": "29c7553bd5ebe879bacb8be1023371185d2ca460",
+    "ink-runtime": "efae44810a74c55089696521a87d95eccf469f1f",
+    "ink-knowledge": "b838bffc5e9dcc673a145a88c7e873909ca73be5",
+    "ink-planner": "084f46a0eba2d0f85066e62aea6f53bddf57c8f5",
+    "ink-lowering-rust": "ecef2057e925395486411392ac72deb871314ce1",
+    "ink-lowering-js": "c17aade77a0b5a5c07b24b70ccf66dda1201bdf2",
+    "ink-lowering-wasm": "0d850b77601a3d4dbfe47f548237ee276fcdf5af"
+  },
+  "checks": [
+    {
+      "name": "Exact private standalone core",
+      "passed": 578
+    },
+    {
+      "name": "Generic composed graph, dynamic two-root join and rejection conformance",
+      "passed": 3,
+      "ignored": 1,
+      "targets": [
+        "reference",
+        "native",
+        "javascript",
+        "wasm"
+      ]
+    },
+    {
+      "name": "Automatic shared-index complete histories and boundaries",
+      "passed": 1,
+      "observations": 462,
+      "targets": [
+        "reference",
+        "ordinary native",
+        "indexed native",
+        "javascript",
+        "wasm"
+      ]
+    },
+    {
+      "name": "Automatic recipe stream and nonlinear singleton rejection",
+      "passed": 2
+    },
+    {
+      "name": "Compiled planner search",
+      "passed": 24
+    },
+    {
+      "name": "Recipe parameter coverage",
+      "passed": 1
+    }
+  ],
+  "logs": {
+    "graphs-final.log": {
+      "sha256": "41d4197c98f4d4090a2391620368a15820c234e3cbbefd6bc47fcc75b3bbe811",
+      "bytes": 2176
+    },
+    "auto-indexed-complete-test.log": {
+      "sha256": "597a8a3db4f9a08d5f0fcc8648ac0be28f9fd5a74819b8cb7d397f3b6c5b37b8",
+      "bytes": 455
+    },
+    "automatic-recipe-tests.log": {
+      "sha256": "19b87b260e5ab6fe98296aec559fca9f192f2c746d9cd4b08e904dcd8f60c9f9",
+      "bytes": 101
+    },
+    "planner-row-index-tests.log": {
+      "sha256": "0aef7274390affd415eb75c601cdddd7458195caabcf4eb562ce4a7aea4e147e",
+      "bytes": 123
+    },
+    "recipe-row-index-tests.log": {
+      "sha256": "d0bbd3fb4fcf80c9cbf5ce59bf4ce44bb927e9e40a6269d0b33dc8c4a94c4755",
+      "bytes": 98
+    },
+    "core-full-development.log": {
+      "sha256": "eaeb2b430d996674a75218012a6c60a32c4f3ece464d1d2481d6483b274f079a",
+      "bytes": 67184
+    }
+  },
+  "scope": "Development checks for coherent staged packages. Full CI and frozen corpus evaluation pending. Mathematical checks and tests do not prove emitted code, codecs or target machine code correct."
+}

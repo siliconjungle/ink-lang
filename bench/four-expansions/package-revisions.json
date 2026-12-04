@@ -1,43 +1,76 @@
 {
   "ink-lowering-gpu": {
-    "commit": "dd95214ef1e8433c59852b6f3a339ba883c1506e",
-    "parent": "7bf987170e779e61a706b5fab902c65d6375e45f",
+    "commit": "29c7553bd5ebe879bacb8be1023371185d2ca460",
+    "parent": "dd95214ef1e8433c59852b6f3a339ba883c1506e",
     "branch": "codex/four-expansions-20261204",
-    "tree": "f4e31f43c25ca62662d240193cfad2df05900ffe",
+    "tree": "cf82e50124a43223933ddbfc75917fc2f64bd865",
     "files": {
-      "devices/compute.mjs": "b9d2a52a46e5ba7c5c321617ff3cd5a9703c1a312839caaa04527d03bdbab4d3",
-      "tests/device_graph.mjs": "3fcd544e5fcb4e5ba562d63f99f59533893bb8b72d9030db78aafbbf857a9405"
+      "Cargo.toml": "66f6c47a901c6f05ed3c7ee4921f209793ca6d556a80a8897003e19e33edf3c7"
     }
   },
   "ink-runtime": {
-    "commit": "123078e7b3a7079bea3293c16ed273f2d0ab9b41",
-    "parent": "8a038b12d9fe197da663fedcc5fb479fdfbee8d0",
+    "commit": "efae44810a74c55089696521a87d95eccf469f1f",
+    "parent": "123078e7b3a7079bea3293c16ed273f2d0ab9b41",
     "branch": "codex/four-expansions-20261204",
-    "tree": "953d826659447de01bf03f3cb0a4447ded914012",
+    "tree": "63718775b6a773864c4a613c4375fd0dae8f97fc",
     "files": {
-      "Cargo.toml": "9d65f8c64739ff32d6438b78c3893966e0dfedaad7233a1071d288c3802b2ec0",
-      "Cargo.lock": "deb4f2540d0e58219bc1ccd015fc669d6b312bbadc1700aa22433ee0a8c0942e"
+      "Cargo.toml": "452c69f1c2a4df0604f4b2415c6fa1ec8a81551d6c81160b26e3727ed8393d56",
+      "Cargo.lock": "16379c50efc9a55a1603d0cb0758f51401ec940a620139d3662ff77761ef8f22"
     }
   },
   "ink-knowledge": {
-    "commit": "53b65da89502184af7cf6b544ed02d68063def74",
-    "parent": "299e2a85c2307e98cda0ef7d8d2ef5cc7fa07ae5",
+    "commit": "b838bffc5e9dcc673a145a88c7e873909ca73be5",
+    "parent": "7f15d9310454aa4d6da62ba59e008cb26bfdc1f8",
     "branch": "codex/four-expansions-20261204",
-    "tree": "cc491426e0cc263f670e106301add6a8395fdf05",
+    "tree": "636d237147d8d9c551f7bb64bc040eec1185a111",
     "files": {
-      "ink_knowledge/implementation-recipes.json": "2a21a61dbf8aab098c9e9bd9aa18fe21284f2e923c2d1a0992b7d02ddf659244"
+      "producers/maintained_relations.py": "318951a38838b36ee59deff560258cf86e279ed1cce01b1a9eb29cb4c849527d",
+      "tests/test_maintained_relations.py": "b9c1eb68550974801476f8526771cbba46145fdeb245f8f5cf71550b24278b86"
     }
   },
   "ink-planner": {
-    "commit": "b9022cd7049dc9d255d536659f22524c71156cb1",
-    "parent": "695fa87f696a1d6098760d3d386f75844cf10e6e",
+    "commit": "084f46a0eba2d0f85066e62aea6f53bddf57c8f5",
+    "parent": "b9022cd7049dc9d255d536659f22524c71156cb1",
     "branch": "codex/four-expansions-20261204",
-    "tree": "c201699808be6e7a9371295a871205bf22903bd1",
+    "tree": "9eeb24ba0b3f594efaf73598d6b004a21eff3866",
     "files": {
-      "ink_planner/data_image_selection.py": "82c4d001d91b3eaaf70bdf64b396d326d4857ce5d5b93fb59d5e4b6ad885c5a5",
-      "tests/test_data_image_selection.py": "e945121c3ac0c77aad1f1e29e73fbb11570cd5ef0888ca8f3d3b6d8d40e054aa",
-      "docs/procedural-data.md": "3ced554eff778959968212392ccf10b56cc14f557b3d6d7941e5bd3ac57b7bc0",
-      "docs/execution-lifecycles.md": "0098f8d2eb45898faadb2827a47ba54e3ea5cf84ff61dbae7e8235b64dfbae2e"
+      "ink_planner/compiled_planning.py": "db29ce4c4657166f8d17742c78c80acd0ac7dcaa85ff3032b9733754e98a412d",
+      "tests/test_compiled_planning.py": "23a40da74fb2f463876e19df0def37bcdeb8a5ebfacc672874e9cf794f65b5a2"
+    }
+  },
+  "ink-lowering-rust": {
+    "commit": "ecef2057e925395486411392ac72deb871314ce1",
+    "parent": "a17955dce4459f622cceea6c50911a4e2685b144",
+    "branch": "codex/four-expansions-20261204",
+    "tree": "16e673e14526ef0d295f8900ad5cca147f4cad37",
+    "files": {
+      "Cargo.toml": "b559c61ea6724a476099bf2c1fb3e1713071abdce1fffad2e543db6c6f61e0ca",
+      "src/lib.rs": "482b318ff036154916fd8d4d5bad25759fe35795a8670b76cbe98b97f17f9166",
+      "src/maintained_native.rs": "b11babd60c5153ccb635c4c76a762ee9b5452c5eaf2edfd26328f3c3c2c223a3",
+      "src/relational_native.rs": "3cf5f088de9dd400f2fbdf8cea78d91f2348ab8456093ac68d683078aa16a85b",
+      "src/state_native.rs": "d7d4b2349f1bad164d1ad2f254f046fac851740f37c7b7d5a79e9359a34de4a2"
+    }
+  },
+  "ink-lowering-js": {
+    "commit": "c17aade77a0b5a5c07b24b70ccf66dda1201bdf2",
+    "parent": "7cde9116c1f79ec0438c57e8a92bb503075ed6c7",
+    "branch": "codex/four-expansions-20261204",
+    "tree": "6facff5002041a1c999f6fea57f16f7140bb6972",
+    "files": {
+      "Cargo.toml": "5f866f66c961457d3c149df3ec2fe91c5f009d89a796c609a48a3de8e15273f0",
+      "Cargo.lock": "a37fd5616bd03a859d7cf2fee38674322f7b4ea7e686e2042d19e232b953dfc5",
+      "src/lib.rs": "814dd316ae4f00aac07726514171db5818b3b3cfb00e02177e03c46286eb6741",
+      "src/relational.rs": "e78d7a85cc55ba090bc4c22a0a755c834639c54cc9a1fce7df90bf36fcb0ee1e",
+      "src/relational.mjs": "3c7678ffaa887bbe2c0faa26e8a24055d1a4d241ecfdd181db08e7f39bff6e5c"
+    }
+  },
+  "ink-lowering-wasm": {
+    "commit": "0d850b77601a3d4dbfe47f548237ee276fcdf5af",
+    "parent": "586b3aad981317e339f114d6ec3ae1baebb92e06",
+    "branch": "codex/four-expansions-20261204",
+    "tree": "8a1721963769e06a44817b722722b952ead5c31a",
+    "files": {
+      "Cargo.toml": "566d50f0013c2e119a0705ba5cb4024c4dbe35ff9c62db6825a74cc29721dbd3"
     }
   }
 }
