@@ -1,0 +1,83 @@
+{
+  "schema": 1,
+  "source_parent": "b142022be55b68e11c58d0b0958472776d7dd7f2",
+  "source_sha256": "d6eeb63ea00646fc644cdc8bdd17780d3e8f538f14b81a1050bdb642ca7460bb",
+  "artifacts": {
+    "results.json.gz": "3577a7ab3932f935c630a05f3f47b80f8d01886a5e929079f21d9c24fa4c8677",
+    "summary.json": "ea04414cc769abb07a758022422916789f05029486b311b7b1faaf0502b92739"
+  },
+  "packages": {
+    "ink-knowledge": {
+      "parent": "b838bffc5e9dcc673a145a88c7e873909ca73be5",
+      "commit": "2f78b2154387e4a7b640fd478044bfdf45c74834",
+      "branch": "codex/reusable-planning-evidence-20261205",
+      "tree": "18354e5e3c88a660c6b22e5a5ed1350c6c88a235",
+      "files": {
+        "producers/planning_recipes.py": "0b01bb224f63ca12819a4835a4e9954152a6ff92bf413b787248fd950b3e1f01",
+        "ink_knowledge/implementation-recipes.json": "a7b947bd8db77b4738ddf55ac1fca578c52f2635a2cc2029bd15fb24c8c6e117",
+        ".gitignore": "410cc9e9cd95168fb6345440fbf6800362e227323e6c09b604a02b3560cc610a"
+      }
+    },
+    "ink-planner": {
+      "parent": "084f46a0eba2d0f85066e62aea6f53bddf57c8f5",
+      "commit": "7c8102bd9018c542aac9febd154d884db6df858c",
+      "branch": "codex/reusable-planning-evidence-20261205",
+      "tree": "40d52f78811010131966adc614fff44c76c4f0cb",
+      "files": {
+        "ink_planner/measurement_cache.py": "78b5851a7e603f6863e16d4bdc202281273d7e23f2020eb1432a60da1cb1c6cd",
+        "ink_planner/offline_measurements.py": "ed0b8651dfbf7a45fa94584dc6e635e2187e05a441167fb3372c4f642eda086f",
+        "ink_planner/measure_calls.mjs": "8ff1d0d3ebe48e55f14178214966078b8fb6f7612b33c4451f0ead2ce7060ddd",
+        "ink_planner/compiled_planning.py": "4e15d9e86d10236fcaaa27a4f7f915c166af2bce9732cb24c11d4a6b01e8ae6d",
+        "ink_planner/compiled_cache.py": "daec82fc4849a7c3256d4688aacd114ac81454c3bbe7633f99eebc6f47067ae3",
+        "ink_planner/measured_selection.py": "e5cf8116233a0e50f91a062d70919d6cce08709f379eab280abda626541c91b7",
+        "ink_planner/planning_diagnostics.py": "d92a3574b953ec32fcc86eb13bc6e1dbddb3db08a03d2ad3211357753a7f82e1",
+        "ink_planner/corpus.py": "7732fb22fa835f0e2ebdebb08ce5da951e40031e7e7135fc8fcbd0c766c2ec29",
+        "ink_planner/modular.py": "51da049a8e5abf84c3f84e5aec87f306935c0c1f41c87011e07cf778caff1c64",
+        "ink_planner/semantic_search.py": "6c9812d84382bb70db50dc07662d57b15d2db1680b5cbad9c77addd759d3a19e",
+        "tests/test_measurement_cache.py": "d3f8f8d41a4f573b80b352eed6ce463c8ff2f8447da928dfa222448ee95940af",
+        "tests/test_offline_measurements.py": "ca7db346c29f124076d461c582b6584306c9bb7252ee9a3a84eb1b81ed29019a",
+        "tests/test_measured_selection.py": "d29db9d6696b3e0b6f59fcf2b9a9c2374b34b9933abbf9f46fa9945d42520348",
+        "tests/test_planning_diagnostics.py": "22aab8af849a4f5ee1725fa250a3dca1d691a1cc08424790190a2cc5ac6fdd39",
+        "tests/test_modular_planning.py": "2870afa88a53d017aaf6ae7e3680df7043d846b3a43461254c0dd8a09fbf7fff",
+        "tests/test_work_model_cli.py": "4ee1bd8f7a280da40f4f3d4c5e7ba4917b22fa1961fdb60fa0f513e9c16a5983",
+        "README.md": "89c44826795cede19e2404a800d32a589822d9dfc453f8ea1326b3ac124832a9"
+      }
+    }
+  },
+  "discovery": [
+    {
+      "independent": false,
+      "seconds": 30.52324716700241,
+      "candidates": 11,
+      "attempts": 14,
+      "stop": "time",
+      "proposals": [
+        {
+          "recipe": "modular-semantic-laws",
+          "status": "declined",
+          "reason": "fixed point within supplied search budget"
+        }
+      ]
+    },
+    {
+      "independent": true,
+      "seconds": 30.472339208994526,
+      "candidates": 15,
+      "attempts": 16,
+      "stop": "proof-attempts",
+      "proposals": [
+        {
+          "recipe": "modular-semantic-laws",
+          "status": "declined",
+          "reason": "fixed point within supplied search budget"
+        },
+        {
+          "recipe": "modular-semantic-laws",
+          "status": "declined",
+          "reason": "fixed point within supplied search budget"
+        }
+      ]
+    }
+  ],
+  "scope": "Development module; tiny catalogue of unchanged existing example laws plus ordinary source producers. Frozen full-catalogue evaluation remains separate in final CI."
+}
