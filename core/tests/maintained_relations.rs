@@ -51,3 +51,22 @@ fn packet_decode_rejects_unbounded_nesting_and_unknown_fields() {
     assert!(maintained_relations::from_bytes(&vec![b'['; 300]).is_err());
     assert!(maintained_relations::from_bytes(br#"{"schema":1,"semantics":"ink-maintained-relations-v1","input_core_sha256":"0","knowledge":{},"projections":[],"joins":[],"trusted":true}"#).is_err());
 }
+
+#[test]
+fn endpoint_and_keep_work_exhaustion_declines_before_projection_expansion() {
+    let extra = (0..129)
+        .map(|i| format!("keep extra_{i}:u64=0;\n"))
+        .collect::<String>();
+    let module = CheckedModule::from_source(parse(&format!("{SOURCE}\n{extra}")).unwrap()).unwrap();
+    assert!(maintained_relations::subjects(&module)
+        .unwrap_err()
+        .contains("endpoint/root budget"));
+    let elements = std::iter::repeat_n("0", 8193).collect::<Vec<_>>().join(",");
+    let module = CheckedModule::from_source(
+        parse(&format!("{SOURCE}\nkeep large:u64=sum([{elements}]);")).unwrap(),
+    )
+    .unwrap();
+    assert!(maintained_relations::subjects(&module)
+        .unwrap_err()
+        .contains("source work budget"));
+}

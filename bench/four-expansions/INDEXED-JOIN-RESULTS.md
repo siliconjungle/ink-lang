@@ -65,3 +65,18 @@ selection funnel; it must not be presented as independent evidence for these
 join speedups. JavaScript correctness is checked but no JavaScript speedup is
 claimed here. Mathematical correspondence does not prove emitted Rust, JavaScript,
 Wasm, codecs or machine code correct.
+
+
+A further run fixes the round-2 selected policies and checks three **different**
+edit traces per cell (seeds 105729–105731). All 48 new source-interpreter histories
+and 96 fresh native lifetimes agree on complete outputs, events and checkpoint
+hashes. The selected keep cells retain 16.5–20.8% total-process gains; the selected
+inline cells retain 16.9–22.4% gains. No held-out result chooses an alternative.
+`indexed_join_holdout_probe.py` and
+`indexed-join-independent-heldout-v1.json.gz` preserve that separate check.
+These remain development workload cells, distinct from the frozen corpus.
+
+Emission from the coherent packages produces byte-identical keep-candidate Rust
+application code, ABI/wire contracts, Cargo manifest and build script to the
+measured candidate. This is a reproducibility check; it does not establish
+backend or target-code correctness.

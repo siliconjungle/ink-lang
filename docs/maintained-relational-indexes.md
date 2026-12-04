@@ -63,7 +63,10 @@ unique ownership to pure parameters.
 
 Initial support is deliberately bounded: two distinct U64-keyed source roots per
 join, flat scalar source rows, flat immutable U64/Bool projection records, U64
-aggregate results, at most sixteen projection nodes and eight observations.
+aggregate results, at most sixteen projection nodes and eight observations. Source analysis also
+limits the module to sixteen state roots and 128 keep/action endpoints, charging
+keep expressions against the same 8,192-node source work budget as helpers.
+These checks run before synthetic endpoint expansion.
 Owned/recursive/floating row shapes, source contracts/learning/tasks/protocols,
 self joins, ordered materialized join outputs, and composition with other physical
 plan choices are unsupported. JavaScript currently supports keep observations;
