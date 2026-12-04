@@ -8,12 +8,16 @@ fn exact_recipes_errors_and_limits_match_reference_and_generated_hosts() {
     let loaded = modules::load("examples/procedural-assets.ink").unwrap();
     let module = CheckedModule::from_source(loaded.program).unwrap();
     let program = module.program();
+    let function = program.functions.iter().find(|f| f.name == "decode").unwrap();
+    let verified_language::syntax::Type::Result(_, error) = &function.result else {panic!("decoder result")};
+    let verified_language::syntax::Type::Named(error_type) = error.as_ref() else {panic!("nominal decode error")};
+    let invalid = json!({"Err":format!("{error_type}.Invalid")});
+    let limit = json!({"Err":format!("{error_type}.Limit")});
     let snapshot = Runtime::from_checked(&module).unwrap().checkpoint_portable().unwrap();
     let mut steps = Vec::new();
     let mut expected = Vec::new();
     let mut push = |recipe: Vec<u32>, maximum: u32, want: Value| {
         let args = json!([recipe, maximum]);
-        let function = program.functions.iter().find(|f| f.name == "decode").unwrap();
         let values = args.as_array().unwrap().iter().zip(&function.params)
             .map(|(v, (_, t))| eval::Value::from_program_json(v, t, program).unwrap()).collect();
         let result = eval::call(program, "decode", values, &mut 10_000_000).unwrap();
@@ -36,13 +40,14 @@ fn exact_recipes_errors_and_limits_match_reference_and_generated_hosts() {
         let mut raw=vec![0,count];raw.extend(affine.clone());
         push(raw,count,json!({"Ok":affine}));
     }
-    // Nominal payload-free enum values have their checked source JSON shape.
+    // Independent error constructors use the checked module's nominal type name.
     for recipe in [vec![], vec![0], vec![0,2,7], vec![1,1,0], vec![2,1,0,1],
                    vec![3,1,0,0,17,5], vec![3,1,0,13,32,5], vec![4,1,0,7], vec![99,0]] {
-        push(recipe,100,json!({"Err":{"Invalid":null}}));
+        push(recipe,100,invalid.clone());
     }
-    push(vec![1,11,0,1],10,json!({"Err":{"Limit":null}}));
+    push(vec![1,11,0,1],10,limit);
     steps.push(json!({"pure":"numeric","args":[[0.0,0.5,1.0]],"expect_gpu":true}));
     expected.push(json!({"reply":{"value":[0.5,0.75,1.5]},"snapshot":snapshot}));
-    parity::conformance_checked("procedural-assets",&module,include_str!("../examples/procedural-assets.ink"),steps,expected);
+    let source = include_str!("../examples/procedural-assets.ink").replace("../knowledge/", "../../knowledge/");
+    parity::conformance_checked("procedural-assets",&module,&source,steps,expected);
 }

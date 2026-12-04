@@ -56,3 +56,12 @@ original planner/knowledge working trees are preserved. The broad knowledge
 export was cancelled after fetching unrelated producer inputs; active tests use
 37 exact package files verified against the pinned Git tree, without copied proof
 stores. Required compiler validation is running with debug/incremental output off.
+
+## Staging source receipts
+
+- Planner: `82a623f05ea79189c1184ba8cd640bd9f343cffa`.
+- Knowledge: `a66a1235e496d94a4e72cb45946339ba28f3a0e4`.
+
+Both use `codex/four-expansions-20261204`; these are unadopted prototypes.
+Distribution main remains unchanged. Knowledge was published by an exact remote
+Git tree update, avoiding unrelated object-store hydration.
