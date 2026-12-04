@@ -73,3 +73,8 @@ proposal integration now pass. The integrated 12-cell acquisition retains all
 Large regular cold assets win; small assets, build time and several warm controls
 lose. Independent package publication and automatic selection remain pending;
 no production default is adopted.
+
+The staged standalone core package now also passes complete testing from a fresh
+private checkout and target directory. Its exact tree and source are recorded in
+[the independent receipt](../bench/four-expansions/private-core-receipt.json).
+Main integration and its complete CI gate remain pending with the active goal.

@@ -39,8 +39,11 @@ Implementation and measurement are in progress. No new expansion is adopted yet.
 - Complete costing: added opt-in execution schedules to the existing selector,
   per-candidate frequencies, source-independent exact buffer-lifetime accounting,
   whole-schedule-bound phase/migration measurements, and mandatory empirical guards.
-  Eight new policy tests and twelve legacy selection tests pass. Runtime schedule
-  export, complete acquisition, measured gains and held-out decisions are pending.
+  Runtime region export and its planner observation importer now connect actual
+  complete CPU sessions to the existing selector. Five recorder tests and twelve
+  schedule/import policy tests pass. A 256-process cold/prepared acquisition
+  retains training, held-out and missing-price controls. Device/residency export
+  and measurements, publication and final adoption remain pending.
 - Procedural data: added bounded exact affine/linear/shift/periodic proposals in
   planner and an ordinary Ink word decoder in knowledge. Five proposal tests pass;
   a reference/native/JavaScript/Rust-Wasm fixture is being brought up. Full-artifact
@@ -48,8 +51,14 @@ Implementation and measurement are in progress. No new expansion is adopted yet.
 - Incremental composition: inspected existing source delta laws, factorisation
   producers and scalar maintained views. The shared graph/controller and its
   source-bound proof/representation bridge remain unimplemented.
-- Cross-module facts: inspected source linking, invariant interfaces and lexical
-  analyses. New reusable fact transport/consumers remain unimplemented.
+- Cross-module facts: added source-bound immutable endpoint/predicate checking,
+  private typed codec policies, bounded per-link capture reuse, separate-module
+  JS assembly and CLI replay. Three-library, source-change and exact-float tests
+  pass; the full JS suite passes. A 320-session acquisition includes object/wire
+  and existing whole-source controls. Demand summaries travel in the sealed
+  witness; the initial bridge still captures complete immutable values. Stateful,
+  owned and other-target consumers, package publication and final adoption remain
+  pending.
 
 Planner source input is a minimal materialization at its exact current main. The
 original planner/knowledge working trees are preserved. The broad knowledge

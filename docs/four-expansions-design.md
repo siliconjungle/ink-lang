@@ -60,6 +60,37 @@ Test separate library/importer modules, forged metadata/handles, throwing getter
 retry, fresh host mutation, changed predicates, aliases and exact IEEE values.
 Measure complete two-/three-library pipelines, not isolated predicate calls.
 
+The next concrete bridge can preserve independently emitted ES modules rather
+than combining their source. Bind both actual endpoint types and complete
+reachable predicate/validator/helper/type closures. Exact matching closures are
+the first supported domain; different predicates require ordinary evidence or
+decline. The witness contains actual checked source bindings, not a producer hash.
+
+Each source codec needs a private captured policy object in addition to its
+existing schema identity. A read-only `isGuaranteed(handle)` may disclose only
+whether that exact codec's private handle has established its source invariants;
+it must never expose the backing value or construct a guarantee from opacity.
+The checked target adapter statically imports the actual emitted source module.
+It obtains a detached value through the ordinary source codec, captures it under
+the ordinary target codec, and carries an established guarantee only when the
+checked closure witness admits it. No caller supplies modules or validators.
+
+A per-link WeakMap may reuse that target capture for the same immutable source
+handle under one fixed private capture policy. It retains values, not thrown
+errors, and grants no unique storage to target parameters. Unguaranteed captures
+retain ordinary target preconditions; extra dynamic requires clauses always run.
+Static imports and private codec-policy membership reject foreign/forged handles.
+Different models/modules need new handles. Stateful/owned interfaces remain an
+explicit unsupported boundary. Existing ordinary calls and detached materializers
+remain available. A third linked module must import the same actual second module
+instance used by the pipeline, avoiding an accidental fresh private handle domain.
+
+This approach deliberately pays initial owned materialization plus recapture,
+then can remove repeated conversion and predicate scans over repeated library
+calls. Price both initial copies, retained memory, warm reuse and one-shot losses.
+Instrument actual predicate invocation bodies to check removed validation work;
+module/factory construction is not validation execution.
+
 ## Maintained shared graphs
 
 Independent closed scalar folds do not implement the required graph. Reuse the
