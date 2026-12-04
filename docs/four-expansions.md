@@ -126,3 +126,24 @@ Staged exact data-image package sources (not adopted defaults):
 - ink-runtime: `0fdde27d055ba7359f165ba607894053762bff28`.
 - ink-knowledge: `d2c8cdf3487019cae5d8fc7fa2cb9ee392925957`.
 - ink-planner: `ad790384321779682b3bbfea3030faf0cdae8013`.
+
+## Separately emitted immutable library and CPU recording milestone
+
+The complete core and JS suites pass. Root library links, exact float transport,
+strict packet options and the 41-case reference/native/JS/Wasm sorted-query
+history pass. Runtime recording and planner import policy tests pass. See
+[complete library sessions](../bench/four-expansions/VALUE-LINK-RESULTS.md) and
+[cold/prepared training and held-out choices](../bench/four-expansions/EXECUTION-RESULTS.md).
+No new production default or completed four-expansion goal is claimed. Shared
+maintained graphs, device lifecycle export, automatic data-image selection,
+independent package validation and final main/CI adoption remain required.
+
+Staged coherent package revisions:
+- ink-lang: `5e886de4ebd8f8b42c80d7db2c1e4d9c10e756d1`.
+- ink-lowering-rust: `a17955dce4459f622cceea6c50911a4e2685b144`.
+- ink-lowering-js: `7cde9116c1f79ec0438c57e8a92bb503075ed6c7`.
+- ink-lowering-wasm: `586b3aad981317e339f114d6ec3ae1baebb92e06`.
+- ink-lowering-gpu: `5385b67b4b9b4e47f4882dadfa9e554015935d2a`.
+- ink-runtime: `28aae2e587d5c437f3c2125384807958dd3d6018`.
+- ink-knowledge: `7083f5c3c60f8b4ae594b10dfa9dfe694a82c8db`.
+- ink-planner: `695fa87f696a1d6098760d3d386f75844cf10e6e`.
