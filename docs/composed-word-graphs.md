@@ -25,8 +25,8 @@ Strict record construction and eager word operators can compose maintained
 leaves. Branches, short-circuit operands, dynamic captures and unsupported leaf
 carriers retain ordinary execution. The proposal is bounded to eight source
 roots, 64 leaves, 4,096 traversal visits, two megabytes of normalized source,
-256 KiB singleton signatures and 128 alias proofs. General dynamic grouping,
-materialized joins and arbitrary relational graphs remain outside this producer.
+256 KiB singleton signatures and 128 alias proofs. Two-root word-fold updates can also carry dynamic group keys; per-key indexes,
+materialized join outputs and arbitrary relational graphs require separate support.
 Existing core/emitter bounds are unchanged. The optional generic CLI serializes
 this mode compactly; other modes retain their existing output format.
 
@@ -48,3 +48,12 @@ query-heavy cells on fresh held-out traces. Source checking/build costs are
 excluded from that explicitly prepared/resumed boundary. This implementation
 still rescans changed roots for its product delta; it is not a per-key delta index
 or a blanket improvement over Ink's existing keep support.
+
+
+The same optional producer now also proves two-root arbitrary-pair word-fold
+updates for dynamic join keys. `examples/two-root-word-join.ink` and the 720-history
+conformance exercise asymmetric pair terms, zero rows, duplicate groups and both
+input edits. This generic representation still scans and loses to ordinary native
+execution in the measured controls. The separate source-bound private row index
+capability is described in [maintained-relational-indexes.md](maintained-relational-indexes.md);
+its performance evidence is scoped separately.

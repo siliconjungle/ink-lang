@@ -7,12 +7,21 @@ fn normal(value:&Value)->Value{match value{Value::Number(n)=>json!(n.to_string()
 
 #[test]
 fn source_bound_composition_shares_nodes_and_preserves_both_input_histories(){
- let root=Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("build/composed-graph-{}",std::process::id()));fs::create_dir_all(&root).unwrap();
+ check_composition(include_str!("../examples/composed-word-graph.ink"),false);
+}
+
+#[test]
+fn two_root_word_joins_preserve_dynamic_keys_asymmetric_pairs_and_cross_terms(){
+ check_composition(include_str!("../examples/two-root-word-join.ink"),true);
+}
+
+fn check_composition(source:&str,dynamic:bool){
+ let root=Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("build/composed-graph-{}-{dynamic}",std::process::id()));fs::create_dir_all(&root).unwrap();
  fs::write(root.join("storage-retention.json"),r#"{"schema":1,"keep":[{"path":".","reason":"Active checked graph conformance output; preserve until all validation and source publication finish."}],"safe_to_remove":[]}"#).unwrap();
- let source=include_str!("../examples/composed-word-graph.ink");let source_path=root.join("source.ink");fs::write(&source_path,source).unwrap();
+ let source_path=root.join("source.ink");fs::write(&source_path,source).unwrap();
  run(Command::new("python3").args(["-m","producers.composed_graphs"]).arg(&source_path).args(["--compiler",env!("CARGO_BIN_EXE_ink"),"--query","stats","-o"]).arg(root.join("proposal")).env("PYTHONPATH",Path::new(env!("CARGO_MANIFEST_DIR")).join("knowledge")).env("INK_COMPILER",env!("CARGO_BIN_EXE_ink")));
  let graph:Value=serde_json::from_slice(&fs::read(root.join("proposal/graph.json")).unwrap()).unwrap();
- assert_eq!(graph["nodes"],4);assert_eq!(graph["roots"],2);assert_eq!(graph["consumers"],json!(["joined","leftTotal","rightTotal","stats"]));
+ assert_eq!(graph["nodes"],if dynamic{3}else{4});assert_eq!(graph["roots"],2);assert_eq!(graph["consumers"],json!(["joined","leftTotal","rightTotal","stats"]));
  let module=CheckedModule::from_source(parse(source).unwrap()).unwrap();
  let requests=(0..2).map(|i|serde_json::from_slice::<Request>(&fs::read(root.join(format!("proposal/request-{i}.json"))).unwrap()).unwrap()).collect::<Vec<_>>();
  let checked=requests.iter().map(|request|representation::check(&module,request).unwrap()).collect::<Vec<_>>();
@@ -22,8 +31,18 @@ fn source_bound_composition_shares_nodes_and_preserves_both_input_histories(){
  let migration:Value=serde_json::from_slice(&fs::read(root.join("proposal/migration.json")).unwrap()).unwrap();
  representation::check_migration(&checked[0],&checked[1],&serde_json::from_value(migration["knowledge"].clone()).unwrap(),migration["root"].as_str().unwrap()).unwrap();
  let mut oracle=Runtime::from_checked(&module).unwrap();let mut history=vec![];
- let row=|amount:u64,channel:u64,enabled:bool|json!({"amount":amount,"channel":channel,"enabled":enabled});
+ let row=|amount:u64,channel:u64,enabled:bool|if dynamic{json!({"identity":amount.rotate_left(23),"amount":amount,"channel":channel,"enabled":enabled})}else{json!({"amount":amount,"channel":channel,"enabled":enabled})};
  let mut calls=vec![("stats",json!([])),("leftPut",json!([0,row(u64::MAX,0,true),false])),("leftPut",json!([1,row(3,0,true),false])),("rightPut",json!([0,row(7,0,true),false])),("both",json!([2,row(11,1,true),row(13,1,true),false])),("both",json!([2,row(17,0,true),row(19,0,true),true]))];
+ if dynamic{
+  calls.extend([
+   ("leftPut",json!([7,row(0,u64::MAX,true),false])),
+   ("rightPut",json!([7,row(11,u64::MAX,true),false])),
+   ("leftPut",json!([8,row(2,u64::MAX,true),false])),
+   ("rightPut",json!([8,row(3,u64::MAX,true),false])),
+   ("both",json!([9,row(5,1u64<<63,true),row(7,1u64<<63,true),false])),
+   ("both",json!([9,row(13,1u64<<63,true),row(17,1u64<<63,true),true])),
+  ]);
+ }
  let mut seed=0x9123456789abcdefu64;
  for index in 0..36u64{seed^=seed<<13;seed^=seed>>7;seed^=seed<<17;let key=seed%9;
   calls.push(if index%9==0{("both",json!([key,row(seed,index%3,true),row(seed.rotate_left(11),(index+1)%3,index%2==0),index%18==0]))}
@@ -34,16 +53,21 @@ fn source_bound_composition_shares_nodes_and_preserves_both_input_histories(){
   let reply=oracle.invoke_json(name,&args).unwrap().json();let snapshot=oracle.checkpoint_portable().unwrap();
   if name=="joined"||name=="stats"{
    let logical=verified_language::snapshot_wire::decode(&verified_language::snapshot::layout(module.program()).unwrap(),&snapshot,Default::default()).unwrap();let mut joined=0u64;
-   for(_,a)in &logical.tables[0]{for(_,b)in &logical.tables[1]{if a["enabled"]==true&&b["enabled"]==true&&a["channel"].as_u64().unwrap()<2&&a["channel"]==b["channel"]{joined=joined.wrapping_add(a["amount"].as_u64().unwrap().wrapping_mul(b["amount"].as_u64().unwrap()));}}}
+   for(_,a)in &logical.tables[0]{for(_,b)in &logical.tables[1]{if a["enabled"]==true&&b["enabled"]==true&&(dynamic||a["channel"].as_u64().unwrap()<2)&&a["channel"]==b["channel"]{let pair=a["amount"].as_u64().unwrap().wrapping_mul(b["amount"].as_u64().unwrap());let pair=if dynamic{pair.wrapping_add(a["identity"].as_u64().unwrap().wrapping_mul(3)).wrapping_add(b["identity"].as_u64().unwrap().wrapping_mul(5))}else{pair};joined=joined.wrapping_add(pair);}}}
    assert_eq!(if name=="joined"{&reply["result"]}else{&reply["result"]["joined"]},&json!(joined),"independent Cartesian multiplicity/original operation wrapping");
   }
   history.push(json!({"call":name,"args":args,"reply":normal(&reply),"snapshot":snapshot}));
- }}
+ }
+ if dynamic{for key in [0,1,2,u64::MAX,1u64<<63]{for name in ["leftGroup","rightGroup"]{
+  let args=json!([key]);let reply=oracle.invoke_json(name,&args).unwrap().json();let snapshot=oracle.checkpoint_portable().unwrap();
+  history.push(json!({"call":name,"args":args,"reply":normal(&reply),"snapshot":snapshot}));
+ }}}
+ }
  fs::write(root.join("history.json"),serde_json::to_vec(&history).unwrap()).unwrap();
  for (index,program)in checked.iter().enumerate(){fs::write(root.join(if index==0{"baseline.mjs"}else{"candidate.mjs"}),ink_lowering_js::representation_program::lower(program).unwrap()).unwrap();}
- fs::write(root.join("run.mjs"),include_str!("composed-graph.mjs")).unwrap();fs::write(root.join("state-wasm.mjs"),include_str!("../runtime/hosts/state-wasm.mjs")).unwrap();
+ fs::write(root.join("run.mjs"),include_str!("composed-graph.mjs").replace("{amount:13n,channel:0n,enabled:true}",if dynamic{"{identity:123n,amount:13n,channel:0n,enabled:true}"}else{"{amount:13n,channel:0n,enabled:true}"}).replace("{amount:17n,channel:0n,enabled:true}",if dynamic{"{identity:456n,amount:17n,channel:0n,enabled:true}"}else{"{amount:17n,channel:0n,enabled:true}"})).unwrap();fs::write(root.join("state-wasm.mjs"),include_str!("../runtime/hosts/state-wasm.mjs")).unwrap();
  verified_language::representations::emit(&checked[1],"rust-wasm",&root.join("native")).unwrap();
- fs::write(root.join("native/src/main.rs"),NATIVE).unwrap();
+ fs::write(root.join("native/src/main.rs"),if dynamic{NATIVE.replace("{\"amount\":13,", "{\"identity\":123,\"amount\":13,").replace("{\"amount\":17,", "{\"identity\":456,\"amount\":17,")}else{NATIVE.to_string()}).unwrap();
  run(Command::new(env!("CARGO")).args(["build","--offline","--quiet","--manifest-path"]).arg(root.join("native/Cargo.toml")).arg("--target-dir").arg(root.join("target")));
  run(Command::new(root.join("target/debug/ink-compiled-representation")).arg(root.join("history.json")));
  let wasm=std::env::var_os("INK_TEST_WASM").is_some();
@@ -74,8 +98,8 @@ fn acquire_graph_reference_histories(){
      // Repeated parameterless readonly results are reused only inside one
      // unchanged reference state epoch; execution under measurement still runs
      // every requested call. Mutations, rollback and restore clear this oracle.
-     let reply=if readonly{cache.entry(name.into()).or_insert_with(||state.invoke_json(name,&step["args"]).unwrap().json()).clone()}
-      else{cache.clear();state.invoke_json(name,&step["args"]).unwrap().json()};
+     let reply=if readonly&&step["args"].as_array().is_some_and(|args|args.is_empty()){cache.entry(name.into()).or_insert_with(||state.invoke_json(name,&step["args"]).unwrap().json()).clone()}
+      else{if !readonly{cache.clear();}state.invoke_json(name,&step["args"]).unwrap().json()};
      digest.update(serde_json::to_vec(&reply).unwrap());calls+=1;
     },
     "begin"=>{assert!(saved.is_none());saved=Some(state.checkpoint_portable().unwrap());},

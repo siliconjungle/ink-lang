@@ -27,6 +27,7 @@ pub mod library;
 pub mod logic;
 pub mod machine;
 pub mod maintained;
+pub mod maintained_relations;
 pub mod optimisation;
 pub mod source_extension;
 pub mod parallel;

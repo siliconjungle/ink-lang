@@ -13,6 +13,7 @@ fn write(path: &Path, bytes: impl AsRef<[u8]>) -> LangResult<()> {
     fs::write(path, bytes).map_err(|e| e.to_string())
 }
 fn require_target(plan: &CheckedPlan, target: &str) -> LangResult<()> {
+    if plan.relations().is_some()&&!matches!(target,"javascript"|"rust"|"rust-wasm"){return Err("selected relational indexes require JavaScript or Rust state support".into());}
     if plan.protocol().is_some()&&target!="javascript" {return Err("selected state protocol currently requires the JavaScript state capability".into());}
     if plan.maintained().is_some() && !matches!(target,"javascript"|"rust"|"rust-wasm") {return Err("maintained source folds currently require the JavaScript or Rust state capability; choose a target-compatible plan".into());}
     if target!="javascript" && plan.physical().is_some_and(|p|!p.plan().dense_prefixes.is_empty()){return Err("dense source table prefixes currently require the JavaScript state capability".into());}

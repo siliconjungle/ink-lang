@@ -1,0 +1,57 @@
+{
+  "name": "total",
+  "site": "keep",
+  "projections": [
+    {
+      "active": 3,
+      "group": 2
+    },
+    {
+      "active": 3,
+      "group": 2
+    }
+  ],
+  "pair": {
+    "Binary": {
+      "op": "+",
+      "left": {
+        "Binary": {
+          "op": "+",
+          "left": {
+            "Binary": {
+              "op": "*",
+              "left": {
+                "Var": "a1"
+              },
+              "right": {
+                "Var": "b1"
+              }
+            }
+          },
+          "right": {
+            "Binary": {
+              "op": "*",
+              "left": {
+                "Var": "a0"
+              },
+              "right": {
+                "U64": 3
+              }
+            }
+          }
+        }
+      },
+      "right": {
+        "Binary": {
+          "op": "*",
+          "left": {
+            "Var": "b0"
+          },
+          "right": {
+            "U64": 5
+          }
+        }
+      }
+    }
+  }
+}

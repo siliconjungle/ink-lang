@@ -34,6 +34,7 @@ pub enum Step {
     Resources(resources::Plan),
     Maintained(crate::maintained::Package),
     MaintainedUnits(crate::maintained::UnitPackage),
+    MaintainedRelations(crate::maintained_relations::Package),
     Protocol(crate::protocol::Plan),
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -57,6 +58,7 @@ pub struct CheckedPlan {
     resources: Option<resources::CheckedResources>,
     maintained: Option<Arc<crate::maintained::CheckedViews>>,
     protocol: Option<crate::protocol::CheckedProtocol>,
+    relations: Option<Arc<crate::maintained_relations::CheckedRelations>>,
     package: Arc<Package>,
 }
 impl CheckedPlan {
@@ -81,11 +83,16 @@ impl CheckedPlan {
     pub fn resources(&self) -> Option<&resources::CheckedResources> { self.resources.as_ref() }
     pub fn protocol(&self)->Option<&crate::protocol::CheckedProtocol>{self.protocol.as_ref()}
     pub fn maintained(&self) -> Option<&crate::maintained::CheckedViews> { self.maintained.as_deref() }
+    pub fn relations(&self)->Option<&crate::maintained_relations::CheckedRelations>{self.relations.as_deref()}
     /// Emitters declare support explicitly; an admitted choice cannot disappear.
     pub fn require_source_storage_capability(&self,folds:bool,dense:bool)->LangResult<()>{
         self.require_source_storage_capabilities(folds,dense,false)
     }
     pub fn require_source_storage_capabilities(&self,folds:bool,dense:bool,dictionaries:bool)->LangResult<()>{
+        self.require_source_storage_capabilities_with_relations(folds,dense,dictionaries,false)
+    }
+    pub fn require_source_storage_capabilities_with_relations(&self,folds:bool,dense:bool,dictionaries:bool,relations:bool)->LangResult<()>{
+        if !relations&&self.relations.is_some(){return Err("target does not support selected relational indexes".into());}
         if !folds&&self.protocol.is_some(){return Err("target does not support selected state protocol".into());}
         if !folds&&self.maintained.is_some(){return Err("target does not support maintained source folds".into());}
         if !dense&&self.physical.as_ref().is_some_and(|p|!p.plan().dense_prefixes.is_empty()){return Err("target does not support dense source table prefixes".into());}
@@ -215,10 +222,12 @@ fn check_from(
         resources: None,
         maintained: None,
         protocol: None,
+        relations: None,
         package: packet.clone(),
     });
     checked.package = packet;
     for step in &package.steps[done..] {
+        if checked.relations.is_some(){return Err("relational indexes cannot compose with additional plan steps".into());}
         match step {
             Step::Functions(p) => {
                 let selected = crate::action_model::check_functions(&checked.module, p)?;
@@ -305,6 +314,10 @@ fn check_from(
                 if checked.representation.is_some(){return Err("state protocol requires source tables".into());}
                 if p.columns.iter().any(|c|checked.physical.as_ref().is_some_and(|p|p.plan().dense_prefixes.iter().any(|d|d.table==c.table))){return Err("column and boxed dense prefixes cannot select the same table".into());}
                 checked.protocol=Some(crate::protocol::check(&checked.module,p,checked.maintained())?);
+            }
+            Step::MaintainedRelations(p) => {
+                if checked.representation.is_some()||checked.physical.is_some()||!checked.properties.is_empty()||!checked.definitions.is_empty()||checked.route.is_some()||checked.resources.is_some()||checked.maintained.is_some()||checked.protocol.is_some(){return Err("relational indexes require an independent source-storage choice".into());}
+                checked.relations=Some(Arc::new(crate::maintained_relations::check(&checked.module,p)?));
             }
             Step::Maintained(p) => {
                 if checked.representation.is_some(){return Err("maintained folds require source tables".into());}
