@@ -331,3 +331,5 @@ Large record updates can use bounded shared construction when ordinary JavaScrip
 GPU execution prices now bind actual shader code and the complete physical manifest, including graph, layout and dispatch metadata. See [physical GPU measurement identities](docs/gpu-price-identity.md) for scope versions, baseline behavior and validation limits.
 
 Explicit GPU compiler-capacity controls propagate through source/checked-plan compilation, complete modules and trained artifacts while preserving default fused output. See [GPU compiler capacity](docs/gpu-compiler-capacity.md) for usage and remaining profitability gates.
+
+Packed pipelines now use [complete pipeline cost contexts](docs/pipeline-cost-contexts.md) for offline measurement and shared native/browser selection. The identity binds wiring, port shapes, feedback and ordinary/prepared lifetime; missing comparable evidence retains CPU. Full lifecycle pricing and game performance acceptance remain separate gates.

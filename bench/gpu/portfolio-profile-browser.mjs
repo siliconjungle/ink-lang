@@ -47,16 +47,17 @@ try{
   };
   for(const [kernel,folder]of kernels){
    const url=new URL(`${bundle}/${folder}`,base),{loadInk}=await import(new URL('ink-gpu.mjs',url));
-   const {profileScope}=await import(new URL('backend-selection.mjs',url));
    const engines={plain:await loadInk(url,{targetKey}),profile:profile?await loadInk(url,{targetKey,costProfile:profile}):null};
-   const manifest=engines.plain.manifest,scope=profileScope(manifest,kernel);
+   const manifest=engines.plain.manifest;
    try{
     for(const n of sizes){
      const rows=input(kernel,n),wanted=step(kernel,rows);
      const args=[{input:'rows'},...(kernel==='physics'?[1/64,-9.75]:[])];
      const plan={inputs:{rows},steps:[{id:'next',call:kernel,args}],outputs:['next']};
-     const context=(await engines.plain.describePipeline(plan))[0];
-     if(!context.gpu)throw Error(`${kernel}: missing eligible GPU context`);
+     const placement=(await engines.plain.describePipeline(plan))[0];
+     if(!placement.gpu)throw Error(`${kernel}: missing eligible GPU context`);
+     const context=await engines.plain.describePipelineCall(plan);
+     if(typeof context.scope!=='string'||!Array.isArray(context.required_domains))throw Error(`${kernel}: missing complete-call cost context`);
      const variants=mode==='test'?['cpu','gpu','auto','profile']:['cpu','gpu'];
      const samples=Object.fromEntries(variants.map(v=>[v,[]])),backends={},counters={},reasons={},cold={};
      for(let round=-2;round<count;round++)for(let offset=0;offset<variants.length;offset++){
@@ -69,7 +70,7 @@ try{
       cold[name]??=ns;backends[name]=r.backend;counters[name]=r.counters;reasons[name]=r.reason;
       if(round>=0)samples[name].push(ns);
      }
-     receipts.push({kernel,n,scope,core_sha256:manifest.core_sha256,features:context.features,boundary:'captured-owned',samples_ns:samples,backends,counters,reasons,first_call_ns:cold,validated:true});
+     receipts.push({kernel,n,scope:context.scope,required_domains:context.required_domains,core_sha256:manifest.core_sha256,features:context.features,boundary:context.boundary,samples_ns:samples,backends,counters,reasons,first_call_ns:cold,validated:true});
     }
     if(mode==='test')for(const n of [16384,131072]){
      const iterations=32,rows=input(kernel,n);let wanted=rows;
