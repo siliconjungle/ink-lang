@@ -66,9 +66,20 @@ fn reuse_never_skips_permissions_limits_or_dependent_typing() {
         serde_json::to_value(before.program).unwrap(),
         serde_json::to_value(warm.program).unwrap()
     );
+    let (mut editable, sealed) = session.read_checked("a.ink", &files, limits).unwrap();
+    assert_eq!(session.stats().inferred_bodies, 2);
+    editable.program.functions.clear();
+    let (_, second) = session.read_checked("a.ink", &files, limits).unwrap();
+    assert_eq!(session.stats().reused_bodies, 2);
+    assert_eq!(session.stats().inferred_bodies, 0);
+    assert_eq!(sealed.bytes().unwrap(), second.bytes().unwrap());
     files.allow.set(false);
+    assert!(session.read_checked("a.ink", &files, limits).is_err());
     assert!(session.read("a.ink", &files, limits).is_err());
     files.allow.set(true);
+    assert!(session
+        .read_checked("a.ink", &files, ModuleLimits { files: 1, ..limits })
+        .is_err());
     assert!(session
         .read(
             "a.ink",
@@ -104,6 +115,8 @@ fn unsaved_import_reloads_and_invalid_edits_preserve_working_revision() {
         live.reload(&file, &overlay, false).unwrap();
         assert_eq!(live.stats().parsed, 2 - i);
         assert_eq!(live.stats().reused_syntax, i);
+        assert_eq!(live.stats().reused_bodies, i);
+        assert_eq!(live.stats().inferred_bodies, 2 - i);
         assert_eq!(live.call("f", json!([])).unwrap()["value"], value);
     }
     overlay.documents.insert(
@@ -112,6 +125,66 @@ fn unsaved_import_reloads_and_invalid_edits_preserve_working_revision() {
     );
     assert!(live.reload(&file, &overlay, false).is_err());
     assert_eq!(live.call("f", json!([])).unwrap()["value"], 20);
+    // A failed edit cannot supply any new cached admission.
+    overlay.documents.insert(
+        other.clone(),
+        "module B; fn answer()->u32{return 20;}".into(),
+    );
+    live.reload(&file, &overlay, false).unwrap();
+    assert_eq!(live.stats().reused_bodies, 2);
+    overlay.documents.insert(
+        file.clone(),
+        r#"module A; import "b.ink" as b; fn f()->Bool{return b.answer();}"#.into(),
+    );
+    overlay
+        .documents
+        .insert(other, "module B; fn answer()->Bool{return true;}".into());
+    live.reload(&file, &overlay, false).unwrap();
+    assert_eq!(live.stats().reused_bodies, 0);
+    assert_eq!(live.call("f", json!([])).unwrap()["value"], true);
+    assert_eq!(live.history_len(), 0);
+    live.rewind(0).unwrap();
+    assert!(live.rewind(1).is_err());
+    assert_eq!(
+        live.call("unknown", json!([])).unwrap_err(),
+        "unknown action unknown"
+    );
+}
+
+#[test]
+fn edited_loops_recheck_only_the_dependent_bodies_and_match_a_clean_build() {
+    let root = dir("loop-edit");
+    let path = root.join("root.ink");
+    let mut files = Overlays::default();
+    files.documents.insert(
+        path.clone(),
+        r#"module Root;
+        import "a.ink" as a; import "b.ink" as b;
+        fn total(xs:List<u32>)->u32{return a.sum(xs)+b.sum(xs);}"#
+            .into(),
+    );
+    let library = |name: &str, scale: u32| {
+        format!("module {name}; fn transform(x:u32)->u32{{return x*{scale};}}
+            fn sum(xs:List<u32>)->u32{{var total:u32=0; for x in xs {{total=total+transform(x);}} return total;}}")
+    };
+    files.documents.insert(root.join("b.ink"), library("B", 2));
+    let mut session = Live::default();
+    for scale in 1..=8 {
+        files
+            .documents
+            .insert(root.join("a.ink"), library("A", scale));
+        let id = session.reload(&path, &files, false).unwrap();
+        let clean = Live::default().reload(&path, &files, false).unwrap();
+        assert_eq!(id["identity"], clean["identity"]);
+        assert_eq!(
+            session.stats().reused_bodies,
+            if scale == 1 { 0 } else { 3 }
+        );
+        assert_eq!(
+            session.call("total", json!([[1, 4]])).unwrap()["value"],
+            5 * (scale + 2)
+        );
+    }
 }
 
 #[test]

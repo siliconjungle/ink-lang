@@ -818,12 +818,13 @@ pub fn standard(name: &str) -> Option<&'static str> {
         .find_map(|(key, text)| (*key == name).then_some(*text))
 }
 
-/// Exact syntax reuse for editor sessions. Cache entries contain no checked
-/// authority. Every load repeats link permissions, access boundaries, generic
-/// elaboration and the complete program check, including on a warm cache.
+/// Editor sessions repeat all source reads, authorization, linking and
+/// elaboration. Syntax alone cannot witness a type. Only read_checked retains
+/// the last immutable executable for structural reuse inside core.
 #[derive(Default)]
 pub struct Incremental {
     cache: std::cell::RefCell<ParseCache>,
+    previous: Option<std::sync::Arc<ink_core::core::CheckedModule>>,
 }
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Reuse {
@@ -831,6 +832,8 @@ pub struct Reuse {
     pub reused_headers: usize,
     pub parsed: usize,
     pub reused_syntax: usize,
+    pub inferred_bodies: usize,
+    pub reused_bodies: usize,
 }
 #[derive(Default)]
 struct ParseCache {
@@ -849,9 +852,43 @@ impl Incremental {
         sources: &dyn Sources,
         limits: ModuleLimits,
     ) -> LangResult<Loaded> {
+        self.assemble(path.as_ref(), sources, limits, &mut check::check)
+    }
+    /// Trusted development only. The returned source is an editable copy.
+    /// Authority stays in the separate sealed module, never in the cache stats.
+    pub fn read_checked(
+        &mut self,
+        path: impl AsRef<Path>,
+        sources: &dyn Sources,
+        limits: ModuleLimits,
+    ) -> LangResult<(Loaded, std::sync::Arc<ink_core::core::CheckedModule>)> {
+        let previous = self.previous.clone();
+        let mut admitted = None;
+        let loaded = self.assemble(path.as_ref(), sources, limits, &mut |p| {
+            admitted = Some(match &previous {
+                Some(old) => old.recheck(p.clone())?,
+                None => (ink_core::core::CheckedModule::from_source(p.clone())?, 0),
+            });
+            Ok(())
+        })?;
+        let (checked, reused) = admitted.ok_or("missing checked module")?;
+        let module = std::sync::Arc::new(checked);
+        let stats = &mut self.cache.get_mut().stats;
+        stats.reused_bodies = reused;
+        stats.inferred_bodies = loaded.program.functions.len() - reused;
+        self.previous = Some(module.clone());
+        Ok((loaded, module))
+    }
+    fn assemble(
+        &mut self,
+        path: &Path,
+        sources: &dyn Sources,
+        limits: ModuleLimits,
+        admit: &mut dyn FnMut(&Program) -> LangResult<()>,
+    ) -> LangResult<Loaded> {
         self.cache.get_mut().seen.clear();
         self.cache.get_mut().stats = Reuse::default();
-        let loaded = load_impl(path.as_ref(), false, sources, limits, Some(&self.cache));
+        let loaded = load_impl(path, sources, limits, Some(&self.cache), admit);
         let cache = self.cache.get_mut();
         cache.headers.retain(|path, _| cache.seen.contains(path));
         cache.syntax.retain(|path, _| cache.seen.contains(path));
@@ -1292,10 +1329,10 @@ pub fn load(path: impl AsRef<Path>) -> LangResult<Loaded> {
 pub fn load_for_termination(path: impl AsRef<Path>) -> LangResult<Loaded> {
     load_impl(
         path.as_ref(),
-        true,
         &FileSources,
         ModuleLimits::default(),
         None,
+        &mut check::check_termination_source,
     )
 }
 pub fn load_with_limits(path: impl AsRef<Path>, limits: ModuleLimits) -> LangResult<Loaded> {
@@ -1306,14 +1343,14 @@ pub fn load_from(
     sources: &dyn Sources,
     limits: ModuleLimits,
 ) -> LangResult<Loaded> {
-    load_impl(path.as_ref(), false, sources, limits, None)
+    load_impl(path.as_ref(), sources, limits, None, &mut check::check)
 }
 fn load_impl(
     path: &Path,
-    authoring: bool,
     sources: &dyn Sources,
     limits: ModuleLimits,
     cache: Option<&std::cell::RefCell<ParseCache>>,
+    admit: &mut dyn FnMut(&Program) -> LangResult<()>,
 ) -> LangResult<Loaded> {
     let mut loader = Loader {
         sources,
@@ -1467,12 +1504,7 @@ fn load_impl(
     let program = surface
         .elaborate()
         .map_err(|e| format!("{}: {e}", loader.nodes[0].path.display()))?;
-    (if authoring {
-        check::check_termination_source(&program)
-    } else {
-        check::check(&program)
-    })
-    .map_err(|mut e| {
+    admit(&program).map_err(|mut e| {
         let origin = function_error_origin(&loader, &program, &e);
         for (node, symbols) in loader.nodes.iter().zip(&loader.linked).skip(1) {
             for (original, linked) in symbols {
@@ -1537,7 +1569,9 @@ pub(crate) fn outline(
                 "{" => depth += 1,
                 "}" => depth = depth.saturating_sub(1),
                 "fn" | "record" | "struct" | "const" | "alias" | "uniform" | "storage"
-                | "texture" | "sampler" if depth == 1 && identifier(&pair[1].text) => {
+                | "texture" | "sampler"
+                    if depth == 1 && identifier(&pair[1].text) =>
+                {
                     let name = &pair[1];
                     node.declarations.push(Declaration {
                         kind: keyword.clone(),

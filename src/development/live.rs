@@ -3,6 +3,7 @@ use super::*;
 use crate::modules::{FileSources, Incremental, ModuleLimits, Reuse, Sources};
 use crate::{core::CheckedModule, eval, stateful::Runtime};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[derive(Default)]
 pub struct Overlays {
@@ -64,13 +65,17 @@ pub(super) fn canonical(path: &Path) -> LangResult<PathBuf> {
 }
 struct Revision {
     loaded: modules::Loaded,
-    module: CheckedModule,
-    runtime: Runtime,
+    module: Arc<CheckedModule>,
+    runtime: Option<Runtime>,
 }
 impl Revision {
-    fn new(loaded: modules::Loaded) -> LangResult<Self> {
-        let module = CheckedModule::from_source(loaded.program.clone())?;
-        let runtime = Runtime::from_checked(&module)?;
+    fn new(loaded: modules::Loaded, module: Arc<CheckedModule>) -> LangResult<Self> {
+        // A pure preview has no state to initialize, record, or rewind.
+        let runtime = if module.pure_program().is_ok() {
+            None
+        } else {
+            Some(Runtime::from_checked(&module)?)
+        };
         Ok(Self {
             loaded,
             module,
@@ -99,7 +104,11 @@ impl Revision {
                 .collect::<LangResult<_>>()?;
             Ok(json!({"value":eval::call_checked(&self.module,entry,args,&mut 10_000_000)?.json()}))
         } else {
-            Ok(self.runtime.invoke_json(entry, arguments)?.json())
+            let runtime = self
+                .runtime
+                .as_mut()
+                .ok_or_else(|| format!("unknown action {entry}"))?;
+            Ok(runtime.invoke_json(entry, arguments)?.json())
         }
     }
 }
@@ -132,12 +141,15 @@ impl Live {
     pub fn reload(&mut self, path: &Path, sources: &dyn Sources, reset: bool) -> LangResult<Value> {
         let is_package = path.file_name().is_some_and(|n| n == "ink.json")
             || path.extension().is_some_and(|e| e == "inkpkg");
-        let loaded = if is_package {
-            modules::load(path)?
+        let (loaded, module) = if is_package {
+            let loaded = modules::load(path)?;
+            let module = CheckedModule::from_source(loaded.program.clone())?;
+            (loaded, Arc::new(module))
         } else {
-            self.cache.read(path, sources, ModuleLimits::DEVELOPMENT)?
+            self.cache
+                .read_checked(path, sources, ModuleLimits::DEVELOPMENT)?
         };
-        let mut candidate = Revision::new(loaded)?;
+        let mut candidate = Revision::new(loaded, module)?;
         if !reset {
             Self::replay(&self.tape, &mut candidate)?;
         }
@@ -190,6 +202,10 @@ impl Live {
             .revision
             .as_mut()
             .ok_or("no successfully checked revision")?;
+        if r.runtime.is_none() {
+            debug_assert!(self.tape.is_empty());
+            return Ok(());
+        }
         let mut candidate = Runtime::from_checked(&r.module)?;
         for (i, step) in slice.iter().enumerate() {
             let reply = candidate.invoke_json(&step.entry, &step.arguments)?.json();
@@ -197,7 +213,7 @@ impl Live {
                 return Err(format!("replay diverged at call {i}"));
             }
         }
-        r.runtime = candidate;
+        r.runtime = Some(candidate);
         self.tape.truncate(keep);
         Ok(())
     }

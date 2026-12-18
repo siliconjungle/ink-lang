@@ -36,6 +36,14 @@ fn main() {
             samples[j].push(start.elapsed().as_micros());
             checks.push(result["identity"].clone());
             assert_eq!(editor.stats().parsed, if j == 0 { n + 1 } else { 1 });
+            assert_eq!(
+                editor.stats().reused_bodies,
+                if j == 0 { 0 } else { 2 * n - 1 }
+            );
+            assert_eq!(
+                editor.stats().inferred_bodies,
+                if j == 0 { 2 * n + 1 } else { 2 }
+            );
         }
         assert_eq!(checks[0], checks[1]);
     }
@@ -43,7 +51,8 @@ fn main() {
         times.sort();
         println!(
             "{}",
-            json!({"mode":label,"files":n+1,"samples":times.len(),"median_us":times[10],"p95_us":times[19],"changed":1,"parsed":if label=="cold"{n+1}else{1}})
+            json!({"mode":label,"files":n+1,"samples":times.len(),"median_us":times[10],"p95_us":times[19],"changed":1,"parsed":if label=="cold"{n+1}else{1},
+                "inferred_bodies":if label=="cold"{2*n+1}else{2}, "reused_bodies":if label=="cold"{0}else{2*n-1}})
         );
     }
 }

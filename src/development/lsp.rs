@@ -292,12 +292,11 @@ impl Server {
         let mut reports: BTreeMap<PathBuf, Vec<Value>> = BTreeMap::new();
         for file in self.sources.documents.keys() {
             reports.entry(file.clone()).or_default();
-            let checked = self
-                .cache
-                .entry(file.clone())
-                .or_default()
-                .read(file, &self.sources, ModuleLimits::DEVELOPMENT)
-                .and_then(|l| crate::core::CheckedModule::from_source(l.program));
+            let checked = self.cache.entry(file.clone()).or_default().read_checked(
+                file,
+                &self.sources,
+                ModuleLimits::DEVELOPMENT,
+            );
             if let Err(error) = checked {
                 let d = diagnostic(&error, Some(file));
                 let path = d["path"]

@@ -122,15 +122,30 @@ ink dev examples/packages/counter/lib.ink --stdio <<'REQUESTS'
 REQUESTS
 ~~~
 
-The cache compares exact source text, expanded text and imported record sets.
-Each refresh enforces token, file, import and visibility limits again and
-checks the full linked program. The cache saves repeated lexing and parsing.
-It never admits typed code based on file modification times. A revision
-becomes active only after checking and replaying the stateful history against
+The syntax cache compares exact source text, expanded text and imported record
+sets. Each refresh enforces token, file, import and visibility limits again,
+links the sources and elaborates the surface language. The editor and language
+server keep the last successfully checked module in memory. They report
+`reused_bodies` and `inferred_bodies` for the pure function typing pass in
+the `dev` cache statistics. A new session starts with no witnesses.
+
+Core's `CheckedModule::recheck` accepts an immutable checked module and the
+edited program. It reuses a pure function's typing judgment only for an equal
+body and matching module, IDs, enums and ordered function signatures. If a
+record changes, core rechecks any body constructing or annotating that record.
+An exposed change in a signature or a field of an unchanged record disables
+reuse for the program. This allows private loop records to change without
+invalidating unrelated functions. Reordering or adding functions also forces
+full inference. Global checks still run, including recursion, ownership,
+state, effects and contracts. Cache counters, file timestamps, content hashes
+and caller-supplied metadata carry no authority. Importing serialized bytes
+performs independent admission. Published guests take the ordinary check path.
+
+A revision becomes active only after checking and replaying the stateful history against
 a fresh runtime. Results, events, versions and commit decisions must match.
 A failed reload preserves the previous runnable revision and the new edit
 for repair. History holds at most 10,000 stateful invocations. Pure previews
-are stateless. Replay has no external event dispatcher. `rewind` reconstructs
+are stateless and skip stateful runtime setup. Replay has no external event dispatcher. `rewind` reconstructs
 the prefix and truncates subsequent calls. `reset` accepts an explicit fresh
 state after an incompatible edit. Use [schema migrations](portable-data.md)
 for persistent application data.
@@ -169,4 +184,7 @@ Run `cargo test --locked --lib --test development` for the protocol, cache,
 diagnostic, reload, API and map tests. Set `INK_TEST_WASM=1` for a real Wasm
 build as well. `cargo run --release --locked --example editor_bench` compares
 21 alternating fresh and one-file reload checks over 257 files. The benchmark
-requires identical checked program identities on every pair.
+requires identical checked program identities on every pair and checks that
+each edit reuses 511 of 513 pure bodies. The edited cap and the generated loop
+using the private record are inferred again. For invalid edit and recovery
+cases, run `cargo test --locked --manifest-path core/Cargo.toml --test recheck`.
