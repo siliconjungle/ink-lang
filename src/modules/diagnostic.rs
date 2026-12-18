@@ -94,6 +94,31 @@ pub(super) fn locate<'a>(
     program: &Program,
     error: &str,
 ) -> Option<Location<'a>> {
+    // A reserved function fails before expression checking. Point at the
+    // declared name, not a call to the same built-in in a different body.
+    if let Some((name, _)) = error
+        .strip_prefix("reserved function name '")
+        .and_then(|rest| rest.split_once('\''))
+    {
+        if program.functions.iter().any(|f| f.name == name) {
+            for (index, node) in loader.nodes.iter().enumerate() {
+                if let Some(decl) = node.declarations.iter().find(|d| {
+                    d.kind == "fn" && loader.linked[index].get(&d.name).is_some_and(|n| n == name)
+                }) {
+                    return location(
+                        loader,
+                        name,
+                        Some(Span {
+                            file: index,
+                            start: decl.start,
+                            end: decl.end,
+                            generated: false,
+                        }),
+                    );
+                }
+            }
+        }
+    }
     if let Some(failure) = ink_core::diagnostics::locate(program, error) {
         let mut fallback = None;
         for (index, node) in loader.nodes.iter().enumerate() {
