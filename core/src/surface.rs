@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const MAX_ELABORATION_STEPS: usize = 800_000;
 const MAX_NAME_VISITS: usize = 400_000;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct SurfaceProgram {
     pub program: Program,
     pub aliases: BTreeMap<String, Type>,
