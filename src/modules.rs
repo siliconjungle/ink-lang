@@ -42,6 +42,9 @@ impl Default for ModuleLimits {
 /// Standard modules always come from the compiler. A provider never grants
 /// type, effect, termination or optimisation authority.
 pub trait Sources {
+    fn sealed(&self) -> bool {
+        false
+    }
     fn resolve(&self, from: Option<&Path>, import: &Path) -> LangResult<PathBuf>;
     fn read(&self, path: &Path, limit: usize) -> LangResult<String>;
     fn identity(&self, _path: &Path, module: &str) -> LangResult<String> {
@@ -81,13 +84,24 @@ impl Sources for FileSources {
 
 #[derive(Clone, Debug)]
 pub struct SourceFile {
+    pub declarations: Vec<Declaration>,
     pub path: PathBuf,
     pub module: String,
     pub sha256: String,
     /// Exact UTF-8 bytes consumed by this load, including embedded standard modules.
     pub source: String,
 }
+/// Byte positions in the original UTF-8 input, prior to qualification.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Declaration {
+    pub kind: String,
+    pub name: String,
+    pub linked: String,
+    pub start: usize,
+    pub end: usize,
+}
 pub struct Loaded {
+    pub package_exports: Option<BTreeSet<String>>,
     pub program: Program,
     pub files: Vec<SourceFile>,
     pub type_names: SourceTypeNames,
@@ -235,6 +249,7 @@ struct Node {
     private_states: BTreeSet<String>,
     records: BTreeSet<String>,
     has_abstract_records: bool,
+    declarations: Vec<Declaration>,
 }
 fn header(path: PathBuf, text: String, token_limit: usize) -> LangResult<Node> {
     let ts = tokens(&text, token_limit.min(MAX_SOURCE_TOKENS))?;
@@ -314,6 +329,7 @@ fn header(path: PathBuf, text: String, token_limit: usize) -> LangResult<Node> {
     let mut depth = 0i32;
     let mut declaration_start = true;
     let mut declarations = BTreeSet::new();
+    let mut locations = Vec::new();
     let mut has_abstract_records = false;
     for pair in ts[at..].windows(2) {
         if depth == 0 && declaration_start && pair[0].text == "abstract" {
@@ -342,6 +358,13 @@ fn header(path: PathBuf, text: String, token_limit: usize) -> LangResult<Node> {
             {
                 return Err(format!("duplicate or invalid declaration {}", pair[1].text));
             }
+            locations.push(Declaration {
+                kind: pair[0].text.clone(),
+                name: pair[1].text.clone(),
+                linked: String::new(),
+                start: pair[1].start,
+                end: pair[1].end,
+            });
             exports.insert(pair[1].text.clone());
             declaration_start = false;
             if pair[0].text == "record" || pair[0].text == "type" {
@@ -374,6 +397,7 @@ fn header(path: PathBuf, text: String, token_limit: usize) -> LangResult<Node> {
         private_states,
         records,
         has_abstract_records,
+        declarations: locations,
     })
 }
 fn names(node: &Node, root: bool) -> BTreeMap<String, String> {
@@ -788,6 +812,20 @@ impl Loader<'_> {
                 self.total += text.len();
                 let mut node = header(path.clone(), text, self.limits.tokens - self.token_count)
                     .map_err(|e| format!("{}: {e}", path.display()))?;
+                if self.sources.sealed() && !path.to_str().is_some_and(|s| s.starts_with("std:")) {
+                    if let Some(token) = node.tokens.iter().find(|t| {
+                        t.text.starts_with("__ink_")
+                            || t.text.strip_prefix("ink_m").is_some_and(|suffix| {
+                                suffix.len() == 64 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+                            })
+                    }) {
+                        return Err(positioned_diagnostic(
+                            &node,
+                            token.start,
+                            "reserved linker identifier",
+                        ));
+                    }
+                }
                 self.token_count += node.tokens.len();
                 node.module = self.sources.identity(&path, &node.module)?;
                 if let Some(prior) = self.modules.insert(node.module.clone(), path.clone()) {
@@ -1075,6 +1113,15 @@ fn function_error_origin<'a>(
     None
 }
 pub fn load(path: impl AsRef<Path>) -> LangResult<Loaded> {
+    let path = path.as_ref();
+    #[cfg(not(target_arch = "wasm32"))]
+    if path.file_name().is_some_and(|s| s == "ink.json")
+        || path.extension().is_some_and(|ext| ext == "inkpkg")
+    {
+        return crate::packages::open(path, None)?
+            .compile(ModuleLimits::default())
+            .map(|p| p.0);
+    }
     load_with_limits(path, ModuleLimits::default())
 }
 /// Source assembly for exporting unproved termination obligations. This returns
@@ -1234,13 +1281,17 @@ fn load_impl(
     })?;
     let mut type_names = SourceTypeNames::default();
     let mut files = Vec::with_capacity(loader.nodes.len());
-    for (node, symbols) in loader.nodes.into_iter().zip(loader.linked) {
+    for (mut node, symbols) in loader.nodes.into_iter().zip(loader.linked) {
+        for declaration in &mut node.declarations {
+            declaration.linked = symbols[&declaration.name].clone();
+        }
         for (name, linked) in symbols {
             if has_nominal_type(&program, &linked) {
                 type_names.insert(&node.module, name, linked);
             }
         }
         files.push(SourceFile {
+            declarations: node.declarations,
             path: node.path,
             module: node.module,
             sha256: format!("{:x}", Sha256::digest(node.text.as_bytes())),
@@ -1248,6 +1299,7 @@ fn load_impl(
         });
     }
     Ok(Loaded {
+        package_exports: None,
         program,
         files,
         type_names,

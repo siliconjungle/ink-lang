@@ -222,6 +222,7 @@ fn state_table_storage(args: &[String]) -> LangResult<state_native::TableStorage
 fn run() -> LangResult<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     let cmd = args.first().map(String::as_str).unwrap_or("help");
+    if cmd == "package" { return verified_language::packages::command(&args[1..]); }
     const OPTIONS: &[&str] = &[
         "--budget",
         "--plan",
@@ -446,6 +447,13 @@ fn run() -> LangResult<()> {
             ));
         }
         println!("{}", String::from_utf8_lossy(&result.stdout).trim());
+        return Ok(());
+    }
+    if cmd == "module-limits" {
+        use verified_language::modules::ModuleLimits;
+        println!("{}",serde_json::json!({"development":ModuleLimits::DEVELOPMENT,"restricted":ModuleLimits::RESTRICTED,
+            "expanded_bytes":syntax::MAX_SOURCE_BYTES,"tokens_per_file":syntax::MAX_SOURCE_TOKENS,
+            "executable_bytes":core::MAX_BYTES,"declarations":core::MAX_DECLARATIONS}));
         return Ok(());
     }
     if cmd == "modules" {
@@ -899,6 +907,7 @@ fn run() -> LangResult<()> {
     }
 
     if cmd == "help" || cmd == "--help" {
+        println!("ink package lock|check|api|pack|publish DIR [--registry DIR] [-o FILE]\nink package compare OLD.inki NEW.inki\nink module-limits");
         println!("ink compile SOURCE --optimise KNOWLEDGE_DIRECTORY [--snapshot SNAPSHOT.json] --target rust|javascript|rust-wasm|wgpu|webgpu -o OUTPUT\nink compile SOURCE --plan PACKET.json --target TARGET -o OUTPUT\nink build SOURCE --plan PACKET.json --target rust -o DIRECTORY\nink check-plan SOURCE PACKET.json [--core]\nink --version\nink doctor [--python PATH]\nink explain SOURCE [--core] [--selection PACKAGE.json | --optimise SNAPSHOT.json]\nink modules SOURCE");
         println!("ink check-boolean-verdict THEOREM.json --lean PATH -o CERTIFICATE.lean");
         println!("ink emit-contract-obligations SOURCE -o OBLIGATIONS.json\nink check-contract-proof-stream SOURCE [--export-obligations FILE.json] (bounded NDJSON authoring attempts)\nink check-contracts SOURCE [--contract-proofs EVIDENCE.json]\nAll source build/execution commands accept --contract-proofs EVIDENCE.json.");
@@ -940,6 +949,9 @@ ink train SOURCE --objective NAME --data DATA.json [--method coordinate|relaxed]
         } else {
             verified_language::modules::load(path)?
         };
+        if cmd == "run" && loaded.package_exports.as_ref().is_some_and(|set| args.get(2).is_some_and(|n| !set.contains(n))) {
+            return Err("function is private to its package".into());
+        }
         if capture_path.is_some() {
             captured_files = Some(loaded.files);
         }

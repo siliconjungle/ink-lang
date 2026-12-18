@@ -135,6 +135,10 @@ remains available without becoming the default.
 
 ## Get started
 
+[Offline packages](docs/packages.md) provide versioned dependencies, explicit exports,
+checked public interfaces and portable source archives. Use `ink module-limits`
+for the source and executable limits of this build.
+
 Build with Git and Rust/Cargo:
 
 ```sh

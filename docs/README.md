@@ -5,7 +5,7 @@
 ## Start here
 
 - [Current development and remaining work](current-development.md): local graphics/application progress, publication status and open gates.
-- [Installation and inspection](installation.md), [modules](modules.md) and [source syntax](source-syntax.md).
+- [Installation and inspection](installation.md), [modules](modules.md), [packages](packages.md) and [source syntax](source-syntax.md).
 - [Typed graphics](graphics-source.md), [render frames](render-frames.md), [application hosts](applications.md) and [numerical libraries](numerical-libraries.md).
 - [Target parity](lowering-parity.md), [GPU bundles](gpu-backend.md), [compute](gpu-compute.md) and [Wasm ABI](wasm-abi.md).
 - [Language design draft](language-specification-draft.md): includes proposals, not a complete implementation claim.

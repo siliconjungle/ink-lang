@@ -17,11 +17,11 @@ change put(id: stock.ItemId, n: u32)
 
 Paths are relative to the importing file. Standard modules are embedded,
 versioned source modules shipped with the compiler. No network resolution or
-implicit catalogue update occurs. Every top-level declaration is accessible
+implicit catalogue update occurs. In ordinary file-based projects, every top-level declaration is accessible
 through the import namespace, including types, functions, queries, changes,
 state roots, keeps and events. The root module's names remain its public host
-entry points; imported implementation names are linked internally. There are
-no package manager, dynamic imports or import cycles yet. A `private state`
+entry points; imported implementation names are linked internally. For explicit export boundaries and version pins use [packages](packages.md).
+Dynamic imports and import cycles are rejected. A `private state`
 declaration is inaccessible through an import namespace.
 
 Qualified types, record constructors and effects use the same namespace syntax

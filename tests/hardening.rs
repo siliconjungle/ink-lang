@@ -962,7 +962,7 @@ const NUMBERS: &[&str] = &[
     "-0",
 ];
 fn number(rng: &mut Rng) -> Json {
-    serde_json::from_str(rng.pick(NUMBERS)).unwrap()
+    serde_json::from_str(*rng.pick(NUMBERS)).unwrap()
 }
 /// Approximate in-memory size: nodes plus string bytes, so that copying a
 /// long string is weighed like copying a large subtree.
