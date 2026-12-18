@@ -164,6 +164,16 @@ impl LocalKey {
 }
 type Env = BTreeMap<String, Value>;
 
+// Update the owned slot in place on later iterations. The key spelling,
+// shadowing, source evaluation order and copied-value charge stay unchanged.
+fn rebind(scope:&mut Env, name:&str, value:Value) {
+    if let Some(slot)=scope.get_mut(name) {
+        *slot=value;
+    } else {
+        scope.insert(name.to_owned(),value);
+    }
+}
+
 // Weighted nesting bounds include variant-specific frames and contextual typing.
 // This budget is checked in both debug and release small-stack regressions.
 const MAX_DEPTH: usize = 384;
@@ -300,6 +310,14 @@ fn lexical_place<'a>(e: &Expr, env: &'a Env) -> Option<&'a Value> {
         _ => None,
     }
 }
+#[cfg(not(target_arch="wasm32"))]
+fn observe_place<'a>(e:&Expr,env:&'a Env)->Option<&'a Value>{
+    // Only after the place check and its full fuel charge have succeeded.
+    crate::stateful::trace::read(e,||{
+        if let Expr::Field(base,_) = e { observe_place(base,env); }
+        lexical_place(e,env)
+    })
+}
 fn charge_place(e: &Expr, fuel: &mut u64, depth: usize) -> LangResult<()> {
     charge(fuel, 1)?;
     if depth > MAX_DEPTH { return Err("interpreter evaluation nesting limit exceeded".into()); }
@@ -307,7 +325,26 @@ fn charge_place(e: &Expr, fuel: &mut u64, depth: usize) -> LangResult<()> {
     Ok(())
 }
 
-fn expr(
+// Select observation once at entry. Ordinary evaluation instantiates the same
+// rules without a per-expression runtime flag or access to the recording.
+#[inline(always)]
+fn expr<const RECORD: bool>(
+    e: &Expr,
+    env: &Env,
+    types: &crate::check::Env,
+    p: &Program,
+    fuel: &mut u64,
+    want: Option<&Type>,
+    depth: usize,
+) -> LangResult<Value> {
+    #[cfg(not(target_arch="wasm32"))]
+    if RECORD {
+        return crate::stateful::trace::evaluate(e, || expr_impl::<RECORD>(e, env, types, p, fuel, want, depth));
+    }
+    expr_impl::<RECORD>(e, env, types, p, fuel, want, depth)
+}
+
+fn expr_impl<const RECORD: bool>(
     e: &Expr,
     env: &Env,
     types: &crate::check::Env,
@@ -346,7 +383,7 @@ fn expr(
     };
     match e {
         Expr::Call(n, _) if n == "list" || crate::word::primitive(n) => {
-            evaluate_value_constructor(e, frame, fuel, ty)
+            evaluate_value_constructor::<RECORD>(e, frame, fuel, ty)
         }
         Expr::Call(n, _)
             if [
@@ -358,14 +395,14 @@ fn expr(
             ]
             .contains(&n.as_str()) =>
         {
-            evaluate_local(e, frame, fuel, ty)
+            evaluate_local::<RECORD>(e, frame, fuel, ty)
         }
         Expr::Method(x, _, _)
             if matches!(x.as_ref(),Expr::Var(n) if n=="Buffer" || n=="Map")
                 || crate::check::infer(x, types, p)
                     .is_ok_and(|t| matches!(t, Type::Buffer(_) | Type::Map(..))) =>
         {
-            evaluate_local(e, frame, fuel, ty)
+            evaluate_local::<RECORD>(e, frame, fuel, ty)
         }
         Expr::Float(bits) => Ok(Value::F32(*bits)),
         Expr::Double(bits) => Ok(Value::F64(*bits)),
@@ -373,32 +410,32 @@ fn expr(
             charge(fuel, text.len() as u64)?;
             Ok(Value::Opaque(crate::stateful::Value::String(text.clone())))
         }
-        Expr::Neg(_) => evaluate_negation(e, frame, fuel, ty),
-        Expr::Let(..) => evaluate_binding(e, frame, fuel, ty),
-        Expr::Record(..) => evaluate_record(e, frame, fuel, ty),
-        Expr::Field(..) => evaluate_field(e, frame, fuel, ty),
+        Expr::Neg(_) => evaluate_negation::<RECORD>(e, frame, fuel, ty),
+        Expr::Let(..) => evaluate_binding::<RECORD>(e, frame, fuel, ty),
+        Expr::Record(..) => evaluate_record::<RECORD>(e, frame, fuel, ty),
+        Expr::Field(..) => evaluate_field::<RECORD>(e, frame, fuel, ty),
         Expr::Call(n, _) if ["vec2", "vec3", "vec4"].contains(&n.as_str()) => {
-            evaluate_vector(e, frame, fuel, ty)
+            evaluate_vector::<RECORD>(e, frame, fuel, ty)
         }
-        Expr::Call(n, _) if n == "repeat" => evaluate_repeat(e, frame, fuel, ty),
+        Expr::Call(n, _) if n == "repeat" => evaluate_repeat::<RECORD>(e, frame, fuel, ty),
         Expr::Call(n, _) if n == "quot_or" || n == "rem_or" => {
-            evaluate_division(e, frame, fuel, ty)
+            evaluate_division::<RECORD>(e, frame, fuel, ty)
         }
-        Expr::Method(_, n, _) if n == "drop" || n == "take" => evaluate_slice(e, frame, fuel, ty),
-        Expr::Method(_, n, _) if n == "at_or" => evaluate_index(e, frame, fuel, ty),
-        Expr::Method(_, n, _) if n == "concat" => evaluate_concat(e, frame, fuel, ty),
+        Expr::Method(_, n, _) if n == "drop" || n == "take" => evaluate_slice::<RECORD>(e, frame, fuel, ty),
+        Expr::Method(_, n, _) if n == "at_or" => evaluate_index::<RECORD>(e, frame, fuel, ty),
+        Expr::Method(_, n, _) if n == "concat" => evaluate_concat::<RECORD>(e, frame, fuel, ty),
         Expr::Method(_, n, _) if ["zip", "map_indexed", "scan", "sort"].contains(&n.as_str()) => {
-            evaluate_array_operation(e, frame, fuel, ty)
+            evaluate_array_operation::<RECORD>(e, frame, fuel, ty)
         }
-        Expr::Call(n, _) if n == "choose" => evaluate_choose(e, frame, fuel, ty),
-        Expr::Call(n, _) if n == "fold_until" => evaluate_fold_until(e, frame, fuel, ty),
-        Expr::Call(n, _) if n == "foldr" || n == "foldl" => evaluate_foldr(e, frame, fuel, ty),
+        Expr::Call(n, _) if n == "choose" => evaluate_choose::<RECORD>(e, frame, fuel, ty),
+        Expr::Call(n, _) if n == "fold_until" => evaluate_fold_until::<RECORD>(e, frame, fuel, ty),
+        Expr::Call(n, _) if n == "foldr" || n == "foldl" => evaluate_foldr::<RECORD>(e, frame, fuel, ty),
         Expr::Num(_) | Expr::Bool(_) | Expr::Unit | Expr::Var(_) => {
-            evaluate_literal(e, frame, fuel, ty)
+            evaluate_literal::<RECORD>(e, frame, fuel, ty)
         }
-        Expr::Binary(..) => evaluate_binary(e, frame, fuel, ty),
-        Expr::Call(..) => evaluate_apply(e, frame, fuel, ty),
-        Expr::Method(..) => evaluate_map_filter(e, frame, fuel, ty),
+        Expr::Binary(..) => evaluate_binary::<RECORD>(e, frame, fuel, ty),
+        Expr::Call(..) => evaluate_apply::<RECORD>(e, frame, fuel, ty),
+        Expr::Method(..) => evaluate_map_filter::<RECORD>(e, frame, fuel, ty),
         Expr::Lambda(..) => Err("lambda cannot be evaluated outside collection operator".into()),
         _ => Err("use stateful execution for this expression".into()),
     }
@@ -406,7 +443,7 @@ fn expr(
 
 // Literal conversion must not enlarge every arithmetic recursion frame.
 #[inline(never)]
-fn evaluate_literal(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangResult<Value> {
+fn evaluate_literal<const RECORD: bool>(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangResult<Value> {
     let env = frame.env;
     match e {
         Expr::Num(n) => Ok(if ty == Type::Int {
@@ -433,7 +470,7 @@ fn evaluate_literal(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> Lan
 // Keep constructor temporaries out of the common recursive evaluation frame.
 // In particular, word conversion owns opaque values and argument vectors.
 #[inline(never)]
-fn evaluate_value_constructor(
+fn evaluate_value_constructor<const RECORD: bool>(
     e: &Expr,
     frame: Frame<'_>,
     fuel: &mut u64,
@@ -451,7 +488,7 @@ fn evaluate_value_constructor(
                 return Err("list result type".into());
             };
             args.iter()
-                .map(|e| expr(e, env, types, p, fuel, Some(inner), depth))
+                .map(|e| expr::<RECORD>(e, env, types, p, fuel, Some(inner), depth))
                 .collect::<LangResult<Vec<_>>>()
                 .map(Value::List)
         }
@@ -461,7 +498,7 @@ fn evaluate_value_constructor(
                 .iter()
                 .zip(ts)
                 .map(|(e, t)| {
-                    expr(e, env, types, p, fuel, Some(&t), depth)
+                    expr::<RECORD>(e, env, types, p, fuel, Some(&t), depth)
                         .and_then(crate::stateful::Value::from_eval)
                 })
                 .collect::<LangResult<Vec<_>>>()?;
@@ -482,7 +519,7 @@ struct Frame<'a> {
 }
 
 #[inline(never)]
-fn evaluate_slice(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangResult<Value> {
+fn evaluate_slice<const RECORD: bool>(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangResult<Value> {
     let Frame {
         env,
         types,
@@ -492,10 +529,10 @@ fn evaluate_slice(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangR
     let Expr::Method(x, n, a) = e else {
         unreachable!()
     };
-    let Value::List(mut xs) = expr(x, env, types, p, fuel, Some(&ty), depth)? else {
+    let Value::List(mut xs) = expr::<RECORD>(x, env, types, p, fuel, Some(&ty), depth)? else {
         unreachable!()
     };
-    let Value::U32(k) = expr(&a[0], env, types, p, fuel, Some(&Type::U32), depth)? else {
+    let Value::U32(k) = expr::<RECORD>(&a[0], env, types, p, fuel, Some(&Type::U32), depth)? else {
         unreachable!()
     };
     let k = (k as usize).min(xs.len());
@@ -508,7 +545,7 @@ fn evaluate_slice(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangR
 }
 
 #[inline(never)]
-fn evaluate_negation(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangResult<Value> {
+fn evaluate_negation<const RECORD: bool>(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangResult<Value> {
     let Frame {
         env,
         types,
@@ -522,7 +559,7 @@ fn evaluate_negation(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> La
                     return Ok(Value::I32((*n as i32).wrapping_neg()));
                 }
             }
-            let v = expr(e, env, types, p, fuel, Some(&ty), depth)?;
+            let v = expr::<RECORD>(e, env, types, p, fuel, Some(&ty), depth)?;
             Ok(match v {
                 Value::I32(x) => Value::I32(x.wrapping_neg()),
                 Value::U32(x) => Value::U32(x.wrapping_neg()),
@@ -540,7 +577,7 @@ fn evaluate_negation(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> La
 }
 
 #[inline(never)]
-fn evaluate_binding(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangResult<Value> {
+fn evaluate_binding<const RECORD: bool>(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangResult<Value> {
     let Frame {
         env,
         types,
@@ -550,7 +587,7 @@ fn evaluate_binding(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> Lan
     match e {
         Expr::Let(n, t, a, b) => {
             let at = crate::check::infer_context(a, types, p, t.as_deref())?;
-            let value = expr(a, env, types, p, fuel, Some(&at), depth)?;
+            let value = expr::<RECORD>(a, env, types, p, fuel, Some(&at), depth)?;
             let mut captures = binding_captures(e, env);
             let names = captures.pop().ok_or("missing binding capture set")?;
             let mut local = copy_names(env, names, fuel)?;
@@ -563,25 +600,32 @@ fn evaluate_binding(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> Lan
             // function into an artificial recursion failure. Charge each expression
             // and only the values actually retained by its continuation.
             let mut tail = b.as_ref();
+            #[cfg(not(target_arch="wasm32"))]
+            let mut observed=crate::stateful::trace::Continuations::default();
             while let Expr::Let(n, t, a, b) = tail {
+                #[cfg(not(target_arch="wasm32"))]
+                if RECORD { observed.push(tail); }
                 charge(fuel, 1)?;
                 // The binding chain was checked as a unit on entry.
                 let at = crate::check::infer_context(a, &ts, p, t.as_deref())?;
-                let value = expr(a, &local, &ts, p, fuel, Some(&at), depth)?;
+                let value = expr::<RECORD>(a, &local, &ts, p, fuel, Some(&at), depth)?;
                 let names = captures.pop().ok_or("missing binding capture set")?;
                 local = copy_names(&local, names, fuel)?;
                 local.insert(n.clone(), value);
                 ts.insert(n.clone(), at);
                 tail = b.as_ref();
             }
-            expr(tail, &local, &ts, p, fuel, Some(&ty), depth)
+            let result=expr::<RECORD>(tail, &local, &ts, p, fuel, Some(&ty), depth);
+            #[cfg(not(target_arch="wasm32"))]
+            if RECORD { observed.finish(&result); }
+            result
         }
         _ => unreachable!("expression dispatch"),
     }
 }
 
 #[inline(never)]
-fn evaluate_record(e: &Expr, frame: Frame<'_>, fuel: &mut u64, _ty: Type) -> LangResult<Value> {
+fn evaluate_record<const RECORD: bool>(e: &Expr, frame: Frame<'_>, fuel: &mut u64, _ty: Type) -> LangResult<Value> {
     let Frame {
         env,
         types,
@@ -593,7 +637,7 @@ fn evaluate_record(e: &Expr, frame: Frame<'_>, fuel: &mut u64, _ty: Type) -> Lan
             let mut out = BTreeMap::new();
             for (name, e) in fields {
                 let t = &p.records[n].iter().find(|(f, _)| f == name).unwrap().1;
-                out.insert(name.clone(), expr(e, env, types, p, fuel, Some(t), depth)?);
+                out.insert(name.clone(), expr::<RECORD>(e, env, types, p, fuel, Some(t), depth)?);
             }
             Ok(Value::Record(n.clone(), out))
         }
@@ -602,7 +646,7 @@ fn evaluate_record(e: &Expr, frame: Frame<'_>, fuel: &mut u64, _ty: Type) -> Lan
 }
 
 #[inline(never)]
-fn evaluate_field(e: &Expr, frame: Frame<'_>, fuel: &mut u64, _ty: Type) -> LangResult<Value> {
+fn evaluate_field<const RECORD: bool>(e: &Expr, frame: Frame<'_>, fuel: &mut u64, _ty: Type) -> LangResult<Value> {
     let Frame {
         env,
         types,
@@ -623,13 +667,15 @@ fn evaluate_field(e: &Expr, frame: Frame<'_>, fuel: &mut u64, _ty: Type) -> Lang
             }
             if let Some(value) = lexical_place(e, env) {
                 charge_place(e, fuel, depth)?;
+                #[cfg(not(target_arch="wasm32"))]
+                if RECORD { observe_place(e,env); }
                 return match value {
                     Value::Record(_, fields) => copy_value(fields.get(n).ok_or("missing field")?, fuel),
                     Value::Vector(values) => copy_value(&values[["x", "y", "z", "w"].iter().position(|f| *f == n).unwrap()], fuel),
                     _ => Err("field access needs record/vector".into()),
                 };
             }
-            let v = expr(e, env, types, p, fuel, None, depth)?;
+            let v = expr::<RECORD>(e, env, types, p, fuel, None, depth)?;
             match v {
                 Value::Record(_, fields) => copy_value(fields.get(n).ok_or("missing field")?, fuel),
                 Value::Vector(xs) => copy_value(
@@ -644,7 +690,7 @@ fn evaluate_field(e: &Expr, frame: Frame<'_>, fuel: &mut u64, _ty: Type) -> Lang
 }
 
 #[inline(never)]
-fn evaluate_vector(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangResult<Value> {
+fn evaluate_vector<const RECORD: bool>(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangResult<Value> {
     let Frame {
         env,
         types,
@@ -657,7 +703,7 @@ fn evaluate_vector(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> Lang
                 return Err("vector type".into());
             };
             args.iter()
-                .map(|e| expr(e, env, types, p, fuel, Some(t), depth))
+                .map(|e| expr::<RECORD>(e, env, types, p, fuel, Some(t), depth))
                 .collect::<LangResult<Vec<_>>>()
                 .map(Value::Vector)
         }
@@ -666,7 +712,7 @@ fn evaluate_vector(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> Lang
 }
 
 #[inline(never)]
-fn evaluate_repeat(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangResult<Value> {
+fn evaluate_repeat<const RECORD: bool>(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangResult<Value> {
     let Frame {
         env,
         types,
@@ -678,7 +724,7 @@ fn evaluate_repeat(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> Lang
             let Expr::Num(bound) = args[0] else {
                 return Err("repeat bound".into());
             };
-            let mut acc = expr(&args[1], env, types, p, fuel, Some(&ty), depth)?;
+            let mut acc = expr::<RECORD>(&args[1], env, types, p, fuel, Some(&ty), depth)?;
             let Expr::Lambda(index, l) = &args[2] else {
                 return Err("repeat index lambda".into());
             };
@@ -690,9 +736,9 @@ fn evaluate_repeat(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> Lang
             ts.insert(name.clone(), ty.clone());
             let mut local = copy_scope(env, &args[2], fuel)?;
             for i in 0..bound {
-                local.insert(index.clone(), Value::U32(i as u32));
-                local.insert(name.clone(), acc);
-                acc = expr(body, &local, &ts, p, fuel, Some(&ty), depth)?;
+                rebind(&mut local, index, Value::U32(i as u32));
+                rebind(&mut local, name, acc);
+                acc = expr::<RECORD>(body, &local, &ts, p, fuel, Some(&ty), depth)?;
             }
             Ok(acc)
         }
@@ -701,7 +747,7 @@ fn evaluate_repeat(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> Lang
 }
 
 #[inline(never)]
-fn evaluate_division(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangResult<Value> {
+fn evaluate_division<const RECORD: bool>(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangResult<Value> {
     let Frame {
         env,
         types,
@@ -710,8 +756,8 @@ fn evaluate_division(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> La
     } = frame;
     match e {
         Expr::Call(n, args) if n == "quot_or" || n == "rem_or" => {
-            let a = expr(&args[0], env, types, p, fuel, Some(&ty), depth)?;
-            let b = expr(&args[1], env, types, p, fuel, Some(&ty), depth)?;
+            let a = expr::<RECORD>(&args[0], env, types, p, fuel, Some(&ty), depth)?;
+            let b = expr::<RECORD>(&args[1], env, types, p, fuel, Some(&ty), depth)?;
             let result = match (&a, &b) {
                 (Value::U32(a), Value::U32(b)) => if n == "quot_or" {
                     a.checked_div(*b)
@@ -736,7 +782,7 @@ fn evaluate_division(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> La
             if let Some(v) = result {
                 Ok(v)
             } else {
-                expr(&args[2], env, types, p, fuel, Some(&ty), depth)
+                expr::<RECORD>(&args[2], env, types, p, fuel, Some(&ty), depth)
             }
         }
         _ => unreachable!("expression dispatch"),
@@ -744,7 +790,7 @@ fn evaluate_division(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> La
 }
 
 #[inline(never)]
-fn evaluate_index(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangResult<Value> {
+fn evaluate_index<const RECORD: bool>(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangResult<Value> {
     let Frame {
         env,
         types,
@@ -755,25 +801,27 @@ fn evaluate_index(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangR
         Expr::Method(xs, n, args) if n == "at_or" => {
             if let Some(Value::List(values)) = lexical_place(xs, env) {
                 charge_place(xs, fuel, depth)?;
-                let Value::U32(i) = expr(&args[0], env, types, p, fuel, Some(&Type::U32), depth)? else {
+                #[cfg(not(target_arch="wasm32"))]
+                if RECORD { observe_place(xs,env); }
+                let Value::U32(i) = expr::<RECORD>(&args[0], env, types, p, fuel, Some(&Type::U32), depth)? else {
                     return Err("at_or index".into());
                 };
                 return match values.get(i as usize) {
                     Some(value) => copy_value(value, fuel),
-                    None => expr(&args[1], env, types, p, fuel, Some(&ty), depth),
+                    None => expr::<RECORD>(&args[1], env, types, p, fuel, Some(&ty), depth),
                 };
             }
-            let Value::List(xs) = expr(xs, env, types, p, fuel, None, depth)? else {
+            let Value::List(xs) = expr::<RECORD>(xs, env, types, p, fuel, None, depth)? else {
                 return Err("at_or list".into());
             };
-            let Value::U32(i) = expr(&args[0], env, types, p, fuel, Some(&Type::U32), depth)?
+            let Value::U32(i) = expr::<RECORD>(&args[0], env, types, p, fuel, Some(&Type::U32), depth)?
             else {
                 return Err("at_or index".into());
             };
             if let Some(v) = xs.get(i as usize) {
                 copy_value(v, fuel)
             } else {
-                expr(&args[1], env, types, p, fuel, Some(&ty), depth)
+                expr::<RECORD>(&args[1], env, types, p, fuel, Some(&ty), depth)
             }
         }
         _ => unreachable!("expression dispatch"),
@@ -781,7 +829,7 @@ fn evaluate_index(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangR
 }
 
 #[inline(never)]
-fn evaluate_concat(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangResult<Value> {
+fn evaluate_concat<const RECORD: bool>(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangResult<Value> {
     let Frame {
         env,
         types,
@@ -791,10 +839,10 @@ fn evaluate_concat(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> Lang
     let Expr::Method(xs, _, args) = e else {
         unreachable!("expression dispatch");
     };
-    let Value::List(mut left) = expr(xs, env, types, p, fuel, Some(&ty), depth)? else {
+    let Value::List(mut left) = expr::<RECORD>(xs, env, types, p, fuel, Some(&ty), depth)? else {
         return Err("concat requires a list".into());
     };
-    let Value::List(mut right) = expr(&args[0], env, types, p, fuel, Some(&ty), depth)? else {
+    let Value::List(mut right) = expr::<RECORD>(&args[0], env, types, p, fuel, Some(&ty), depth)? else {
         return Err("concat requires a list".into());
     };
     // Operands are owned values. Move their elements without changing the
@@ -814,7 +862,7 @@ fn evaluate_concat(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> Lang
 }
 
 #[inline(never)]
-fn evaluate_array_operation(
+fn evaluate_array_operation<const RECORD: bool>(
     e: &Expr,
     frame: Frame<'_>,
     fuel: &mut u64,
@@ -830,7 +878,7 @@ fn evaluate_array_operation(
         Expr::Method(xs, n, args)
             if ["zip", "map_indexed", "scan", "sort"].contains(&n.as_str()) =>
         {
-            let Value::List(mut values) = expr(xs, env, types, p, fuel, None, depth)? else {
+            let Value::List(mut values) = expr::<RECORD>(xs, env, types, p, fuel, None, depth)? else {
                 return Err("array operator needs list".into());
             };
             let Type::List(input) = crate::check::infer(xs, types, p)? else {
@@ -863,7 +911,7 @@ fn evaluate_array_operation(
                 return Ok(Value::List(values));
             }
             let (lambda, other) = if n == "zip" {
-                let Value::List(ys) = expr(&args[0], env, types, p, fuel, None, depth)? else {
+                let Value::List(ys) = expr::<RECORD>(&args[0], env, types, p, fuel, None, depth)? else {
                     return Err("zip list".into());
                 };
                 (&args[1], ys)
@@ -887,20 +935,20 @@ fn evaluate_array_operation(
                     break;
                 }
                 if n == "zip" {
-                    local.insert(a.clone(), x);
-                    local.insert(b.clone(), copy_value(&other[i], fuel)?);
+                    rebind(&mut local, a, x);
+                    rebind(&mut local, b, copy_value(&other[i], fuel)?);
                     ts.insert(a.clone(), (*input).clone());
                     let Type::List(t) = crate::check::infer(&args[0], types, p)? else {
                         return Err("zip type".into());
                     };
                     ts.insert(b.clone(), *t);
                 } else {
-                    local.insert(a.clone(), Value::U32(i as u32));
-                    local.insert(b.clone(), x);
+                    rebind(&mut local, a, Value::U32(i as u32));
+                    rebind(&mut local, b, x);
                     ts.insert(a.clone(), Type::U32);
                     ts.insert(b.clone(), (*input).clone());
                 }
-                out.push(expr(body, &local, &ts, p, fuel, Some(output), depth)?);
+                out.push(expr::<RECORD>(body, &local, &ts, p, fuel, Some(output), depth)?);
             }
             Ok(Value::List(out))
         }
@@ -909,7 +957,7 @@ fn evaluate_array_operation(
 }
 
 #[inline(never)]
-fn evaluate_choose(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangResult<Value> {
+fn evaluate_choose<const RECORD: bool>(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangResult<Value> {
     let Frame {
         env,
         types,
@@ -921,9 +969,9 @@ fn evaluate_choose(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> Lang
             if args.len() != 3 {
                 return Err("choose argument count".into());
             }
-            match expr(&args[0], env, types, p, fuel, Some(&Type::Bool), depth)? {
-                Value::Bool(true) => expr(&args[1], env, types, p, fuel, Some(&ty), depth),
-                Value::Bool(false) => expr(&args[2], env, types, p, fuel, Some(&ty), depth),
+            match expr::<RECORD>(&args[0], env, types, p, fuel, Some(&Type::Bool), depth)? {
+                Value::Bool(true) => expr::<RECORD>(&args[1], env, types, p, fuel, Some(&ty), depth),
+                Value::Bool(false) => expr::<RECORD>(&args[2], env, types, p, fuel, Some(&ty), depth),
                 _ => Err("choose condition must be Bool".into()),
             }
         }
@@ -932,14 +980,14 @@ fn evaluate_choose(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> Lang
 }
 
 #[inline(never)]
-fn evaluate_fold_until(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangResult<Value> {
+fn evaluate_fold_until<const RECORD: bool>(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangResult<Value> {
     let Frame { env, types, p, depth } = frame;
     let Expr::Call(_, args) = e else { unreachable!("expression dispatch") };
     if args.len() != 4 { return Err("fold_until argument count".into()); }
-    let Value::List(xs) = expr(&args[0], env, types, p, fuel, None, depth)? else {
+    let Value::List(xs) = expr::<RECORD>(&args[0], env, types, p, fuel, None, depth)? else {
         return Err("fold_until needs a list".into());
     };
-    let mut acc = expr(&args[1], env, types, p, fuel, Some(&ty), depth)?;
+    let mut acc = expr::<RECORD>(&args[1], env, types, p, fuel, Some(&ty), depth)?;
     let Type::List(item_type) = crate::check::infer(&args[0], types, p)? else {
         return Err("fold_until needs a list".into());
     };
@@ -958,21 +1006,21 @@ fn evaluate_fold_until(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> 
     step_types.insert(step_item.clone(), *item_type);
     step_types.insert(step_state.clone(), ty.clone());
     for x in xs {
-        stop_env.insert(stop_item.clone(), copy_value(&x, fuel)?);
-        stop_env.insert(stop_state.clone(), copy_value(&acc, fuel)?);
-        let Value::Bool(stopped) = expr(stop_body, &stop_env, &stop_types, p, fuel, Some(&Type::Bool), depth)? else {
+        rebind(&mut stop_env, stop_item, copy_value(&x, fuel)?);
+        rebind(&mut stop_env, stop_state, copy_value(&acc, fuel)?);
+        let Value::Bool(stopped) = expr::<RECORD>(stop_body, &stop_env, &stop_types, p, fuel, Some(&Type::Bool), depth)? else {
             return Err("fold_until stop condition".into());
         };
-        step_env.insert(step_item.clone(), x);
-        step_env.insert(step_state.clone(), acc);
-        acc = expr(step_body, &step_env, &step_types, p, fuel, Some(&ty), depth)?;
+        rebind(&mut step_env, step_item, x);
+        rebind(&mut step_env, step_state, acc);
+        acc = expr::<RECORD>(step_body, &step_env, &step_types, p, fuel, Some(&ty), depth)?;
         if stopped { break; }
     }
     Ok(acc)
 }
 
 #[inline(never)]
-fn evaluate_foldr(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangResult<Value> {
+fn evaluate_foldr<const RECORD: bool>(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangResult<Value> {
     let Frame {
         env,
         types,
@@ -984,10 +1032,10 @@ fn evaluate_foldr(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangR
             if args.len() != 3 {
                 return Err("foldr argument count".into());
             }
-            let Value::List(xs) = expr(&args[0], env, types, p, fuel, None, depth)? else {
+            let Value::List(xs) = expr::<RECORD>(&args[0], env, types, p, fuel, None, depth)? else {
                 return Err("foldr needs a list".into());
             };
-            let mut rest_value = expr(&args[1], env, types, p, fuel, Some(&ty), depth)?;
+            let mut rest_value = expr::<RECORD>(&args[1], env, types, p, fuel, Some(&ty), depth)?;
             let Expr::Lambda(item, inner) = &args[2] else {
                 return Err("foldr needs a lambda".into());
             };
@@ -1006,9 +1054,9 @@ fn evaluate_foldr(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangR
                 xs.reverse();
             }
             for x in xs {
-                local.insert(item.clone(), x);
-                local.insert(rest.clone(), rest_value);
-                rest_value = expr(body, &local, &local_types, p, fuel, Some(&ty), depth)?;
+                rebind(&mut local, item, x);
+                rebind(&mut local, rest, rest_value);
+                rest_value = expr::<RECORD>(body, &local, &local_types, p, fuel, Some(&ty), depth)?;
             }
             Ok(rest_value)
         }
@@ -1017,7 +1065,7 @@ fn evaluate_foldr(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangR
 }
 
 #[inline(never)]
-fn evaluate_binary(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangResult<Value> {
+fn evaluate_binary<const RECORD: bool>(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangResult<Value> {
     let Frame {
         env,
         types,
@@ -1040,14 +1088,14 @@ fn evaluate_binary(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> Lang
                         } else { None }
                     })
             };
-            let av = expr(a, env, types, p, fuel, operand_ty.as_ref(), depth)?;
+            let av = expr::<RECORD>(a, env, types, p, fuel, operand_ty.as_ref(), depth)?;
             if op == "&&" && av == Value::Bool(false) {
                 return Ok(av);
             }
             if op == "||" && av == Value::Bool(true) {
                 return Ok(av);
             }
-            let bv = expr(b, env, types, p, fuel, operand_ty.as_ref(), depth)?;
+            let bv = expr::<RECORD>(b, env, types, p, fuel, operand_ty.as_ref(), depth)?;
             binary_values(op, av, bv)
         }
         _ => unreachable!("expression dispatch"),
@@ -1143,7 +1191,7 @@ fn binary_values(op: &str, av: Value, bv: Value) -> LangResult<Value> {
 }
 
 #[inline(never)]
-fn evaluate_apply(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangResult<Value> {
+fn evaluate_apply<const RECORD: bool>(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangResult<Value> {
     let Frame {
         env,
         types,
@@ -1155,7 +1203,7 @@ fn evaluate_apply(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangR
             if crate::primitives::primitive(n) {
                 let first=crate::primitives::input_type(n,args.first(),|e|crate::check::infer(e,types,p))?;
                 let (params,_)=crate::primitives::signature(n,first.as_ref())?;
-                let vals=args.iter().zip(params).map(|(e,t)|expr(e,env,types,p,fuel,Some(&t),depth).and_then(crate::stateful::Value::from_eval)).collect::<LangResult<Vec<_>>>()?;
+                let vals=args.iter().zip(params).map(|(e,t)|expr::<RECORD>(e,env,types,p,fuel,Some(&t),depth).and_then(crate::stateful::Value::from_eval)).collect::<LangResult<Vec<_>>>()?;
                 return crate::primitives::evaluate(n,&vals)?.to_eval();
             }
             if [
@@ -1169,105 +1217,95 @@ fn evaluate_apply(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangR
             ]
             .contains(&n.as_str())
             {
-                return evaluate_value_builtin(n, args, frame, fuel, &ty);
+                return evaluate_value_builtin::<RECORD>(n, args, frame, fuel, &ty);
             }
-            let expected: Vec<Option<Type>> = if n == "sum" || n == "count" {
-                vec![if n == "sum" {
-                    Some(Type::List(Box::new(ty.clone())))
-                } else {
-                    None
-                }]
-            } else {
-                p.functions
-                    .iter()
-                    .find(|f| &f.name == n)
-                    .ok_or("unknown function")?
-                    .params
-                    .iter()
-                    .map(|(_, t)| Some(t.clone()))
-                    .collect()
-            };
-            let mut vals = Vec::with_capacity(args.len());
-            for (e, t) in args.iter().zip(&expected) {
-                vals.push(expr(e, env, types, p, fuel, t.as_ref(), depth)?);
-            }
-            if n == "sum" || n == "count" {
-                if let Some(Value::List(xs)) = vals.first() {
-                    if n == "count" {
-                        return Ok(if ty == Type::Int {
-                            Value::Opaque(crate::stateful::Value::Int(xs.len().into()))
-                        } else {
-                            Value::U64(xs.len() as u64)
-                        });
-                    }
-                    if ty == Type::Int {
-                        let mut sum = num_bigint::BigInt::from(0);
-                        for x in xs {
-                            let Value::Opaque(crate::stateful::Value::Int(x)) = x else {
-                                return Err("exact sum type".into());
-                            };
-                            sum += x;
-                        }
-                        return Ok(Value::Opaque(crate::stateful::Value::Int(sum)));
-                    }
-                    if ty == Type::F64 {
-                        let mut result=0.0f64;
-                        for x in xs{let Value::F64(bits)=x else{return Err("binary64 sum type".into());};
-                            result=f64::from_bits(crate::float64::canonical_bits(result+f64::from_bits(*bits)));
-                        }
-                        return Ok(Value::F64(crate::float64::canonical_bits(result)));
-                    }
-                    if ty == Type::F32 {
-                        let mut result = 0.0f32;
-                        for x in xs {
-                            let Value::F32(b) = x else {
-                                return Err("float sum type".into());
-                            };
-                            result =
-                                f32::from_bits(arithmetic_f32_bits(result + f32::from_bits(*b)));
-                        }
-                        return Ok(Value::F32(crate::logic::canonical_f32_bits(result)));
-                    }
-                    if ty == Type::I32 {
-                        let mut result = 0i32;
-                        for x in xs {
-                            let Value::I32(x) = x else {
-                                return Err("i32 sum type".into());
-                            };
-                            result = result.wrapping_add(*x);
-                        }
-                        return Ok(Value::I32(result));
-                    }
-                    if ty == Type::U32 {
-                        let mut sum = 0u32;
-                        for x in xs {
-                            let Value::U32(v) = x else {
-                                return Err("sum type error".into());
-                            };
-                            sum = sum.wrapping_add(*v);
-                        }
-                        return Ok(Value::U32(sum));
-                    }
-                    let mut s = 0u64;
-                    for x in xs {
-                        if let Value::U64(v) = x {
-                            s = s.wrapping_add(*v);
-                        } else {
-                            return Err("sum type error".into());
-                        }
-                    }
-                    return Ok(Value::U64(s));
+            if n != "sum" && n != "count" {
+                // Borrow the checked signature once. Nested callback calls
+                // used to clone it and then search for the same function again.
+                let f=p.functions.iter().find(|f| &f.name==n).ok_or("unknown function")?;
+                let mut values=Vec::with_capacity(args.len());
+                for (argument,(_,t)) in args.iter().zip(&f.params) {
+                    values.push(expr::<RECORD>(argument,env,types,p,fuel,Some(t),depth)?);
                 }
-                return Err("aggregate requires a list".into());
+                return call_at::<RECORD>(p, f, values, fuel, depth);
             }
-            call_at(p, n, vals, fuel, depth)
+            let expected=(n=="sum").then(|| Type::List(Box::new(ty.clone())));
+            let arg=args.first().ok_or("aggregate requires a list")?;
+            let value=expr::<RECORD>(arg,env,types,p,fuel,expected.as_ref(),depth)?;
+            if let Value::List(xs) = &value {
+                if n == "count" {
+                    return Ok(if ty == Type::Int {
+                        Value::Opaque(crate::stateful::Value::Int(xs.len().into()))
+                    } else {
+                        Value::U64(xs.len() as u64)
+                    });
+                }
+                if ty == Type::Int {
+                    let mut sum = num_bigint::BigInt::from(0);
+                    for x in xs {
+                        let Value::Opaque(crate::stateful::Value::Int(x)) = x else {
+                            return Err("exact sum type".into());
+                        };
+                        sum += x;
+                    }
+                    return Ok(Value::Opaque(crate::stateful::Value::Int(sum)));
+                }
+                if ty == Type::F64 {
+                    let mut result=0.0f64;
+                    for x in xs{let Value::F64(bits)=x else{return Err("binary64 sum type".into());};
+                        result=f64::from_bits(crate::float64::canonical_bits(result+f64::from_bits(*bits)));
+                    }
+                    return Ok(Value::F64(crate::float64::canonical_bits(result)));
+                }
+                if ty == Type::F32 {
+                    let mut result = 0.0f32;
+                    for x in xs {
+                        let Value::F32(b) = x else {
+                            return Err("float sum type".into());
+                        };
+                        result =
+                            f32::from_bits(arithmetic_f32_bits(result + f32::from_bits(*b)));
+                    }
+                    return Ok(Value::F32(crate::logic::canonical_f32_bits(result)));
+                }
+                if ty == Type::I32 {
+                    let mut result = 0i32;
+                    for x in xs {
+                        let Value::I32(x) = x else {
+                            return Err("i32 sum type".into());
+                        };
+                        result = result.wrapping_add(*x);
+                    }
+                    return Ok(Value::I32(result));
+                }
+                if ty == Type::U32 {
+                    let mut sum = 0u32;
+                    for x in xs {
+                        let Value::U32(v) = x else {
+                            return Err("sum type error".into());
+                        };
+                        sum = sum.wrapping_add(*v);
+                    }
+                    return Ok(Value::U32(sum));
+                }
+                let mut s = 0u64;
+                for x in xs {
+                    if let Value::U64(v) = x {
+                        s = s.wrapping_add(*v);
+                    } else {
+                        return Err("sum type error".into());
+                    }
+                }
+                return Ok(Value::U64(s));
+            }
+            Err("aggregate requires a list".into())
         }
         _ => unreachable!("expression dispatch"),
     }
 }
 
 #[inline(never)]
-fn evaluate_map_filter(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangResult<Value> {
+fn evaluate_map_filter<const RECORD: bool>(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangResult<Value> {
     let Frame {
         env,
         types,
@@ -1280,7 +1318,7 @@ fn evaluate_map_filter(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> 
             if matches!(receiver_type, Type::Option(_) | Type::Result(..)) {
                 use crate::stateful::Value as S;
                 let Value::Opaque(value) =
-                    expr(xs, env, types, p, fuel, Some(&receiver_type), depth)?
+                    expr::<RECORD>(xs, env, types, p, fuel, Some(&receiver_type), depth)?
                 else {
                     return Err("variant receiver".into());
                 };
@@ -1302,13 +1340,13 @@ fn evaluate_map_filter(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> 
                         return Err("variant fold callback".into());
                     };
                     let mut local = copy_scope(env, &args[branch], fuel)?;
-                    local.insert(var.clone(), value.to_eval()?);
+                    rebind(&mut local, var, value.to_eval()?);
                     let mut local_types = types.clone();
                     local_types.insert(var.clone(), input);
-                    return expr(body, &local, &local_types, p, fuel, Some(&ty), depth);
+                    return expr::<RECORD>(body, &local, &local_types, p, fuel, Some(&ty), depth);
                 }
                 if n == "ok_or" {
-                    let error = S::from_eval(expr(&args[0], env, types, p, fuel, None, depth)?)?;
+                    let error = S::from_eval(expr::<RECORD>(&args[0], env, types, p, fuel, None, depth)?)?;
                     let S::Option(v) = value else {
                         return Err("ok_or requires Option".into());
                     };
@@ -1329,7 +1367,7 @@ fn evaluate_map_filter(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> 
                     return Err("variant lambda".into());
                 };
                 let mut local = copy_scope(env, &args[0], fuel)?;
-                local.insert(var.clone(), payload.to_eval()?);
+                rebind(&mut local, var, payload.to_eval()?);
                 let mut ts = types.clone();
                 ts.insert(var.clone(), input_type.clone());
                 let output_type = match (&ty, n.as_str()) {
@@ -1338,7 +1376,7 @@ fn evaluate_map_filter(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> 
                     | (Type::Result(_, t), "map_err") => t.as_ref(),
                     _ => return Err("variant output".into()),
                 };
-                let mapped = Box::new(S::from_eval(expr(
+                let mapped = Box::new(S::from_eval(expr::<RECORD>(
                     body,
                     &local,
                     &ts,
@@ -1353,7 +1391,7 @@ fn evaluate_map_filter(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> 
                     _ => unreachable!(),
                 }));
             }
-            let vals = if let Value::List(xs) = expr(
+            let vals = if let Value::List(xs) = expr::<RECORD>(
                 xs,
                 env,
                 types,
@@ -1393,8 +1431,8 @@ fn evaluate_map_filter(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> 
                 (**t).clone()
             };
             for v in vals {
-                local.insert(var.clone(), copy_value(&v, fuel)?);
-                let r = expr(body, &local, &local_types, p, fuel, Some(&body_ty), depth)?;
+                rebind(&mut local, var, copy_value(&v, fuel)?);
+                let r = expr::<RECORD>(body, &local, &local_types, p, fuel, Some(&body_ty), depth)?;
                 match n.as_str() {
                     "map" => out.push(r),
                     "filter" => match r {
@@ -1411,7 +1449,7 @@ fn evaluate_map_filter(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> 
     }
 }
 
-fn evaluate_value_builtin(
+fn evaluate_value_builtin<const RECORD: bool>(
     n: &str,
     args: &[Expr],
     frame: Frame<'_>,
@@ -1426,7 +1464,7 @@ fn evaluate_value_builtin(
         ("checked_add" | "checked_sub" | "checked_mul", Type::Result(t, _)) => Some(t.as_ref()),
         _ => None,
     };
-    let first = expr(
+    let first = expr::<RECORD>(
         &args[0],
         frame.env,
         frame.types,
@@ -1446,7 +1484,7 @@ fn evaluate_value_builtin(
             _ => return Err("Int input".into()),
         }),
         _ => {
-            let second = expr(
+            let second = expr::<RECORD>(
                 &args[1],
                 frame.env,
                 frame.types,
@@ -1486,7 +1524,7 @@ fn evaluate_value_builtin(
 /// generic proof computation; no synthetic function name can intercept it.
 pub(crate) fn closed(e: &Expr, p: &Program, want: &Type, fuel: &mut u64) -> LangResult<Value> {
     crate::check::infer_as(e, &crate::check::Env::new(), p, want)?;
-    expr(
+    expr::<false>(
         e,
         &BTreeMap::new(),
         &crate::check::Env::new(),
@@ -1500,7 +1538,7 @@ pub(crate) fn closed(e: &Expr, p: &Program, want: &Type, fuel: &mut u64) -> Lang
 pub fn call(p: &Program, name: &str, args: Vec<Value>, fuel: &mut u64) -> LangResult<Value> {
     if !p.contracts.is_empty() || !p.termination.is_empty(){crate::core::CheckedModule::from_source(p.clone())?;}
     else {crate::check::check(p)?;}
-    call_verified(p,name,args,fuel)
+    call_verified::<false>(p,name,args,fuel)
 }
 /// Reuse a sealed module's admission while retaining ordinary argument checks,
 /// ingress predicates and evaluation fuel. Raw programs still use `call`.
@@ -1510,9 +1548,9 @@ pub fn call_checked(
     args: Vec<Value>,
     fuel: &mut u64,
 ) -> LangResult<Value> {
-    call_verified(module.program(), name, args, fuel)
+    call_verified::<false>(module.program(), name, args, fuel)
 }
-pub(crate) fn call_verified(p:&Program,name:&str,args:Vec<Value>,fuel:&mut u64)->LangResult<Value>{
+pub(crate) fn call_verified<const RECORD: bool>(p:&Program,name:&str,args:Vec<Value>,fuel:&mut u64)->LangResult<Value>{
     let f = p
         .functions
         .iter()
@@ -1526,26 +1564,31 @@ pub(crate) fn call_verified(p:&Program,name:&str,args:Vec<Value>,fuel:&mut u64)-
         return Err("temporary storage is internal to a pure invocation".into());
     }
     if let Some(guard)=p.contracts.precondition_checks.get(name){
-        if call_at(p,guard,args.clone(),fuel,0)?!=Value::Bool(true){return Err("contract precondition failed".into());}
+        let checked_guard=p.functions.iter().find(|g|&g.name==guard).ok_or_else(||format!("unknown function {guard}"))?;
+        if call_at::<RECORD>(p,checked_guard,args.clone(),fuel,0)?!=Value::Bool(true){return Err("contract precondition failed".into());}
     }
-    call_at(p, name, args, fuel, 0)
+    call_at::<RECORD>(p, f, args, fuel, 0)
 }
-fn call_at(
+fn call_at<const RECORD: bool>(
     p: &Program,
-    name: &str,
+    f: &Function,
     args: Vec<Value>,
     fuel: &mut u64,
     depth: usize,
 ) -> LangResult<Value> {
-    let f = p
-        .functions
-        .iter()
-        .find(|f| f.name == name)
-        .ok_or_else(|| format!("unknown function {name}"))?;
     if args.len() != f.params.len() {
         return Err("argument count mismatch".into());
     }
     for (v, (_, t)) in args.iter().zip(&f.params) {
+        // These variants already enforce the exact wire range at construction.
+        // Keep the ordinary validation (and its errors) for mismatches, floats,
+        // nested values and program-dependent types.
+        if matches!((v, t),
+            (Value::U32(_), Type::U32) | (Value::U64(_), Type::U64)
+            | (Value::I32(_), Type::I32) | (Value::Bool(_), Type::Bool))
+        {
+            continue;
+        }
         if !crate::local_collections::owned(t, p)
             && Value::from_program_json(&v.json(), t, p)? != *v
         {
@@ -1561,13 +1604,13 @@ fn call_at(
     debug_assert_eq!(crate::check::infer_as(&f.body, &types, p, &f.result).as_ref(), Ok(&f.result));
     let env: Env = f.params.iter().map(|(n, _)| n.clone()).zip(args).collect();
     if !crate::recursion::recursive(f) {
-        return expr(&f.body, &env, &types, p, fuel, Some(&f.result), depth);
+        return expr::<RECORD>(&f.body, &env, &types, p, fuel, Some(&f.result), depth);
     }
-    call_recursive(p, f, env, types, fuel, depth)
+    call_recursive::<RECORD>(p, f, env, types, fuel, depth)
 }
 
 #[inline(never)]
-fn call_recursive(
+fn call_recursive<const RECORD: bool>(
     p: &Program,
     f: &Function,
     mut env: Env,
@@ -1575,6 +1618,8 @@ fn call_recursive(
     fuel: &mut u64,
     depth: usize,
 ) -> LangResult<Value> {
+    #[cfg(not(target_arch="wasm32"))]
+    let mut observed=crate::stateful::trace::Continuations::default();
     loop {
         charge(fuel, 1)?;
         let mut local = env;
@@ -1583,14 +1628,18 @@ fn call_recursive(
         loop {
             match body {
                 Expr::Let(n, annotation, a, b) => {
+                    #[cfg(not(target_arch="wasm32"))]
+                    if RECORD { observed.push(body); }
                     let t = crate::check::infer_context(a, &ts, p, annotation.as_deref())?;
-                    let value = expr(a, &local, &ts, p, fuel, Some(&t), depth)?;
+                    let value = expr::<RECORD>(a, &local, &ts, p, fuel, Some(&t), depth)?;
                     local.insert(n.clone(), value);
                     ts.insert(n.clone(), t);
                     body = b;
                 }
                 Expr::Call(n, a) if n == "choose" => {
-                    let condition = expr(&a[0], &local, &ts, p, fuel, Some(&Type::Bool), depth)?;
+                    #[cfg(not(target_arch="wasm32"))]
+                    if RECORD { observed.push(body); }
+                    let condition = expr::<RECORD>(&a[0], &local, &ts, p, fuel, Some(&Type::Bool), depth)?;
                     body = if condition == Value::Bool(true) {
                         &a[1]
                     } else {
@@ -1598,9 +1647,11 @@ fn call_recursive(
                     };
                 }
                 Expr::Call(n, a) if n == &f.name => {
+                    #[cfg(not(target_arch="wasm32"))]
+                    if RECORD { observed.push(body); }
                     let mut values = vec![];
                     for (a, (_, t)) in a.iter().zip(&f.params) {
-                        values.push(expr(a, &local, &ts, p, fuel, Some(t), depth)?);
+                        values.push(expr::<RECORD>(a, &local, &ts, p, fuel, Some(t), depth)?);
                     }
                     env = f
                         .params
@@ -1610,7 +1661,12 @@ fn call_recursive(
                         .collect();
                     break;
                 }
-                _ => return expr(body, &local, &ts, p, fuel, Some(&f.result), depth),
+                _ => {
+                    let result=expr::<RECORD>(body, &local, &ts, p, fuel, Some(&f.result), depth);
+                    #[cfg(not(target_arch="wasm32"))]
+                    if RECORD { observed.finish(&result); }
+                    return result
+                },
             }
         }
     }
@@ -1627,7 +1683,7 @@ pub fn call_selected(
 }
 
 #[inline(never)]
-fn evaluate_local(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangResult<Value> {
+fn evaluate_local<const RECORD: bool>(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangResult<Value> {
     let Frame {
         env,
         types,
@@ -1640,16 +1696,16 @@ fn evaluate_local(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangR
                 unreachable!()
             };
             let Type::List(out) = &ty else { unreachable!() };
-            let Value::List(xs) = expr(&a[0], env, types, p, fuel, None, depth)? else {
+            let Value::List(xs) = expr::<RECORD>(&a[0], env, types, p, fuel, None, depth)? else {
                 unreachable!()
             };
-            expr(&a[1], env, types, p, fuel, Some(&Type::U32), depth)?;
-            Ok(Value::List(indexed_values(
+            expr::<RECORD>(&a[1], env, types, p, fuel, Some(&Type::U32), depth)?;
+            Ok(Value::List(indexed_values::<RECORD>(
                 xs, &a[2], env, types, p, fuel, &inner, out, depth,
             )?))
         }
         Expr::Call(n, a) if n == "length" => {
-            let Value::List(xs) = expr(&a[0], env, types, p, fuel, None, depth)? else {
+            let Value::List(xs) = expr::<RECORD>(&a[0], env, types, p, fuel, None, depth)? else {
                 unreachable!()
             };
             Ok(Value::U32(
@@ -1657,11 +1713,11 @@ fn evaluate_local(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangR
             ))
         }
         Expr::Call(n, a) if n == "repeat_until" => {
-            let Value::U32(limit) = expr(&a[0], env, types, p, fuel, Some(&Type::U32), depth)?
+            let Value::U32(limit) = expr::<RECORD>(&a[0], env, types, p, fuel, Some(&Type::U32), depth)?
             else {
                 return Err("repeat_until limit".into());
             };
-            let mut acc = expr(&a[1], env, types, p, fuel, Some(&ty), depth)?;
+            let mut acc = expr::<RECORD>(&a[1], env, types, p, fuel, Some(&ty), depth)?;
             let Expr::Lambda(stop_name, stop) = &a[2] else {
                 unreachable!()
             };
@@ -1680,21 +1736,21 @@ fn evaluate_local(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangR
             let mut stop_env = copy_scope(env, &a[2], fuel)?;
             for i in 0..limit {
                 charge(fuel, 1)?;
-                stop_env.insert(stop_name.clone(), copy_value(&acc, fuel)?);
-                if expr(stop, &stop_env, &stop_ts, p, fuel, Some(&Type::Bool), depth)?
+                rebind(&mut stop_env, stop_name, copy_value(&acc, fuel)?);
+                if expr::<RECORD>(stop, &stop_env, &stop_ts, p, fuel, Some(&Type::Bool), depth)?
                     == Value::Bool(true)
                 {
                     break;
                 }
-                local.insert(index.clone(), Value::U32(i));
-                local.insert(name.clone(), acc);
-                acc = expr(body, &local, &ts, p, fuel, Some(&ty), depth)?;
+                rebind(&mut local, index, Value::U32(i));
+                rebind(&mut local, name, acc);
+                acc = expr::<RECORD>(body, &local, &ts, p, fuel, Some(&ty), depth)?;
             }
             Ok(acc)
         }
         Expr::Call(n, a) if n == "buffer" => {
             let Type::Buffer(t) = &ty else { unreachable!() };
-            let Value::List(xs) = expr(
+            let Value::List(xs) = expr::<RECORD>(
                 &a[0],
                 env,
                 types,
@@ -1710,10 +1766,10 @@ fn evaluate_local(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangR
         }
         Expr::Call(n, a) if n == "buffer_fill" => {
             let Type::Buffer(t) = &ty else { unreachable!() };
-            let Value::U32(n) = expr(&a[0], env, types, p, fuel, Some(&Type::U32), depth)? else {
+            let Value::U32(n) = expr::<RECORD>(&a[0], env, types, p, fuel, Some(&Type::U32), depth)? else {
                 unreachable!()
             };
-            let v = expr(&a[1], env, types, p, fuel, Some(t), depth)?;
+            let v = expr::<RECORD>(&a[1], env, types, p, fuel, Some(t), depth)?;
             charge(fuel, (n as u64).saturating_mul(1 + weight(&v)))?;
             Ok(Value::Buffer(crate::temporary::OwnedBuffer::new(
                 vec![v; n as usize],
@@ -1728,12 +1784,12 @@ fn evaluate_local(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangR
                 });
             }
             let xt = crate::check::infer(x, types, p)?;
-            let v = expr(x, env, types, p, fuel, Some(&xt), depth)?;
+            let v = expr::<RECORD>(x, env, types, p, fuel, Some(&xt), depth)?;
             match (v, xt) {
                 (Value::Buffer(b), Type::Buffer(t)) => {
                     if n=="borrow_range" {
-                        let Value::U32(start)=expr(&a[0],env,types,p,fuel,Some(&Type::U32),depth)? else {unreachable!()};
-                        let Value::U32(count)=expr(&a[1],env,types,p,fuel,Some(&Type::U32),depth)? else {unreachable!()};
+                        let Value::U32(start)=expr::<RECORD>(&a[0],env,types,p,fuel,Some(&Type::U32),depth)? else {unreachable!()};
+                        let Value::U32(count)=expr::<RECORD>(&a[1],env,types,p,fuel,Some(&Type::U32),depth)? else {unreachable!()};
                         let Expr::Lambda(name,body)=&a[2] else {unreachable!()};
                         let begin=start.min(b.len());let size=count.min(b.len()-begin);
                         let cost=(0..size).fold(0u64,|cost,i|cost.saturating_add(1+b.with_item(begin+i,|v|weight(v.unwrap()))));
@@ -1741,11 +1797,11 @@ fn evaluate_local(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangR
                         let view=Value::Buffer(b.range_snapshot(start,count));
                         let mut local=copy_scope(env, &a[2], fuel)?;local.insert(name.clone(),view);
                         let mut ts=types.clone();ts.insert(name.clone(),Type::Buffer(t.clone()));
-                        return expr(body,&local,&ts,p,fuel,Some(&ty),depth);
+                        return expr::<RECORD>(body,&local,&ts,p,fuel,Some(&ty),depth);
                     }
                     if n == "map_indexed" {
                         let xs =
-                            indexed_values(b.freeze(), &a[0], env, types, p, fuel, &t, &t, depth)?;
+                            indexed_values::<RECORD>(b.freeze(), &a[0], env, types, p, fuel, &t, &t, depth)?;
                         return Ok(Value::Buffer(crate::temporary::OwnedBuffer::new(xs)));
                     }
                     if n == "map" {
@@ -1757,8 +1813,8 @@ fn evaluate_local(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangR
                         ts.insert(item.clone(), *t.clone());
                         let mut ys = vec![];
                         for v in b.freeze() {
-                            local.insert(item.clone(), v);
-                            ys.push(expr(body, &local, &ts, p, fuel, Some(&t), depth)?);
+                            rebind(&mut local, item, v);
+                            ys.push(expr::<RECORD>(body, &local, &ts, p, fuel, Some(&t), depth)?);
                         }
                         return Ok(Value::Buffer(crate::temporary::OwnedBuffer::new(ys)));
                     }
@@ -1771,8 +1827,8 @@ fn evaluate_local(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangR
                         ts.insert(item.clone(), *t.clone());
                         let mut ys = vec![];
                         for v in b.freeze() {
-                            local.insert(item.clone(), v.clone());
-                            if expr(body, &local, &ts, p, fuel, Some(&Type::Bool), depth)?
+                            rebind(&mut local, item, v.clone());
+                            if expr::<RECORD>(body, &local, &ts, p, fuel, Some(&Type::Bool), depth)?
                                 == Value::Bool(true)
                             {
                                 ys.push(v);
@@ -1798,13 +1854,13 @@ fn evaluate_local(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangR
                         return Ok(Value::Buffer(crate::temporary::OwnedBuffer::new(ys)));
                     }
                     if n == "map_parallel" {
-                        expr(&a[0], env, types, p, fuel, Some(&Type::U32), depth)?;
+                        expr::<RECORD>(&a[0], env, types, p, fuel, Some(&Type::U32), depth)?;
                         let xs =
-                            indexed_values(b.freeze(), &a[1], env, types, p, fuel, &t, &t, depth)?;
+                            indexed_values::<RECORD>(b.freeze(), &a[1], env, types, p, fuel, &t, &t, depth)?;
                         return Ok(Value::Buffer(crate::temporary::OwnedBuffer::new(xs)));
                     }
                     if n == "append" {
-                        let Value::Buffer(other) = expr(
+                        let Value::Buffer(other) = expr::<RECORD>(
                             &a[0],
                             env,
                             types,
@@ -1821,7 +1877,7 @@ fn evaluate_local(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangR
                     }
                     if n == "split_at" {
                         let Value::U32(at) =
-                            expr(&a[0], env, types, p, fuel, Some(&Type::U32), depth)?
+                            expr::<RECORD>(&a[0], env, types, p, fuel, Some(&Type::U32), depth)?
                         else {
                             unreachable!()
                         };
@@ -1834,11 +1890,11 @@ fn evaluate_local(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangR
                         };
                         let mut local = copy_scope(env, &a[1], fuel)?;
                         let mut ts = types.clone();
-                        local.insert(l.clone(), Value::Buffer(left));
-                        local.insert(r.clone(), Value::Buffer(right));
+                        rebind(&mut local, l, Value::Buffer(left));
+                        rebind(&mut local, r, Value::Buffer(right));
                         ts.insert(l.clone(), Type::Buffer(t.clone()));
                         ts.insert(r.clone(), Type::Buffer(t.clone()));
-                        return expr(body, &local, &ts, p, fuel, Some(&ty), depth);
+                        return expr::<RECORD>(body, &local, &ts, p, fuel, Some(&ty), depth);
                     }
                     if n == "len" {
                         return Ok(Value::U32(b.len()));
@@ -1851,23 +1907,23 @@ fn evaluate_local(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangR
                     }
                     if n == "copy_within" || n == "fill_range" {
                         let Value::U32(first) =
-                            expr(&a[0], env, types, p, fuel, Some(&Type::U32), depth)?
+                            expr::<RECORD>(&a[0], env, types, p, fuel, Some(&Type::U32), depth)?
                         else {
                             unreachable!()
                         };
                         let Value::U32(second) =
-                            expr(&a[1], env, types, p, fuel, Some(&Type::U32), depth)?
+                            expr::<RECORD>(&a[1], env, types, p, fuel, Some(&Type::U32), depth)?
                         else {
                             unreachable!()
                         };
                         if n == "fill_range" {
-                            let v = expr(&a[2], env, types, p, fuel, Some(&t), depth)?;
+                            let v = expr::<RECORD>(&a[2], env, types, p, fuel, Some(&t), depth)?;
                             let touched = second.min(b.len().saturating_sub(first));
                             charge(fuel, (touched as u64).saturating_mul(1 + weight(&v)))?;
                             return Ok(Value::Buffer(b.fill_range(first, second, v)));
                         }
                         let Value::U32(count) =
-                            expr(&a[2], env, types, p, fuel, Some(&Type::U32), depth)?
+                            expr::<RECORD>(&a[2], env, types, p, fuel, Some(&Type::U32), depth)?
                         else {
                             unreachable!()
                         };
@@ -1883,29 +1939,29 @@ fn evaluate_local(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangR
                     let Value::U32(i) = (if n == "push" {
                         Value::U32(0)
                     } else {
-                        expr(&a[0], env, types, p, fuel, Some(&Type::U32), depth)?
+                        expr::<RECORD>(&a[0], env, types, p, fuel, Some(&Type::U32), depth)?
                     }) else {
                         unreachable!()
                     };
                     match n.as_str() {
                         "at_or" => b.with_item(i, |v| match v {
                             Some(v) => copy_value(v, fuel),
-                            None => expr(&a[1], env, types, p, fuel, Some(&t), depth),
+                            None => expr::<RECORD>(&a[1], env, types, p, fuel, Some(&t), depth),
                         }),
                         "set" => {
-                            let value = expr(&a[1], env, types, p, fuel, Some(&t), depth)?;
+                            let value = expr::<RECORD>(&a[1], env, types, p, fuel, Some(&t), depth)?;
                             Ok(Value::Buffer(b.set(i, value)))
                         }
                         "swap" => {
                             let Value::U32(j) =
-                                expr(&a[1], env, types, p, fuel, Some(&Type::U32), depth)?
+                                expr::<RECORD>(&a[1], env, types, p, fuel, Some(&Type::U32), depth)?
                             else {
                                 unreachable!()
                             };
                             Ok(Value::Buffer(b.swap(i, j)))
                         }
                         "push" => {
-                            let value = expr(&a[0], env, types, p, fuel, Some(&t), depth)?;
+                            let value = expr::<RECORD>(&a[0], env, types, p, fuel, Some(&t), depth)?;
                             charge(fuel, 1 + weight(&value))?;
                             Ok(Value::Buffer(b.push(value)))
                         }
@@ -1933,15 +1989,15 @@ fn evaluate_local(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangR
                         return Ok(Value::List(m.values()));
                     }
                     let key =
-                        LocalKey::from_value(expr(&a[0], env, types, p, fuel, Some(&k), depth)?)?;
+                        LocalKey::from_value(expr::<RECORD>(&a[0], env, types, p, fuel, Some(&k), depth)?)?;
                     match n.as_str() {
                         "contains" => Ok(Value::Bool(m.contains(&key))),
                         "get_or" => m.with_value(&key, |v| match v {
                             Some(v) => copy_value(v, fuel),
-                            None => expr(&a[1], env, types, p, fuel, Some(&t), depth),
+                            None => expr::<RECORD>(&a[1], env, types, p, fuel, Some(&t), depth),
                         }),
                         "set" => {
-                            let v = expr(&a[1], env, types, p, fuel, Some(&t), depth)?;
+                            let v = expr::<RECORD>(&a[1], env, types, p, fuel, Some(&t), depth)?;
                             charge(fuel, 1 + weight(&v))?;
                             Ok(Value::Map(m.set(key, v)))
                         }
@@ -1956,7 +2012,7 @@ fn evaluate_local(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangR
     }
 }
 
-fn indexed_values(
+fn indexed_values<const RECORD: bool>(
     xs: Vec<Value>,
     callback: &Expr,
     env: &Env,
@@ -1980,12 +2036,12 @@ fn indexed_values(
     let mut out = Vec::with_capacity(xs.len());
     for (i, x) in xs.into_iter().enumerate() {
         charge(fuel, 1)?;
-        local.insert(
-            index.clone(),
+        rebind(
+            &mut local,index,
             Value::U32(i.try_into().map_err(|_| "list exceeds u32")?),
         );
-        local.insert(item.clone(), x);
-        out.push(expr(body, &local, &ts, p, fuel, Some(output), depth)?);
+        rebind(&mut local, item, x);
+        out.push(expr::<RECORD>(body, &local, &ts, p, fuel, Some(output), depth)?);
     }
     Ok(out)
 }

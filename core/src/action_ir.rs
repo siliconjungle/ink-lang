@@ -763,7 +763,7 @@ impl<'a> Lower<'a> {
 }
 
 impl Body {
-    fn source_children<'a>(&self, id: NodeId, e: &'a Expr) -> Vec<(NodeId, &'a Expr)> {
+    pub(crate) fn source_children<'a>(&self, id: NodeId, e: &'a Expr) -> Vec<(NodeId, &'a Expr)> {
         let node = &self.nodes[id];
         let mut children = vec![];
         match (&node.kind, e) {

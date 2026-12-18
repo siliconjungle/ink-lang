@@ -40,7 +40,14 @@ impl SurfaceProgram {
     pub fn mark_accesses_avoiding(&mut self, names:&BTreeSet<String>) -> LangResult<()> {
         crate::abstraction::mark(&mut self.program, &mut self.access_origins, names)
     }
-    pub fn elaborate(mut self) -> LangResult<Program> {
+    pub fn elaborate(self) -> LangResult<Program> {
+        self.elaborate_impl(None)
+    }
+    /// Observe the ordinary elaborator without adding metadata to the program.
+    pub fn elaborate_observed(self, origins: &mut crate::origins::Origins) -> LangResult<Program> {
+        self.elaborate_impl(Some(origins))
+    }
+    fn elaborate_impl(mut self, origins: Option<&mut crate::origins::Origins>) -> LangResult<Program> {
         if !self.effects.is_empty() || !self.tasks.is_empty() {
             let effects = std::mem::take(&mut self.effects);
             let tasks = std::mem::take(&mut self.tasks);
@@ -62,6 +69,7 @@ impl SurfaceProgram {
             || self.applications.values().any(|(_,ts)|ts.iter().any(crate::float64::type_needed))
             || self.callback_types.values().any(|(a,b)|crate::float64::type_needed(a)||crate::float64::type_needed(b));
         let mut e = Elaborator {
+            origins,
             wide_arithmetic,
             templates: self.program.clone(),
             aliases: self.aliases,
@@ -194,6 +202,7 @@ impl SurfaceProgram {
         // Resolve every ordinary signature before any body, so a surface
         // operation can inspect the declared result of a later helper.
         for f in &mut p.functions {
+            e.observe(&f.name,&f.name);
             for (_, t) in &mut f.params {
                 *t = e.ty(t, &env, 0)?;
             }
@@ -210,6 +219,7 @@ impl SurfaceProgram {
             }
         }
         for action in &mut p.actions {
+            e.observe(&action.name,&action.name);
             for (_,ty) in &mut action.params{*ty=e.ty(ty,&env,0)?;}
             action.result=e.ty(&action.result,&env,0)?;
             if let Some(original)=e.templates.actions.iter_mut().find(|original|original.name==action.name){
@@ -221,6 +231,7 @@ impl SurfaceProgram {
         // Resolve those field declarations in the shared inference context
         // before elaborating methods on projected values.
         for (name,fields) in &mut p.records {
+            e.observe(name,name);
             for (_,ty) in fields.iter_mut(){*ty=e.ty(ty,&env,0)?;}
             e.templates.records.insert(name.clone(),fields.clone());
             e.context.get_mut().take();
@@ -233,19 +244,24 @@ impl SurfaceProgram {
         }
         drop(context);
         for d in &mut p.states {
+            e.observe(&d.name,&d.name);
             d.ty=e.ty(&d.ty,&env,0)?;
             e.expr(&mut d.value,&env,0)?;
         }
+        e.observe("","");
         crate::contracts::cells::lower(&mut p)?;
+        if let Some(o)=&mut e.origins { o.after_cells(&e.templates,&p); }
         e.templates.states=p.states.clone(); e.templates.keeps=p.keeps.clone();
         e.context.get_mut().take();
         for f in &mut p.functions {
+            e.observe(&f.name,&f.name);
             e.function_body(f, &env, 0).map_err(|error|format!("function {}: {error}",f.name))?;
             if let Some(measure)=p.termination.measures.get_mut(&f.name) {
                 e.measure(measure,f,&env,0)?;
             }
         }
         for a in &mut p.actions {
+            e.observe(&a.name,&a.name);
             e.in_action = true;
             e.locals = a.params.iter().map(|(n, _)| n.clone()).collect();
             e.local_types = a.params.iter().cloned().collect();
@@ -255,12 +271,15 @@ impl SurfaceProgram {
         e.locals.clear();
         e.local_types.clear();
         for d in p.states.iter_mut().chain(&mut p.keeps) {
+            e.observe(&d.name,&d.name);
             d.ty = e.ty(&d.ty, &env, 0)?;
             e.expr(&mut d.value, &env, 0)?;
         }
-        for t in p.events.values_mut() {
+        for (name,t) in &mut p.events {
+            e.observe(name,name);
             *t = e.ty(t, &env, 0)?;
         }
+        e.observe("","");
         for r in &mut p.rules {
             for (_, t) in &mut r.params {
                 *t = e.ty(t, &env, 0)?;
@@ -296,6 +315,7 @@ impl SurfaceProgram {
             .collect();
         let mut unused = vec![];
         for n in names {
+            e.observe(&n,&n);
             unused.push(e.ty(&Type::Named(n), &env, 0)?);
         }
         // Generic helper call graphs are not expression nesting. Process each
@@ -306,6 +326,7 @@ impl SurfaceProgram {
             let (index, mut function, bindings, base, args) =
                 e.pending_functions[next_instance].clone();
             next_instance += 1;
+            e.observe(&function.name,&base);
             e.function_body(&mut function, &bindings, 0)?;
             let instance = function.name.clone();
             if let Some(mut measure)=e.templates.termination.measures.get(&base).cloned() {
@@ -318,6 +339,7 @@ impl SurfaceProgram {
             e.replace_function(index, function);
             e.instance_contract(&base, &instance, &bindings, &args, 0)?;
         }
+        e.observe("","");
         if !e.prepared_records.is_empty(){return Err("unconsumed record construction continuation".into());}
         p.contracts.learning.adaptive.extend(e.output.contracts.learning.adaptive);
         p.contracts.specifications.extend(e.output.contracts.specifications);
@@ -361,7 +383,8 @@ fn fresh_serial(name: &str) -> Option<usize> {
     (digits == serial.to_string()).then_some(serial)
 }
 
-struct Elaborator {
+struct Elaborator<'a> {
+    origins: Option<&'a mut crate::origins::Origins>,
     wide_arithmetic: bool,
     templates: Program,
     aliases: BTreeMap<String, Type>,
@@ -393,7 +416,10 @@ struct Elaborator {
     /// hints. Rebuilt on demand; generated declarations are appended in place.
     context: std::cell::RefCell<Option<std::rc::Rc<Program>>>,
 }
-impl Elaborator {
+impl Elaborator<'_> {
+    fn observe(&mut self,name:&str,base:&str) {
+        if let Some(o)=&mut self.origins { o.begin(name,base); }
+    }
     // These prefixes belonged to synthetic projections that no longer need
     // an expression walk. Advance their historical naming sequence in one
     // bounded range pass, without allocating unused strings/names. Generated
@@ -647,6 +673,13 @@ impl Elaborator {
         result
     }
     fn expr(&mut self, e: &mut Expr, env: &BTreeMap<String, Type>, depth: usize) -> LangResult<()> {
+        if self.origins.is_none() {return self.expr_impl(e,env,depth);}
+        if let Some(o)=&mut self.origins { o.enter(e); }
+        let result=self.expr_impl(e,env,depth);
+        if let Some(o)=&mut self.origins { o.leave(e,result.is_err()); }
+        result
+    }
+    fn expr_impl(&mut self, e: &mut Expr, env: &BTreeMap<String, Type>, depth: usize) -> LangResult<()> {
         // Provenance wrappers have no computation or binder use. Preserve them
         // through specialisation without changing the ordinary elaboration's
         // fresh-name sequence or exposing them as executable declarations.
