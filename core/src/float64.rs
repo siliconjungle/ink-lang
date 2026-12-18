@@ -5,7 +5,10 @@
 pub const CANONICAL_NAN: u64 = 0x7ff8_0000_0000_0000;
 
 pub fn canonical_bits(value: f64) -> u64 {
-    if value.is_nan() { CANONICAL_NAN } else { value.to_bits() }
+    // Compare the integer payload. A floating NaN select after inlined
+    // arithmetic can otherwise retain a platform payload in optimized builds.
+    let bits = value.to_bits();
+    if bits & 0x7fff_ffff_ffff_ffff > 0x7ff0_0000_0000_0000 { CANONICAL_NAN } else { bits }
 }
 
 /// Correctly round the square root of a binary64 bit pattern to nearest/even.

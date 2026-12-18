@@ -68,3 +68,21 @@ fn invalid_programs_arguments_and_exhausted_budgets_still_fail() {
     assert!(eval::call(&program, "plus", vec![Value::U32(0)], &mut 100).is_err());
     assert!(CheckedModule::from_source(program).is_err());
 }
+
+#[test]
+fn hardware_results_canonicalize_while_bit_transport_keeps_payloads() {
+    for sign in [0, 1u32 << 31] {
+        for payload in 1..=4096 {
+            let bits = sign | 0x7f80_0000 | payload;
+            let x = f32::from_bits(bits);
+            assert_eq!(ink_core::logic::canonical_f32_bits(x.sqrt()), 0x7fc0_0000);
+            assert_eq!(x.to_bits(), bits);
+        }
+    }
+    for bits in [0, 1u32 << 31, 1, 0x7f80_0000, 0xff80_0000] {
+        assert_eq!(
+            ink_core::logic::canonical_f32_bits(f32::from_bits(bits)),
+            bits
+        );
+    }
+}
