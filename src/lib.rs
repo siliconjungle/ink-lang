@@ -2,6 +2,7 @@
 pub use ink_abi as abi;
 pub use ink_core::*;
 pub mod data_image_packets;
+pub mod generation;
 pub mod library_packets;
 pub use ink_lowering_gpu::gpu;
 pub use ink_lowering_js as javascript;

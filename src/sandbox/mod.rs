@@ -351,19 +351,33 @@ impl Session {
         {
             return Err("expected bounded argument array".into());
         }
-        let outcome = self.try_call(entry, arguments, &declaration, validate);
-        match &outcome {
-            Ok(_) => self.faults = 0,
-            Err(_) => {
-                // A trap can interrupt an allocator or guest transaction. Never reuse it.
-                self.machine = None;
-                self.faults = self.faults.saturating_add(1);
-                if self.faults >= self.policy.limits.disable_after {
-                    self.disable();
-                }
+        // A trusted validator may unwind. Count this as a failed invocation
+        // even if its caller catches the panic. Discard the candidate and
+        // propagate the original panic to the host after fault accounting.
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.try_call(entry, arguments, &declaration, validate)
+        })) {
+            Ok(Ok(outcome)) => {
+                self.faults = 0;
+                Ok(outcome)
+            }
+            Ok(Err(error)) => {
+                self.reject_invocation();
+                Err(error)
+            }
+            Err(payload) => {
+                self.reject_invocation();
+                std::panic::resume_unwind(payload)
             }
         }
-        outcome
+    }
+    fn reject_invocation(&mut self) {
+        // A trap can interrupt the allocator. Never reuse this instance.
+        self.machine = None;
+        self.faults = self.faults.saturating_add(1);
+        if self.faults >= self.policy.limits.disable_after {
+            self.disable();
+        }
     }
     fn try_call(
         &mut self,

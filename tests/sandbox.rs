@@ -138,12 +138,40 @@ fn unwinding_validator_cannot_publish_the_candidate_vm() {
         let _ = s.invoke_validated("add", &json!([2]), |_| panic!("validator aborted"));
     }));
     assert!(outcome.is_err());
+    assert_eq!(s.faults(), 1);
     assert_eq!(&initial, s.save());
     assert_eq!(
         s.invoke("add", &json!([4])).unwrap().result,
         json!({"value":5})
     );
 }
+#[test]
+fn rejected_candidate_matches_independent_recovery_without_duplicate_delivery() {
+    let mut host = policy();
+    host.limits.disable_after = 1;
+    let mut active = Session::new(&archive(), host.clone()).unwrap();
+    let mut replica = Session::new(&archive(), host).unwrap();
+    active.invoke("add", &json!([5])).unwrap();
+    let original = active.save().clone();
+    replica.restore(original.clone()).unwrap();
+    let denial = active.invoke_validated("add", &json!([3]), |event| {
+        assert_eq!(event.value, json!({"value":8}));
+        Err("host declined proposal".into())
+    });
+    assert_eq!(denial.err().as_deref(), Some("host declined proposal"));
+    assert!(active.disabled());
+    assert_eq!(active.save(), &original);
+    active.recover().unwrap();
+    for session in [&mut active, &mut replica] {
+        session.acknowledge(1, 0).unwrap();
+        session.invoke("add", &json!([4])).unwrap();
+    }
+    assert_eq!(active.save(), replica.save());
+    assert_eq!(active.save().pending.len(), 1);
+    assert_eq!(active.save().pending[0].value, json!({"value":9}));
+    assert_eq!(active.save().version, 2);
+}
+
 #[test]
 fn replay_rechecks_every_observation_and_failed_batches_leave_the_file_intact() {
     let base =

@@ -139,6 +139,8 @@ remains available without becoming the default.
 checked public interfaces and portable source archives. Use `ink module-limits`
 for the source and executable limits of this build. See [sandboxing](docs/sandbox.md)
 for metered execution and [portable data](docs/portable-data.md) for schema upgrades.
+[Generation](docs/generation.md) covers named streams, constraint search and
+incremental recomputation of authored and generated data.
 
 Build with Git and Rust/Cargo:
 

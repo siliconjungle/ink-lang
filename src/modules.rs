@@ -677,6 +677,8 @@ fn link(
 /// Embedded modules shared by the loader, API index and editor.
 pub const STANDARD: &[(&str, &str)] = &[
     ("std:words", include_str!("../stdlib/words.ink")),
+    ("std:random", include_str!("../stdlib/random.ink")),
+    ("std:generation", include_str!("../stdlib/generation.ink")),
     ("std:lists", include_str!("../stdlib/lists.ink")),
     ("std:render", include_str!("../stdlib/render.ink")),
     ("std:application", include_str!("../stdlib/application.ink")),

@@ -4,6 +4,7 @@
 
 ## Start here
 
+- [Deterministic generation, constraint search and incremental updates](generation.md).
 - [Untrusted packages](sandbox.md) and [portable application records](portable-data.md).
 
 - [Current development and remaining work](current-development.md): local graphics/application progress, publication status and open gates.

@@ -54,6 +54,10 @@ sandbox/guest workspace only on trusted distribution sources.
   checkpoint if needed. Normal Ink Err exits keep their source rollback
   behavior. Consecutive execution faults disable a session. Explicit recovery
   checks the same archive identity and restores the last accepted checkpoint.
+  A host validator should return an error for a rejected proposal. With Rust
+  panic unwinding enabled, a validator panic also discards the candidate,
+  counts toward disabling and continues unwinding in the host. Hosts built
+  with panic abort cannot recover from a trusted host panic.
 * Persist the host save before delivering effects. The pending event list
   survives recovery. Use the instance identity, commit and event position as
   an idempotency key and acknowledge only after successful delivery. Retain
