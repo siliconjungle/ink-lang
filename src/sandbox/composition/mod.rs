@@ -26,6 +26,10 @@ pub struct Plan {
     pub format: u32,
     pub stages: Vec<Stage>,
     pub outputs: Vec<String>,
+    /// Optional expectation from a separately compiled public interface graph.
+    /// Runtime admission always derives it again from the actual archives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface_sha256: Option<String>,
 }
 
 /// Trusted host configuration. A project can load these bytes from any
@@ -78,11 +82,23 @@ pub struct Port {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct CheckedStage {
-    pub package: String,
     pub package_sha256: String,
     pub program_sha256: String,
-    pub api_sha256: String,
     pub policy_sha256: String,
+    #[serde(flatten)]
+    pub interface: StageInterface,
+}
+impl std::ops::Deref for CheckedStage {
+    type Target = StageInterface;
+    fn deref(&self) -> &Self::Target {
+        &self.interface
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct StageInterface {
+    pub package: String,
+    pub api_sha256: String,
     pub entry: String,
     pub kind: String,
     pub requires: Rights,
@@ -103,6 +119,7 @@ pub struct Access {
 pub struct Description {
     pub format: u32,
     pub plan_sha256: String,
+    pub interface_sha256: String,
     pub guest_sha256: String,
     pub order: Vec<String>,
     pub stages: BTreeMap<String, CheckedStage>,
@@ -129,4 +146,6 @@ pub struct Composition {
 }
 mod apply;
 mod link;
+mod preflight;
 pub use apply::{Delivery, Receipt, Review};
+pub use preflight::Preflight;

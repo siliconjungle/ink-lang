@@ -69,6 +69,51 @@ pass against one catalog. The CLI checks again before acceptance and stops
 if the signed revision changed. Unsigned local execution still requires a
 host-provided archive pin, entry grants, event rules and limits.
 
+## Review a plan without source
+
+Once per release, each publisher can produce a public interface independently.
+For trusted source in this checkout the commands are
+
+~~~sh
+ink package api examples/packages/draw -o build/linked/draw.inki
+ink package api examples/packages/counter -o build/linked/counter.inki
+~~~
+
+An author with only the two public files and the proposed connections can
+now check them in a CLI build without a bundled guest or any source archives.
+
+~~~sh
+ink sandbox plan examples/composition/plan.json \
+  --api sample build/linked/draw.inki \
+  --api total build/linked/counter.inki \
+  --pin build/linked/reviewed.json
+~~~
+
+Provide an additional `--dependency FILE.inki` for each imported interface
+that is not already bound to a stage. All stages resolve their own closures
+by package name and public digest. Preflight rejects unknown exports,
+unavailable or incompatible dependency APIs, untransferable arguments,
+mistyped edges and cycles. It shows declared effects, including the
+`@internal` marker when an effect cannot be named publicly. Runtime review
+will show the actual checked grants needed. The CLI bounds API metadata
+at 16 MiB per file and 32 MiB total. The optional output must be a new file.
+
+Use `build/linked/reviewed.json` as the plan supplied to `ink sandbox compose`.
+The host compares the reviewed `interface_sha256` with one freshly derived
+from all metered source compilations. Reordering the file is harmless.
+Changing a connection, entry point, output or public API invalidates the
+pin. A private body change can leave this contract unchanged. The new code
+still requires a new archive pin, policy review and a compatible save.
+
+In Rust, `plan.preflight(&interfaces_by_stage, &dependencies)` returns the
+same report. Set `plan.interface_sha256 = Some(report.interface_sha256)`
+after review. There is no executable artifact in that report. Anyone can
+generate a self-consistent digest for made-up metadata. Authenticate plans
+and public files if origin matters. Never treat an interface or a preview
+as a publisher signature, runtime permission or proof of program behavior.
+Ink source imports within a package still require the full dependency source
+for executable linking.
+
 ## Plan format 1
 
 * Bind one archive and one policy to each stage ID. A stage invokes exactly
@@ -187,7 +232,8 @@ acknowledgement, storage and delivery. Use the workload to assess overhead,
 never to authorize a rewrite or to infer a frame budget.
 
 With Rust 1.90, release opt-level 2, 16 codegen units and LTO off on an Apple
-M4 Pro, five fresh processes gave the following medians of per-run statistics.
+M4 Pro, five fresh processes gave the following medians of per-run statistics
+for the initial unpinned comparison at revision `474a3e0d`.
 All 840 measured steps per mode matched on values, events and final saves.
 The largest cost difference was at admission. Keep a verified graph alive
 across steps where policy permits.
@@ -201,3 +247,10 @@ The small warm timing difference is within run-to-run variation. These figures
 measure this fixture and this guest build only. The two admission paths request
 different guest metadata. Semantically equal results can have different fuel
 costs. Size each policy for its actual path and include recovery tests.
+
+The same comparison with the public interface pin checked at admission
+measured 65.76 ms and 78.51 ms for independent and linked startup, respectively.
+Warm medians were 4.655 ms and 4.677 ms. The author-time public check alone
+took 7.08 microseconds with decoded interfaces already in memory (median of
+five runs of 501 checks). That operation cannot replace admission or predict
+execution costs.

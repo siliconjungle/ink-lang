@@ -73,6 +73,137 @@ fn cli(args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 #[test]
+fn an_interface_only_checkout_can_pin_a_plan_without_the_guest_or_archive() {
+    use verified_language::sandbox::composition::Plan;
+    let dir = root("public-plan");
+    for name in ["counter", "draw"] {
+        cli(&[
+            "package",
+            "api",
+            &format!("examples/packages/{name}"),
+            "-o",
+            dir.join(format!("{name}.inki")).to_str().unwrap(),
+        ]);
+    }
+    let plan = include_str!("../examples/composition/plan.json");
+    fs::write(dir.join("plan.json"), plan).unwrap();
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_ink"))
+            .current_dir(&dir)
+            .args([
+                "sandbox",
+                "plan",
+                "plan.json",
+                "--api",
+                "sample",
+                "draw.inki",
+                "--api",
+                "total",
+                "counter.inki",
+                "--pin",
+                "locked.json",
+            ])
+            .output()
+            .unwrap()
+    };
+    let report = run();
+    assert!(
+        report.status.success(),
+        "{}",
+        String::from_utf8_lossy(&report.stderr)
+    );
+    let report: Value = serde_json::from_slice(&report.stdout).unwrap();
+    let pinned: Plan = serde_json::from_slice(&fs::read(dir.join("locked.json")).unwrap()).unwrap();
+    assert_eq!(
+        pinned.interface_sha256.as_ref().unwrap(),
+        report["interface_sha256"].as_str().unwrap()
+    );
+    assert_eq!(report["order"], json!(["sample", "total"]));
+    assert_eq!(
+        report["declared_effects"]["ink:sample.counter/v1/changed"]["emitters"],
+        json!(["total"])
+    );
+    assert_eq!(report["inputs"]["seed"]["ty"], json!("U32"));
+    assert!(report.get("guest_sha256").is_none());
+    assert!(
+        !run().status.success(),
+        "must not overwrite an existing plan"
+    );
+    let mut bad: Value = serde_json::from_slice(&fs::read(dir.join("draw.inki")).unwrap()).unwrap();
+    bad["exports"]["draw"]["result"] = json!("Bool");
+    fs::write(dir.join("draw.inki"), serde_json::to_vec(&bad).unwrap()).unwrap();
+    let refused = run();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("digest mismatch"));
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 4);
+}
+
+#[test]
+fn public_plan_checks_transitive_signatures_and_rejects_missing_or_mismatched_owners() {
+    use verified_language::sandbox::composition::Plan;
+    let data = unit(
+        "example.types",
+        "1.1.0",
+        "module Types; record Row{n:u32,} fn row(n:u32)->Row{return Row{n:n};}",
+        &["row", "Row"],
+        json!({}),
+    );
+    let wrap=unit("example.wrap","1.1.0","module Wrap; import \"pkg:t\" as t; record Parcel{r:t.Row,} fn make(n:u32)->Parcel{return Parcel{r:t.row(n)};}",&["make","Parcel"],json!({"t":{"name":"example.types","version":"^1"}}));
+    let read = unit(
+        "example.read",
+        "1.1.0",
+        "module Read; import \"pkg:w\" as w; fn show(p:w.Parcel)->u32{return p.r.n;}",
+        &["show"],
+        json!({"w":{"name":"example.wrap","version":"^1"}}),
+    );
+    let archive = Archive::new(
+        read,
+        BTreeMap::from([
+            ("example.types".into(), data),
+            ("example.wrap".into(), wrap),
+        ]),
+    )
+    .unwrap();
+    let (_, mut apis) = archive.compile(ModuleLimits::default()).unwrap();
+    let bindings = BTreeMap::from([
+        ("make".into(), apis.remove("example.wrap").unwrap()),
+        ("read".into(), apis.remove("example.read").unwrap()),
+    ]);
+    let mut plan: Plan = serde_json::from_value(json!({"format":1,"stages":[
+        {"id":"make","entry":"make","arguments":[{"input":"count"}]},
+        {"id":"read","entry":"show","arguments":[{"from":"make"}]}
+    ],"outputs":["read"]}))
+    .unwrap();
+    assert!(plan
+        .preflight(&bindings, &[])
+        .unwrap_err()
+        .contains("example.types"));
+    let deps = [apis.remove("example.types").unwrap()];
+    let first = plan.preflight(&bindings, &deps).unwrap();
+    assert_eq!(
+        first.stages["make"].result,
+        first.stages["read"].params[0].1
+    );
+    plan.interface_sha256 = Some(first.interface_sha256.clone());
+    plan.stages.reverse();
+    assert_eq!(
+        plan.preflight(&bindings, &deps).unwrap().interface_sha256,
+        first.interface_sha256
+    );
+    plan.outputs.push("make".into());
+    assert!(plan
+        .preflight(&bindings, &deps)
+        .unwrap_err()
+        .contains("pin changed"));
+    plan.interface_sha256 = None;
+    plan.stages[0].entry = "not_public".into();
+    assert!(plan
+        .preflight(&bindings, &deps)
+        .unwrap_err()
+        .contains("private"));
+}
+
+#[test]
 fn published_interfaces_are_independent_locked_and_relocatable() {
     let dir = root("publish");
     let reg = dir.join("registry");

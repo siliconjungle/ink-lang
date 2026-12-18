@@ -5,6 +5,40 @@ use composition::Member;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(super) struct PublicFile {
+    id: Option<String>,
+    bytes: usize,
+}
+
+/// Byte framing preserves all integer fields and duplicate-key diagnostics.
+/// An advisory preview never updates the active session, grants or catalog.
+pub(super) fn preview(plan: Plan, files: Vec<PublicFile>, mut payload: &[u8]) -> Result<Reply> {
+    if files.len() > 160 || payload.len() > 8 << 20 {
+        return Err("web interface preview limit".into());
+    }
+    let (mut bindings, mut deps) = (BTreeMap::new(), Vec::new());
+    for file in files {
+        let (bytes, rest) = payload
+            .split_at_checked(file.bytes)
+            .ok_or("truncated interface data")?;
+        payload = rest;
+        let api = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        if let Some(id) = file.id {
+            if bindings.insert(id, api).is_some() {
+                return Err("duplicate interface binding".into());
+            }
+        } else {
+            deps.push(api);
+        }
+    }
+    if !payload.is_empty() {
+        return Err("trailing interface data".into());
+    }
+    encoded(plan.preflight(&bindings, &deps)?)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Binding {
     id: String,
     bytes: usize,

@@ -62,15 +62,15 @@ fn name(value: &str) -> bool {
 }
 
 impl Plan {
-    fn order(
+    pub(super) fn order<T>(
         &self,
-        members: &BTreeMap<String, Member<'_>>,
-        limits: &Budget,
+        members: &BTreeMap<String, T>,
+        limit: u32,
     ) -> Result<Vec<String>> {
         if self.format != 1
             || self.stages.is_empty()
             || self.stages.len() > 32
-            || self.stages.len() > limits.stages as usize
+            || self.stages.len() > limit as usize
             || self.stages.len() != members.len()
         {
             return Err("invalid composition format, member count or stage limit".into());
@@ -129,7 +129,7 @@ impl Plan {
 }
 
 impl Port {
-    fn checked(ty: Type, apis: &BTreeMap<String, String>) -> Result<Self> {
+    pub(super) fn checked(ty: Type, apis: &BTreeMap<String, String>) -> Result<Self> {
         let mut owners = BTreeMap::new();
         let mut pending = vec![&ty];
         while let Some(t) = pending.pop() {
@@ -190,12 +190,9 @@ fn open(node: Stage, member: Member<'_>) -> Result<(Session, CheckedStage)> {
         .get(&session.report.name)
         .ok_or("missing public interface")?
         .clone();
-    let info = CheckedStage {
+    let interface = StageInterface {
         package: session.report.name.clone(),
-        package_sha256: session.report.package_sha256.clone(),
-        program_sha256: session.report.program_sha256.clone(),
         api_sha256,
-        policy_sha256: digest(&session.policy)?,
         entry: node.entry,
         kind: declaration.kind.clone(),
         requires: declaration.requires.clone(),
@@ -207,17 +204,21 @@ fn open(node: Stage, member: Member<'_>) -> Result<(Session, CheckedStage)> {
             .collect::<Result<_>>()?,
         result: Port::checked(signature.result, &boundary.apis)?,
     };
+    let info = CheckedStage {
+        package_sha256: session.report.package_sha256.clone(),
+        program_sha256: session.report.program_sha256.clone(),
+        policy_sha256: digest(&session.policy)?,
+        interface,
+    };
     Ok((session, info))
 }
 
 impl Composition {
     pub fn link(plan: Plan, members: BTreeMap<String, Member<'_>>, budget: Budget) -> Result<Self> {
-        let order = plan.order(&members, &budget)?;
+        let order = plan.order(&members, budget.stages)?;
         let reservation = budget.reserve(&members)?;
         let mut sessions = BTreeMap::new();
         let mut stages = BTreeMap::<String, CheckedStage>::new();
-        let mut effects = BTreeMap::<String, Access>::new();
-        let mut inputs = BTreeMap::<String, Port>::new();
         let outputs = plan.outputs.into_iter().collect::<BTreeSet<_>>();
         let mut members = members;
         let mut nodes = plan
@@ -229,24 +230,91 @@ impl Composition {
             let node = nodes.remove(id).ok_or("missing stage")?;
             let member = members.remove(id).ok_or("missing host binding")?;
             let (session, stage) = open(node, member).map_err(|e| format!("{id}: {e}"))?;
-            for (arg, (param, expected)) in stage.arguments.iter().zip(&stage.params) {
+            stages.insert(id.clone(), stage);
+            sessions.insert(id.clone(), session);
+        }
+        let contract = Contract::check(&order, &outputs, plan.interface_sha256.as_deref(), |id| {
+            stages.get(id).map(|s| &s.interface)
+        })?;
+        // Policy and guest revisions must be reauthorized, but do not by
+        // themselves alter the identity of an existing state graph.
+        let identity = stages
+            .iter()
+            .map(|(id, s)| {
+                (
+                    id,
+                    &s.package_sha256,
+                    &s.program_sha256,
+                    &s.entry,
+                    &s.arguments,
+                )
+            })
+            .collect::<Vec<_>>();
+        let plan_sha256 = digest(&(1, &order, &identity, &outputs))?;
+        let description = Description {
+            format: 1,
+            plan_sha256,
+            interface_sha256: contract.interface_sha256,
+            guest_sha256: guest_digest(),
+            order,
+            stages,
+            inputs: contract.inputs,
+            outputs,
+            reservation,
+            effects: contract.effects,
+        };
+        Ok(Self {
+            description,
+            members: sessions,
+            ticket: 0,
+            pending: None,
+        })
+    }
+
+    pub fn description(&self) -> &Description {
+        &self.description
+    }
+}
+
+pub(super) struct Contract {
+    pub interface_sha256: String,
+    pub inputs: BTreeMap<String, Port>,
+    pub effects: BTreeMap<String, Access>,
+}
+impl Contract {
+    /// The same edge and identity rules apply to a source-free preview and to
+    /// freshly verified source. Never turn the preview itself into a session.
+    pub(super) fn check<'a>(
+        order: &[String],
+        outputs: &BTreeSet<String>,
+        expected: Option<&str>,
+        lookup: impl Fn(&str) -> Option<&'a StageInterface>,
+    ) -> Result<Self> {
+        let mut inputs = BTreeMap::<String, Port>::new();
+        let mut effects = BTreeMap::<String, Access>::new();
+        let mut bindings = Vec::with_capacity(order.len());
+        for id in order {
+            let stage = lookup(id).ok_or("missing public stage")?;
+            if stage.arguments.len() != stage.params.len() {
+                return Err(format!(
+                    "{id}.{} expects {} arguments",
+                    stage.entry,
+                    stage.params.len()
+                ));
+            }
+            for (arg, (param, want)) in stage.arguments.iter().zip(&stage.params) {
                 let (source, actual) = match arg {
                     Source::From(other) => (
                         other,
-                        &stages
-                            .get(other)
-                            .ok_or("missing checked predecessor")?
-                            .result,
+                        &lookup(other).ok_or("missing checked predecessor")?.result,
                     ),
                     Source::Input(key) => (
                         key,
-                        &*inputs
-                            .entry(key.clone())
-                            .or_insert_with(|| expected.clone()),
+                        &*inputs.entry(key.clone()).or_insert_with(|| want.clone()),
                     ),
                 };
-                if actual != expected {
-                    return Err(format!("{id}.{} parameter {param}: type or public API mismatch from {source}, expected {expected:?}, got {actual:?}",stage.entry));
+                if actual != want {
+                    return Err(format!("{id}.{} parameter {param}: type or public API mismatch from {source}, expected {want:?}, got {actual:?}",stage.entry));
                 }
             }
             for key in &stage.requires.reads {
@@ -270,44 +338,25 @@ impl Composition {
                     .emitters
                     .insert(id.clone());
             }
-            stages.insert(id.clone(), stage);
-            sessions.insert(id.clone(), session);
+            // The API digest already includes signatures, public effects,
+            // private-effect markers and imported API digests. The real
+            // policy and archive pins remain independent host requirements.
+            bindings.push((
+                id,
+                &stage.package,
+                &stage.api_sha256,
+                &stage.entry,
+                &stage.arguments,
+            ));
         }
-        // Policy and guest revisions must be reauthorized, but do not by
-        // themselves alter the identity of an existing state graph.
-        let identity = stages
-            .iter()
-            .map(|(id, s)| {
-                (
-                    id,
-                    &s.package_sha256,
-                    &s.program_sha256,
-                    &s.entry,
-                    &s.arguments,
-                )
-            })
-            .collect::<Vec<_>>();
-        let plan_sha256 = digest(&(1, &order, &identity, &outputs))?;
-        let description = Description {
-            format: 1,
-            plan_sha256,
-            guest_sha256: guest_digest(),
-            order,
-            stages,
-            inputs,
-            outputs,
-            reservation,
-            effects,
-        };
+        let interface_sha256 = digest(&(1, bindings, outputs))?;
+        if expected.is_some_and(|pin| pin != interface_sha256) {
+            return Err("composition interface pin changed, review the plan again".into());
+        }
         Ok(Self {
-            description,
-            members: sessions,
-            ticket: 0,
-            pending: None,
+            interface_sha256,
+            inputs,
+            effects,
         })
-    }
-
-    pub fn description(&self) -> &Description {
-        &self.description
     }
 }

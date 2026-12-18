@@ -97,6 +97,12 @@ require review. This is a structural compatibility check. It makes no claim of
 behavioral equivalence. Linking still checks the source and emits a complete
 checked program. The interface alone cannot authorize executable code.
 
+An editor can also use independently compiled .inki files to
+[check a set of packages together](composition.md#review-a-plan-without-source).
+This checks the public call graph before any implementation is available.
+The reviewed plan carries an optional public contract digest. The sandbox
+recomputes it from the installed archives before execution.
+
 The lock provides reproducibility relative to known pins. An attacker can
 replace both an archive and its included pins. Verify the whole archive against
 a trusted external digest or an authenticated catalog before granting it rights.

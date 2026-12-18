@@ -67,9 +67,7 @@ fn independent(draw: &Package, total: &Package) -> LangResult<Sample> {
         ]),
     })
 }
-fn linked(draw: &Package, total: &Package) -> LangResult<Sample> {
-    let plan: Plan =
-        serde_json::from_str(include_str!("composition/plan.json")).map_err(|e| e.to_string())?;
+fn linked(draw: &Package, total: &Package, plan: Plan) -> LangResult<Sample> {
     let begin = Instant::now();
     let members = BTreeMap::from([
         ("sample".into(), draw.member()),
@@ -115,15 +113,47 @@ fn summarize(xs: &[Sample]) -> Value {
            "call_median_ns":calls[calls.len()/2],"call_p95_ns":calls[(calls.len()*95).div_ceil(100)-1],
            "round_fuel":xs[0].fuel})
 }
+fn preview(draw: &Package, counter: &Package) -> LangResult<(Plan, u128)> {
+    let mut plan: Plan =
+        serde_json::from_str(include_str!("composition/plan.json")).map_err(|e| e.to_string())?;
+    let mut apis = BTreeMap::new();
+    for (stage, pkg) in [("sample", draw), ("total", counter)] {
+        let archive: packages::Archive =
+            serde_json::from_slice(&pkg.bytes).map_err(|e| e.to_string())?;
+        let (_, mut interfaces) = archive.compile(Default::default())?;
+        apis.insert(
+            stage.into(),
+            interfaces
+                .remove(&archive.root.manifest.name)
+                .ok_or("missing public API")?,
+        );
+    }
+    let expected = plan.preflight(&apis, &[])?.interface_sha256;
+    let mut times = Vec::with_capacity(501);
+    for _ in 0..501 {
+        let start = Instant::now();
+        let result = plan.preflight(&apis, &[])?;
+        times.push(start.elapsed().as_nanos());
+        assert_eq!(result.interface_sha256, expected);
+    }
+    times.sort_unstable();
+    plan.interface_sha256 = Some(expected);
+    Ok((plan, times[250]))
+}
+
 fn main() -> LangResult<()> {
     let draw = Package::load("draw")?;
     let counter = Package::load("counter")?;
+    let (plan, preview_ns) = preview(&draw, &counter)?;
     let (mut base, mut checked) = (Vec::new(), Vec::new());
     for n in 0..=8 {
         let (a, b) = if n % 2 == 0 {
-            (independent(&draw, &counter)?, linked(&draw, &counter)?)
+            (
+                independent(&draw, &counter)?,
+                linked(&draw, &counter, plan.clone())?,
+            )
         } else {
-            let b = linked(&draw, &counter)?;
+            let b = linked(&draw, &counter, plan.clone())?;
             (independent(&draw, &counter)?, b)
         };
         assert_eq!(a.rows, b.rows);
@@ -135,7 +165,7 @@ fn main() -> LangResult<()> {
     }
     println!(
         "{}",
-        json!({"identical_rows_events_saves":true,
+        json!({"identical_rows_events_saves":true,"interface_preview_median_ns":preview_ns,
         "independent":summarize(&base),"linked":summarize(&checked)})
     );
     Ok(())

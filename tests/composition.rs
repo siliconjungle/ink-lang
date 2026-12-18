@@ -343,3 +343,78 @@ fn local_mutable_values_are_not_ports_even_inside_public_records() {
         "transferable",
     );
 }
+
+fn api(p: &Package) -> packages::Interface {
+    let a: Archive = serde_json::from_slice(&p.0).unwrap();
+    a.compile(Default::default())
+        .unwrap()
+        .1
+        .remove(&a.root.manifest.name)
+        .unwrap()
+}
+
+#[test]
+fn public_pin_is_independent_of_implementation_but_cannot_grant_or_bypass() {
+    let a = Package::sample("counter");
+    let code = "module Library; fn adjust(x:u32)->u32{return x+1;}";
+    let build = |code: &str| Package::standalone(code, &["adjust"], "adjust");
+    let b = build(code);
+    let mut plan = chain("clamp", "adjust");
+    let report = plan
+        .preflight(
+            &BTreeMap::from([("a".into(), api(&a)), ("b".into(), api(&b))]),
+            &[],
+        )
+        .unwrap();
+    plan.interface_sha256 = Some(report.interface_sha256.clone());
+    let budget = Budget::default();
+    let original = Composition::link(plan.clone(), pair(&a, &b), budget).unwrap();
+    assert_eq!(
+        original.description().interface_sha256,
+        report.interface_sha256
+    );
+    let mut changed = build(&code.replace("x+1", "x+2"));
+    let mut graph = Composition::link(plan.clone(), pair(&a, &changed), budget).unwrap();
+    assert_eq!(
+        graph.description().interface_sha256,
+        report.interface_sha256
+    );
+    assert_ne!(
+        graph.description().plan_sha256,
+        original.description().plan_sha256
+    );
+    assert_eq!(
+        graph
+            .invoke_validated(&inputs(7), |_| Ok(()))
+            .unwrap()
+            .outputs["b"],
+        9
+    );
+    check_error(
+        Composition::resume(
+            plan.clone(),
+            pair(&a, &changed),
+            budget,
+            original.checkpoint(),
+        ),
+        "does not match",
+    );
+    changed.1.package_sha256 = b.1.package_sha256.clone();
+    check_error(
+        Composition::link(plan.clone(), pair(&a, &changed), budget),
+        "host pin",
+    );
+    let mut denied = build(code);
+    denied.1.entries.clear();
+    check_error(
+        Composition::link(plan.clone(), pair(&a, &denied), budget),
+        "denied",
+    );
+    let different = build("module Library; fn adjust(x:u32)->Bool{return x>0;}");
+    check_error(
+        Composition::link(plan.clone(), pair(&a, &different), budget),
+        "pin changed",
+    );
+    plan.stages[1].arguments[0] = Source::Input("other".into());
+    check_error(Composition::link(plan, pair(&a, &b), budget), "pin changed");
+}

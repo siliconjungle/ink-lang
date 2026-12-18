@@ -57,9 +57,14 @@ function fixture() {
   ink('registry','sign',drawArchive,'--key',drawKey,'-o',file('draw-proof'));
   ink('registry','publish',registry,drawArchive,'--signature',file('draw-proof'),...auth);
   const plan='examples/composition/plan.json', inputs='examples/composition/inputs.json';
-  const graphRun=JSON.parse(ink('sandbox','compose',plan,'--bind','sample',drawArchive,
+  ink('package','api',archive,'-o',file('total.inki'));
+  ink('package','api',drawArchive,'-o',file('sample.inki'));
+  const preview=JSON.parse(ink('sandbox','plan',plan,'--api','total',file('total.inki'),
+      '--api','sample',file('sample.inki'),'--pin',file('linked.json')));
+  const graphRun=JSON.parse(ink('sandbox','compose',file('linked.json'),'--bind','sample',drawArchive,
       join(draw,'host-policy.json'),'--bind','total',archive,policy,'--input',inputs,'--state',file('graph.save')));
-  const graph={plan:json(plan),inputs:json(inputs),expected:[...readFileSync(file('graph.save'))],
+  const graph={plan:json(file('linked.json')),inputs:json(inputs),expected:[...readFileSync(file('graph.save'))],
+    preview,sourcePlan:json(plan),apis:['total','sample'].map(id=>({id,api:[...readFileSync(file(id+'.inki'))]})),
     archive:[...readFileSync(drawArchive)],policy:json(join(draw,'host-policy.json')),
     publisher:drawPublisher,native:graphRun};
   const catalog = [...readFileSync(join(registry,'catalog.json'))];
@@ -164,11 +169,18 @@ async function exercise({moduleURL, fixture:f}) {
     gen.close();
     generate.sort((a,b)=>a-b);
     const graph=await launch({trust:f.trust,store});
+    const publicFiles=f.graph.apis.map(({id,api})=>({id,api:Uint8Array.from(api)}));
+    const preflight=await graph.plan(f.graph.sourcePlan,publicFiles);
+    assert(stable(preflight)===stable(f.graph.preview),'interface preview diverged from native');
     const members=[{id:'sample',archive:Uint8Array.from(f.graph.archive),policy:f.graph.policy},
                    {id:'total',archive,policy:f.policy}];
     await graph.refresh();
     await fails(()=>graph.compose(f.graph.plan,members,{budget:{stages:1}}),/number|limit/);
+    const rewired=structuredClone(f.graph.plan);
+    rewired.outputs.push('sample');
+    await fails(()=>graph.compose(rewired,members),/pin changed/);
     const link=await graph.compose(f.graph.plan,members);
+    assert(link.description.interface_sha256===preflight.interface_sha256,'runtime link diverged from reviewed contract');
     assert(link.provenance.sample.release.publisher===f.graph.publisher &&
            link.provenance.total.release.publisher===f.publisher,'composition publisher mismatch');
     assert(link.description.plan_sha256===f.graph.native.plan_sha256,'different link identity');
@@ -240,7 +252,7 @@ async function exercise({moduleURL, fixture:f}) {
     await fails(()=>local.status(),/Closed/);
     return {init_ms:initialized-start, admission_inspection_open_ms:ready-initialized,
       p50_ms:timings[16],p95_ms:timings[30],rounds:timings.length,
-      exact_save:save.length,exact_graph_save:graphSave.length,graph_revoke:true,guest:f.guest,revoked:true,rollback:true,limited:true,
+      exact_save:save.length,exact_graph_save:graphSave.length,interface_preview:true,graph_revoke:true,guest:f.guest,revoked:true,rollback:true,limited:true,
       generator_cells:generate.length,generator_p50_ms:generate[6],preserved_authored_cell:true,
       checkpoints:browser?'indexeddb':'memory'};
   } finally {

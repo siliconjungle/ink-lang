@@ -27,6 +27,10 @@ enum Command {
     Open {
         policy: Policy,
     },
+    Plan {
+        plan: Plan,
+        interfaces: Vec<graph::PublicFile>,
+    },
     Compose {
         plan: Plan,
         bindings: Vec<graph::Binding>,
@@ -217,6 +221,7 @@ impl Host {
                 self.session = Some(session);
                 Ok(reply)
             }
+            Command::Plan { plan, interfaces } => graph::preview(plan, interfaces, payload),
             Command::Compose {
                 plan,
                 bindings,

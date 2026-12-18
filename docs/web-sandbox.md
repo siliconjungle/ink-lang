@@ -98,6 +98,22 @@ host has a pinned policy. `open` always checks the package and grants. Use
 
 ## Linked packages
 
+Check a proposed composition before installing code using the same
+[public interface files](composition.md#review-a-plan-without-source) as the CLI.
+
+~~~js
+const preview = await worker.plan(plan, [
+  {id: "sample", api: drawInterfaceBytes},
+  {id: "total", api: counterInterfaceBytes},
+], dependencyInterfaces)
+const reviewedPlan = {...plan, interface_sha256: preview.interface_sha256}
+~~~
+
+Supply each .inki as bytes. The optional third argument is an array of
+imported interface bytes. The worker accepts up to 8 MiB total. Previews
+have no authority, do not access a package session and do not require a
+catalog refresh. Pass the reviewed plan to `compose` to require a match.
+
 Call `compose(plan, members, {budget, save})` in place of `open`.
 Supply each member as `{id, archive, policy}`. Both options are optional.
 All members use the worker's current catalog and the same pinned guest.
@@ -105,7 +121,7 @@ Each gets an isolated instance, its own permissions and a private outbox.
 
 ~~~js
 await worker.refresh(catalogBytes)
-const linked = await worker.compose(plan, [
+const linked = await worker.compose(reviewedPlan, [
   {id: "sample", archive: drawBytes, policy: drawPolicy},
   {id: "total", archive: counterBytes, policy: counterPolicy},
 ], {save: previousSave})

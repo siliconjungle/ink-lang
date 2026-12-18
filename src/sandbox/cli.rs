@@ -111,6 +111,9 @@ pub fn command(args: &[String]) -> Result<()> {
     if op == "compose" {
         return compose::command(&args[1..], access);
     }
+    if op == "plan" && access.is_empty() {
+        return compose::plan(&args[1..]);
+    }
     if op == "status" && args.len() == 1 && access.is_empty() {
         return print(
             serde_json::json!({"available":available(),"guest_sha256":available().then(guest_digest),"limits":Limits::default()}),

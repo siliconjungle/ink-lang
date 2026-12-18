@@ -6,6 +6,55 @@ use composition::{Budget, Composition, Member, Plan};
 const USAGE: &str = "ink sandbox compose PLAN --bind ID ARCHIVE POLICY ... [--budget LIMITS] [--input JSON [--state SAVE]] [--trust FILE --cache DIR (--source URL_OR_DIR | --offline)]";
 const SAVE_LIMIT: usize = 96 << 20;
 
+pub(super) fn plan(args: &[String]) -> Result<()> {
+    const HELP:&str="ink sandbox plan PLAN --api ID FILE.inki ... [--dependency FILE.inki ...] [--pin NEW_PLAN]";
+    let (path, mut flags) = args.split_first().ok_or(HELP)?;
+    let mut plan: Plan = load(path, 1 << 20)?;
+    let (mut bindings, mut deps, mut pin) = (BTreeMap::new(), Vec::new(), None);
+    let mut remaining = 32 << 20;
+    let mut api = |path: &str| -> Result<crate::packages::Interface> {
+        let bytes = read(path, remaining.min(16 << 20))?;
+        remaining -= bytes.len();
+        serde_json::from_slice(&bytes).map_err(|e| format!("{path}: {e}"))
+    };
+    while !flags.is_empty() {
+        match flags {
+            [op, id, path, rest @ ..] if op == "--api" && bindings.len() < 32 => {
+                if bindings.insert(id.clone(), api(path)?).is_some() {
+                    return Err("duplicate interface binding".into());
+                }
+                flags = rest;
+            }
+            [op, path, rest @ ..] if op == "--dependency" && deps.len() < 128 => {
+                deps.push(api(path)?);
+                flags = rest;
+            }
+            [op, path, rest @ ..] if op == "--pin" && pin.is_none() => {
+                pin = Some(path);
+                flags = rest;
+            }
+            _ => return Err(HELP.into()),
+        }
+    }
+    let report = plan.preflight(&bindings, &deps)?;
+    if let Some(path) = pin {
+        plan.interface_sha256 = Some(report.interface_sha256.clone());
+        let mut bytes = serde_json::to_vec_pretty(&plan).map_err(|e| e.to_string())?;
+        bytes.push(b'\n');
+        if bytes.len() > 1 << 20 {
+            bytes = serde_json::to_vec(&plan).map_err(|e| e.to_string())?;
+            if bytes.len() > 1 << 20 {
+                return Err("pinned plan exceeds host limit".into());
+            }
+        }
+        let mut f = fs::File::create_new(path).map_err(|e| format!("{path}: {e}"))?;
+        f.write_all(&bytes)
+            .and_then(|_| f.sync_all())
+            .map_err(|e| e.to_string())?;
+    }
+    print(report)
+}
+
 #[derive(Deserialize)]
 struct Inputs(#[serde(deserialize_with = "crate::packages::unique")] BTreeMap<String, Value>);
 

@@ -186,6 +186,7 @@ pub fn package(path: &Path, query: &str) -> LangResult<Value> {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
         let api: crate::packages::Interface =
             serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        api.validate_metadata()?;
         BTreeMap::from([(api.name.clone(), api)])
     } else {
         crate::packages::open(path, None)?

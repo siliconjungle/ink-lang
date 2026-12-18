@@ -31,6 +31,13 @@ function encode(value) {
   });
 }
 
+function concatenate(parts, length) {
+  const payload = new Uint8Array(length);
+  let offset = 0;
+  for (const part of parts) { payload.set(part,offset); offset += part.length; }
+  return payload;
+}
+
 async function workerClient(timeout) {
   const BrowserWorker = globalThis.Worker;
   const Worker = BrowserWorker ?? (await import('node:worker_threads')).Worker;
@@ -154,6 +161,26 @@ export async function createSandbox({local = false, trust = null, store, timeout
     // The approved result comes from Rust, even if a UI modified the preview.
     return transport.send({op:'accept', ticket});
   }
+  function preview(plan, bindings, dependencies=[]) {
+    if (!Array.isArray(bindings) || bindings.length > 32 ||
+        !Array.isArray(dependencies) || dependencies.length > 128) {
+      throw Error('Invalid public interface set');
+    }
+    const parts=[];
+    let length=0;
+    const frame=(api,id)=>{
+      const part=copyBytes(api,8*mib-length);
+      parts.push(part);
+      length+=part.length;
+      return {id,bytes:part.length};
+    };
+    const interfaces=bindings.map(({api,id})=>{
+      if (typeof id!=='string') throw Error('Expected a public stage ID');
+      return frame(api,id);
+    });
+    for (const api of dependencies) interfaces.push(frame(api));
+    return transport.send({op:'plan',plan,interfaces},concatenate(parts,length));
+  }
   async function compose(plan, members, {budget,save}={}) {
     if (!Array.isArray(members) || !members.length || members.length > 4) {
       throw Error('Expected one to four web composition members');
@@ -169,10 +196,7 @@ export async function createSandbox({local = false, trust = null, store, timeout
       length += part.length;
       return {id, bytes:part.length, policy};
     });
-    const payload = new Uint8Array(length);
-    let offset = 0;
-    for (const part of parts) { payload.set(part,offset); offset += part.length; }
-    return transport.send({op:'compose', plan, bindings, budget}, payload, save);
+    return transport.send({op:'compose', plan, bindings, budget}, concatenate(parts,length), save);
   }
   const call = (command, payload, aux) => exclusive(async () => {
     await admission();
@@ -189,6 +213,7 @@ export async function createSandbox({local = false, trust = null, store, timeout
     inspect: (bytes, limits) => call({op:'inspect', limits}, bytes),
     open: (bytes, policy, save) => call({op:'open', policy}, bytes, save),
     invoke: (entry, args, validate) => exclusive(() => review({op:'propose', entry, arguments:args},validate)),
+    plan: (plan, bindings, dependencies) => exclusive(() => preview(plan,bindings,dependencies)),
     compose: (plan, members, options) => exclusive(() => compose(plan, members, options)),
     step: (inputs, validate) => exclusive(() => review({op:'step', inputs},validate)),
     pending: member => call({op:'pending',member}),

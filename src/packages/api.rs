@@ -44,6 +44,62 @@ pub struct Interface {
     pub imports: BTreeMap<String, String>,
 }
 
+impl Interface {
+    /// Structural checks for authoring tools. This digest is self-reported.
+    /// Neither it nor the version field authenticates an implementation.
+    pub fn validate_metadata(&self) -> LangResult<()> {
+        let hex = |s: &str| {
+            s.len() == 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        };
+        if self.format != FORMAT
+            || !valid_name(&self.name)
+            || !self.version.build.is_empty()
+            || !hex(&self.source_sha256)
+            || self.exports.len() > ink_core::core::MAX_DECLARATIONS
+            || self.imports.len() > MAX_PACKAGES
+            || self
+                .imports
+                .iter()
+                .any(|(n, h)| !valid_name(n) || n == &self.name || !hex(h))
+            || digest(&(FORMAT, &self.name, &self.exports, &self.imports))? != self.api_sha256
+        {
+            return Err("interface format or digest mismatch".into());
+        }
+        let mut ids = BTreeSet::new();
+        for (name, s) in &self.exports {
+            let key = s
+                .schema
+                .as_ref()
+                .and_then(|schema| schema.key.as_ref())
+                .unwrap_or(name);
+            let nominal = matches!(s.kind.as_str(), "enum" | "id" | "record");
+            let callable = matches!(s.kind.as_str(), "fn" | "change" | "query");
+            if !ident(name)
+                || !ident(key)
+                || !ids.insert(&s.id)
+                || s.id != format!("ink:{}/v{}/{}", self.name, self.version.major, key)
+                || (!nominal && !callable && !matches!(s.kind.as_str(), "state" | "keep" | "event"))
+                || (s.result.is_some() == nominal)
+                || (!callable && !s.params.is_empty())
+                || (s.kind != "record" && !s.fields.is_empty())
+                || (s.kind != "enum" && !s.variants.is_empty())
+                || s.schema.as_ref().is_some_and(|schema| {
+                    schema.version == 0
+                        || !ident(&schema.role)
+                        || !(nominal || matches!(s.kind.as_str(), "state" | "event"))
+                })
+                || (s.kind != "change" && (!s.writes.is_empty() || !s.emits.is_empty()))
+                || (!matches!(s.kind.as_str(), "query" | "change") && !s.reads.is_empty())
+            {
+                return Err(format!("invalid interface export {}.{name}", self.name));
+            }
+        }
+        Ok(())
+    }
+}
+
 fn public_type(t: &mut Type, names: &BTreeMap<String, String>) -> LangResult<()> {
     match t {
         Type::Named(n) => {
@@ -224,12 +280,8 @@ pub struct Compatibility {
     pub added: Vec<String>,
 }
 pub fn compare(old: &Interface, new: &Interface) -> LangResult<Compatibility> {
-    for i in [old, new] {
-        if i.format != FORMAT || digest(&(FORMAT, &i.name, &i.exports, &i.imports))? != i.api_sha256
-        {
-            return Err("interface format or digest mismatch".into());
-        }
-    }
+    old.validate_metadata()?;
+    new.validate_metadata()?;
     let mut breaking = Vec::new();
     if old.name != new.name {
         breaking.push("package name changed".into());
