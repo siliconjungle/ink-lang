@@ -108,6 +108,21 @@ impl Catalog {
         Ok(())
     }
     pub fn preflight(&self, doc: &Document, destination: &Admission) -> LangResult<Plan> {
+        self.plan_with(doc, destination, |edge| match self.migrations.get(edge) {
+            Some(Migration::Ink { session, .. }) if session.disabled() => {
+                Err("disabled migration session".into())
+            }
+            Some(_) => Ok(()),
+            None => Err(format!("missing migration {} v{}", edge.0, edge.1)),
+        })
+    }
+
+    pub(super) fn plan_with(
+        &self,
+        doc: &Document,
+        destination: &Admission,
+        available: impl Fn(&(String, u32)) -> LangResult<()>,
+    ) -> LangResult<Plan> {
         doc.encode()?;
         let mut plan = Plan {
             decisions: BTreeMap::new(),
@@ -152,13 +167,7 @@ impl Catalog {
                     return Err("migration chain limit".into());
                 }
                 for version in item.schema..target {
-                    let m = self
-                        .migrations
-                        .get(&(id.clone(), version))
-                        .ok_or_else(|| format!("missing migration {id} v{version}"))?;
-                    if matches!(m,Migration::Ink{session,..} if session.disabled()) {
-                        return Err("disabled migration session".into());
-                    }
+                    available(&(id.clone(), version))?;
                 }
                 Ok(Decision::Upgrade {
                     from: item.schema,
@@ -187,44 +196,71 @@ impl Catalog {
         destination: &Admission,
     ) -> LangResult<(Document, Plan)> {
         let plan = self.preflight(original, destination)?;
-        if !plan.compatible() {
-            return Err(plan.blocked.join(", "));
-        }
-        let mut staged = original.clone();
-        let mut size = original.encode()?.len();
-        for (key, decision) in &plan.decisions {
-            let Decision::Upgrade { from, to } = decision else {
-                continue;
-            };
-            let item = staged.entries.get_mut(key).ok_or("lost staged item")?;
-            let id = item.type_id.clone();
-            for version in *from..*to {
-                let edge = (id.clone(), version);
-                let before = &self.definitions[&edge];
-                let after = &self.definitions[&(id.clone(), version + 1)];
-                let mut payload = before.decode(item)?;
-                match self.migrations.get_mut(&edge).ok_or("lost migration")? {
-                    Migration::AddFields => {
-                        let obj = payload.as_object_mut().ok_or("expected record")?;
-                        obj.extend(defaults(before, after)?);
-                    }
-                    Migration::Ink { session, entry } => {
-                        payload = session.invoke(entry, &Value::Array(vec![payload]))?.result;
-                    }
+        let next = stage(
+            &self.definitions,
+            original,
+            &plan,
+            |edge, before, after, data| match self
+                .migrations
+                .get_mut(edge)
+                .ok_or("lost migration")?
+            {
+                Migration::AddFields => add_fields(before, after, data),
+                Migration::Ink { session, entry } => {
+                    Ok(session.invoke(entry, &Value::Array(vec![data]))?.result)
                 }
-                let mut next = after.encode(payload)?;
-                size = size
-                    .checked_sub(item.data.len())
-                    .and_then(|n| n.checked_add(next.data.len()))
-                    .ok_or("upgrade length overflow")?;
-                if size > MAX_DOCUMENT {
-                    return Err("upgraded document too large".into());
-                }
-                next.links = std::mem::take(&mut item.links);
-                *item = next;
-            }
-        }
-        staged.encode()?;
-        Ok((staged, plan))
+            },
+        )?;
+        Ok((next, plan))
     }
+}
+
+pub(super) fn add_fields(
+    before: &Definition,
+    after: &Definition,
+    mut data: Value,
+) -> LangResult<Value> {
+    let obj = data.as_object_mut().ok_or("expected record")?;
+    obj.extend(defaults(before, after)?);
+    Ok(data)
+}
+
+// Both the embedded and supervised paths must preserve opaque values, IDs
+// and links, and check each intermediate record against the host schema.
+pub(super) fn stage(
+    definitions: &BTreeMap<(String, u32), Definition>,
+    original: &Document,
+    plan: &Plan,
+    mut apply: impl FnMut(&(String, u32), &Definition, &Definition, Value) -> LangResult<Value>,
+) -> LangResult<Document> {
+    if !plan.compatible() {
+        return Err(plan.blocked.join(", "));
+    }
+    let mut staged = original.clone();
+    let mut size = original.encode()?.len();
+    for (key, decision) in &plan.decisions {
+        let Decision::Upgrade { from, to } = decision else {
+            continue;
+        };
+        let item = staged.entries.get_mut(key).ok_or("lost staged item")?;
+        let id = item.type_id.clone();
+        for version in *from..*to {
+            let edge = (id.clone(), version);
+            let before = &definitions[&edge];
+            let after = &definitions[&(id.clone(), version + 1)];
+            let payload = apply(&edge, before, after, before.decode(item)?)?;
+            let mut next = after.encode(payload)?;
+            size = size
+                .checked_sub(item.data.len())
+                .and_then(|n| n.checked_add(next.data.len()))
+                .ok_or("upgrade length overflow")?;
+            if size > MAX_DOCUMENT {
+                return Err("upgraded document too large".into());
+            }
+            next.links = std::mem::take(&mut item.links);
+            *item = next;
+        }
+    }
+    staged.encode()?;
+    Ok(staged)
 }

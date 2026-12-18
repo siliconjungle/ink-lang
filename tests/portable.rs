@@ -157,7 +157,15 @@ fn durable_upgrades_rollback_recovery_and_stale_writers() {
     let repaired = store.commit(&fallback, &fallback.document).unwrap();
     assert!(!store.open().unwrap().recovered);
     assert_eq!(store.open().unwrap().document, repaired.document);
+    // Identical bytes from the fallback copy still change the decision to
+    // repair a save. An earlier no-op review cannot authorize that repair.
+    fs::copy(&path, dir.join("data.previous")).unwrap();
     fs::write(&path, b"x").unwrap();
+    let same = store.open().unwrap();
+    assert!(same.recovered);
+    assert_eq!(same.document, repaired.document);
+    assert!(store.commit(&repaired, &repaired.document).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"x");
     fs::write(dir.join("data.previous"), b"y").unwrap();
     assert!(store.open().is_err());
 }
@@ -227,3 +235,19 @@ fn an_ink_migration_is_pure_metered_and_rechecked_against_the_destination() {
     assert!(wrong.upgrade(&doc, &destination()).is_err());
     assert_eq!(doc.encode().unwrap(), before);
 }
+
+#[cfg(all(
+    ink_bundled_guest,
+    any(
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64"),
+            target_endian = "little",
+            target_pointer_width = "64"
+        ),
+        target_os = "macos",
+        windows
+    )
+))]
+#[path = "support/portable_workers.rs"]
+mod workers;

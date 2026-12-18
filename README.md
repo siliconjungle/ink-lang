@@ -148,6 +148,9 @@ for the source and executable limits of this build. See [sandboxing](docs/sandbo
 for metered execution, the [worker SDK](docs/web-sandbox.md) for browsers
 and Node, the [supervised worker](docs/desktop-sandbox.md) for desktop
 processes and [portable data](docs/portable-data.md) for schema upgrades.
+[Signed transfers](docs/portable-data.md#transfer-signed-records) let the
+destination install selected records directly or use separately authorized
+Ink functions to migrate them before accepting the save.
 [Package composition](docs/composition.md) checks the types and grants for
 an entire plan, keeps each package in its own sandbox and commits the
 proposed state and events together.

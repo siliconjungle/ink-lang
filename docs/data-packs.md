@@ -82,6 +82,10 @@ candidate, then merge with `Document::combine` or stage one transaction.
 A rejected set must leave the previous state intact. Retain provenance
 separately when a later launch must recheck authorization.
 
+For a native save, use a [signed selection](portable-data.md#transfer-signed-records)
+to install a closed subset or convert its records with a separately pinned
+package. The destination can veto the full candidate before publication.
+
 ## Native Rust
 
 ```rust

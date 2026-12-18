@@ -15,6 +15,20 @@ pub struct Opened {
     pub recovered: bool,
     revision_token: Option<[u8; 32]>,
 }
+impl Opened {
+    /// Show the exact next revision to the host, including when recovering
+    /// an undamaged previous document. An unchanged healthy save is a no-op.
+    pub(super) fn propose(&self, mut candidate: Document) -> LangResult<Document> {
+        if self.recovered || candidate != self.document {
+            candidate.revision = self
+                .document
+                .revision
+                .checked_add(1)
+                .ok_or("save revision exhausted")?;
+        }
+        Ok(candidate)
+    }
+}
 #[derive(Clone, Debug)]
 pub struct Store {
     path: PathBuf,
@@ -115,10 +129,27 @@ impl Store {
         self.current()
     }
     pub fn commit(&self, expected: &Opened, candidate: &Document) -> LangResult<Opened> {
+        self.commit_guarded(expected, candidate, false, || Ok(()))
+    }
+    /// Acquire a cooperating authority guard only after checking for stale
+    /// saves. Keep both locks until the accepted revision has been published.
+    pub(super) fn commit_guarded<G>(
+        &self,
+        expected: &Opened,
+        candidate: &Document,
+        skip_unchanged: bool,
+        authorize: impl FnOnce() -> LangResult<G>,
+    ) -> LangResult<Opened> {
         let _guard = self.guard()?;
         let current = self.current()?;
-        if current.revision_token != expected.revision_token {
+        if current.revision_token != expected.revision_token
+            || current.recovered != expected.recovered
+        {
             return Err("stale portable save revision".into());
+        }
+        if skip_unchanged && !current.recovered && *candidate == current.document {
+            let _admission = authorize()?;
+            return Ok(current);
         }
         let mut next = candidate.clone();
         next.revision = current
@@ -128,6 +159,7 @@ impl Store {
             .ok_or("save revision exhausted")?;
         let bytes = next.encode()?;
         Document::decode(&bytes)?;
+        let _admission = authorize()?;
         if current.revision_token.is_some() && !current.recovered {
             replace(&self.previous, &current.document.encode()?)?;
         }

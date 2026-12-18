@@ -15,6 +15,12 @@ use std::collections::{BTreeMap, BTreeSet};
 mod document;
 pub use document::{Document, Record};
 #[cfg(not(target_arch = "wasm32"))]
+pub mod isolated;
+#[cfg(not(target_arch = "wasm32"))]
+mod selection;
+#[cfg(not(target_arch = "wasm32"))]
+pub use selection::SignedSelection;
+#[cfg(not(target_arch = "wasm32"))]
 mod store;
 #[cfg(not(target_arch = "wasm32"))]
 pub use store::{Opened, Store};

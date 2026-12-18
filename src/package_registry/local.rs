@@ -418,6 +418,17 @@ pub(crate) struct AdmissionWindow {
     checkpoint_hash: String,
 }
 impl AdmissionWindow {
+    /// Keep a concurrent refresh or rotation from overtaking a local commit.
+    /// This lock is non-blocking. Never hold it across application callbacks.
+    pub(crate) fn lock_checkpoints(&self, other: Option<&Self>) -> LangResult<(File, Option<File>)> {
+        let first = lock(&self.cache.0)?;
+        let second = other
+            .filter(|w| w.cache.0 != self.cache.0)
+            .map(|w| lock(&w.cache.0))
+            .transpose()?;
+        Ok((first, second))
+    }
+
     fn ensure_fresh(&self, now: u64) -> LangResult<()> {
         self.check_clock(now)?;
         let current = read(&self.cache.0.join("checkpoint.json"), MAX_CATALOG)?;
