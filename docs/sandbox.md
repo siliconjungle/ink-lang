@@ -9,8 +9,9 @@ commands, the filesystem loader and generated native code remain trusted paths.
 
 For browsers and Node, use the [worker SDK](web-sandbox.md). It runs the
 same compiler guest, policy checks and signed catalog verifier.
-Desktop hosts can add a [supervised process](desktop-sandbox.md) to cap
-elapsed time, exchanges and traffic and recover after child failure.
+Desktop hosts can use a [restricted pool](desktop-sandbox.md#restricted-worker-pool)
+to require OS restrictions, cap workers, memory reservations, elapsed time,
+exchanges and traffic per user and across users, and recover after child failure.
 Use [package composition](composition.md) for a typed plan involving
 multiple independently authorized sandboxes and one host decision.
 

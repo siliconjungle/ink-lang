@@ -15,8 +15,11 @@ use std::{collections::BTreeMap, marker::PhantomData, path::Path};
 #[path = "../../sandbox/web/bridge.rs"]
 mod bridge;
 mod channel;
+mod isolation;
+mod pool;
 mod wire;
 pub use channel::ProcessLimits;
+pub use pool::{Quota, WorkerPool};
 
 /// Bind a worker to a single trust mode for its lifetime.
 pub enum Mode<'a> {
@@ -61,15 +64,26 @@ pub struct Worker {
 }
 impl Worker {
     /// Start a trusted executable with a cleared environment, private pipes,
-    /// and a first, budgeted configuration exchange. No shell is involved.
+    /// and a first, budgeted configuration exchange. This supervises the
+    /// process without reducing its OS privileges. Use [WorkerPool::spawn]
+    /// to require native restrictions and shared quotas.
     pub fn spawn(ink: &Path, mode: Mode<'_>, limits: ProcessLimits) -> Result<Self> {
+        Self::launch(ink, mode, limits, None)
+    }
+
+    fn launch(
+        ink: &Path,
+        mode: Mode<'_>,
+        limits: ProcessLimits,
+        lease: Option<pool::Lease>,
+    ) -> Result<Self> {
         let trust = match mode {
             Mode::Local => None,
             Mode::Registry(trust) => Some(trust),
         };
         let local = trust.is_none();
         let mut worker = Self {
-            channel: channel::Channel::start(ink, limits)?,
+            channel: channel::Channel::start(ink, limits, lease)?,
             local,
             ready: local,
             guest: String::new(),
@@ -91,6 +105,10 @@ impl Worker {
     }
     pub fn guest_sha256(&self) -> &str {
         &self.guest
+    }
+    /// Device policy selected by the trusted launcher, if any.
+    pub fn isolation(&self) -> Option<&'static str> {
+        self.channel.isolation()
     }
     pub fn closed(&self) -> bool {
         self.channel.closed()
@@ -330,6 +348,12 @@ impl<'a, T, R> Review<'a, T, R> {
     pub fn reject(mut self) -> Result<()> {
         self.discard()
     }
+    /// Terminate this child without sending a decision. Recover the last
+    /// independently confirmed checkpoint in a freshly authorized process.
+    pub fn abort(mut self) {
+        self.ticket.take();
+        self.worker.close();
+    }
     pub fn accept(mut self) -> Result<R>
     where
         R: DeserializeOwned,
@@ -357,11 +381,22 @@ impl<T, R> Drop for Review<'_, T, R> {
     }
 }
 
-pub(super) fn serve() -> Result<()> {
+pub(super) fn serve(memory: Option<u64>) -> Result<()> {
     use std::{
         io,
         time::{SystemTime, UNIX_EPOCH},
     };
+    if let Some(memory) = memory {
+        // Install the native policy before reading even a frame header.
+        // The launcher requires this exact banner before sending the first command.
+        isolation::enter(memory)?;
+        wire::write_reply(
+            &mut io::stdout().lock(),
+            wire::JSON,
+            isolation::PROFILE.as_bytes(),
+        )
+        .map_err(|e| e.to_string())?;
+    }
     let mut host = bridge::Host::default();
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();

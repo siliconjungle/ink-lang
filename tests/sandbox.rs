@@ -436,3 +436,110 @@ fn asynchronous_review_holds_the_last_save_and_binds_each_decision() {
         json!({"value":6})
     );
 }
+
+#[test]
+fn shared_worker_quota_refuses_spent_launches_even_after_setup_failure() {
+    use sandbox::process::{Mode, ProcessLimits, Quota, WorkerPool};
+    let q = Quota {
+        workers: 1,
+        starts: 2,
+        ..Quota::default()
+    };
+    let pool = WorkerPool::new(q, Quota { starts: 1, ..q }).unwrap();
+    let fail = |user| {
+        pool.spawn(
+            user,
+            Path::new("relative-path"),
+            Mode::Local,
+            ProcessLimits::default(),
+            32 << 20,
+        )
+        .err()
+        .unwrap()
+    };
+    assert!(fail(101).contains("absolute"));
+    assert!(fail(101).contains("quota"));
+    assert_eq!(pool.remaining(101).unwrap().0, Quota { starts: 1, ..q });
+    assert!(fail(202).contains("absolute"));
+    assert!(fail(303).contains("quota"));
+}
+
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        target_endian = "little",
+        target_pointer_width = "64"
+    ),
+    target_os = "macos",
+    windows
+))]
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "run on the host outside nested sandboxes with an accessible installed executable"
+)]
+fn isolated_pool_enforces_concurrent_and_lifetime_caps_and_replays() {
+    use sandbox::process::{Mode, ProcessLimits, Quota, WorkerPool};
+    let memory = 512 << 20;
+    let total = Quota {
+        workers: 3,
+        starts: 6,
+        memory_bytes: 2 * memory,
+        ..Quota::default()
+    };
+    let user = Quota {
+        workers: 1,
+        exchanges: 7,
+        ..total
+    };
+    let pool = WorkerPool::new(total, user).unwrap();
+    let exe = Path::new(env!("CARGO_BIN_EXE_ink"));
+    let start = |id| pool.spawn(id, exe, Mode::Local, ProcessLimits::default(), memory);
+    let mut one = start(7).unwrap();
+    assert!(one.isolation().is_some());
+    assert_eq!(one.guest_sha256(), sandbox::guest_digest());
+    assert!(start(7).is_err());
+    let mut two = start(8).unwrap();
+    assert!(start(9).is_err());
+    let bytes = archive();
+    let policy = policy();
+    one.open(&bytes, &policy, None).unwrap();
+    two.open(&bytes, &policy, None).unwrap();
+    let accepted = one.propose("add", &json!([13])).unwrap().accept().unwrap();
+    assert_eq!(accepted.result, json!({"value":13}));
+    let checkpoint = one.save().unwrap();
+    let (all, mine) = pool.remaining(7).unwrap();
+    assert_eq!(all.workers, 1);
+    assert_eq!(all.memory_bytes, 0);
+    assert_eq!(mine.exchanges, 2);
+    assert_eq!(mine.traffic_bytes, one.remaining().traffic_bytes);
+    assert_eq!(mine.active_time, one.remaining().active_time);
+    one.close();
+    assert_eq!(pool.remaining(7).unwrap().1.exchanges, 2);
+    let mut replacement = start(7).unwrap();
+    assert_eq!(
+        replacement
+            .open(&bytes, &policy, Some(&checkpoint))
+            .unwrap()
+            .version,
+        Some(1)
+    );
+    assert!(replacement.save().unwrap_err().contains("shared worker"));
+    assert!(replacement.closed());
+    assert!(start(7).is_err());
+    assert!(two.propose("add", &json!(["bad"])).is_err());
+    assert_eq!(
+        two.propose("add", &json!([13])).unwrap().accept().unwrap(),
+        accepted
+    );
+    assert_eq!(two.save().unwrap(), checkpoint);
+    two.close();
+    let (available, _) = pool.remaining(9).unwrap();
+    assert_eq!(available.memory_bytes, total.memory_bytes);
+    assert_eq!(available.starts, 3);
+    assert!(pool
+        .spawn(9, exe, Mode::Local, ProcessLimits::default(), 1)
+        .is_err());
+    assert_eq!(pool.remaining(9).unwrap().0.workers, total.workers);
+}

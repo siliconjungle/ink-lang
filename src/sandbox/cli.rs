@@ -97,7 +97,35 @@ fn print(v: impl Serialize) -> Result<()> {
 }
 pub fn command(args: &[String]) -> Result<()> {
     if args == ["worker", "--stdio"] {
-        return process::serve();
+        return process::serve(None);
+    }
+    if let [op, pipe, flag, bytes] = args {
+        if op == "worker" && pipe == "--stdio" && flag == "--isolated" {
+            return process::serve(Some(bytes.parse().map_err(|_| "invalid worker memory")?));
+        }
+    }
+    if args.first().is_some_and(|op| op == "doctor") {
+        use process::{Mode, ProcessLimits, Quota, WorkerPool};
+        let memory = match &args[1..] {
+            [] => 512,
+            [flag, n] if flag == "--memory-mib" => n.parse::<u64>().map_err(|_| "expected MiB")?,
+            _ => return Err("ink sandbox doctor [--memory-mib N]".into()),
+        }
+        .checked_mul(1 << 20)
+        .ok_or("invalid memory ceiling")?;
+        let quota = Quota {
+            workers: 1,
+            starts: 1,
+            memory_bytes: memory,
+            ..Quota::default()
+        };
+        let pool = WorkerPool::new(quota, quota)?;
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let worker = pool.spawn(0, &exe, Mode::Local, ProcessLimits::default(), memory)?;
+        return print(
+            serde_json::json!({"profile":worker.isolation(),"memory_bytes":memory,
+            "guest_sha256":worker.guest_sha256(),"isolated":true}),
+        );
     }
     let first = args
         .iter()

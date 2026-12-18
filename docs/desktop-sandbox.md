@@ -7,6 +7,70 @@ catalog code as the [web worker](web-sandbox.md). Keep one worker alive
 across calls. A stopped child cannot publish another proposal. Its last
 durable checkpoint belongs to the embedding application.
 
+## Restricted worker pool
+
+For untrusted desktop content, launch through `WorkerPool::spawn`. First run
+`ink sandbox doctor` with the installed binary under the actual deployment
+account. This command starts a disposable worker with a 512 MiB reservation.
+Use `--memory-mib N` for a different size. A failed policy, mismatched worker
+or unavailable OS mechanism stops startup. Never retry such a failure by
+silently calling the less restrictive `Worker::spawn`.
+
+~~~no_run
+use verified_language::sandbox::process::{Mode, ProcessLimits, Quota, WorkerPool};
+use std::path::Path;
+use verified_language::package_registry::Trust;
+
+fn launch(installed: &Path, trust: &Trust) -> Result<(), String> {
+    let host = Quota { workers: 4, memory_bytes: 2 << 30, ..Quota::default() };
+    let user = Quota { workers: 2, memory_bytes: 1 << 30,
+        starts: 32, exchanges: 200_000, ..host };
+    let pool = WorkerPool::new(host, user)?;
+    // One authenticated user selected by the embedding host.
+    let alice = 7;
+    let mut worker = pool.spawn(alice, installed, Mode::Registry(trust),
+        ProcessLimits::default(), 512 << 20)?;
+    assert!(worker.isolation().is_some());
+    // Refresh with signed bytes and the last durable head before opening.
+    worker.close();
+    let (_, remaining) = pool.remaining(alice)?;
+    assert_eq!(remaining.starts, 31);
+    Ok(())
+}
+~~~
+
+Keep one pool for an entire accounting window. Clones share counters. The
+host binds principals to authenticated identities, including all their
+packages. A replacement consumes another start and keeps all previous
+charges. Slots and reserved memory return after closure. Attempts that
+reach process setup consume a start even if the OS rejects the executable.
+The global start limit also bounds the number of stored principal IDs.
+
+The pool reserves the active time window and maximum reply bytes under
+one lock before sending a request. Other users cannot spend the same
+capacity concurrently. A completed reply returns unused time and bytes,
+including for guest errors. A failed transport forfeits the reservation.
+The limits include setup frames and reviews. Host code outside the exchange
+and idle review time do not consume active time. A scheduling failure can
+retire a worker even if capacity may later return. Use `Review::abort` to
+retire during a pending review and restore from durable state. Quotas
+are local to this pool. Persist service-level limits separately when hosts
+restart or share users across processes or machines.
+
+| Deployment | Native restrictions | Memory accounting |
+| --- | --- | --- |
+| Linux x86-64 and AArch64, little-endian | Close nonstandard descriptors, disable core dumps and privilege gains, install an architecture-checked [seccomp filter](https://docs.kernel.org/userspace-api/seccomp_filter.html) for the non-JIT interpreter. File opens, network and process creation are denied. Requires `close_range`, procfs and filter synchronization. | Hard address space limit including the executable. Reject an oversized image at startup. |
+| macOS CLI | Close inherited descriptors and request the named pure-computation profile from the system SDK. The API is deprecated. It can fail inside another sandbox. For a signed application, evaluate [App Sandbox](https://developer.apple.com/documentation/security/app-sandbox) and the release packaging independently. | The parent samples resident bytes every 10 ms and kills the worker on excess or measurement failure. Short spikes can exceed this ceiling. |
+| Windows 10+ | Create the worker in a fresh [AppContainer](https://learn.microsoft.com/en-us/windows/win32/secauthz/implementing-an-appcontainer) with no added capabilities. Pass only its standard handles. Require a single-process [job](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects) with kill-on-close. Install the executable where the container can run it. The launcher does not change file permissions. | Per-process committed memory limit in the job. Validate on Windows before release. |
+
+The trusted child signals readiness before receiving any configuration
+or package bytes. Unix workers first check that reading their executable
+and binding a loopback datagram socket are denied. No packets are sent.
+The Windows child checks its token and job membership. These checks detect
+configuration mistakes. Continue to authenticate the installed CLI itself.
+Keep the guest's independent memory, fuel, allocation and effect limits.
+Size the host for its own buffers, I/O threads and OS overhead as well.
+
 ## Running the example
 
 Install the Rust Wasm target and build the two binaries from the same checkout.
@@ -15,6 +79,9 @@ Install the Rust Wasm target and build the two binaries from the same checkout.
 rustup target add wasm32-unknown-unknown
 cargo build --locked --release --features bundled-sandbox --bin ink --example worker_bench
 target/release/examples/worker_bench "$PWD/target/release/ink"
+target/release/examples/worker_bench "$PWD/target/release/ink" --isolated
+cargo build --locked --release --features bundled-sandbox --example worker_load
+target/release/examples/worker_load "$PWD/target/release/ink" 50000
 ~~~
 
 The [example](../examples/worker_bench.rs) uses the local counter fixture.
@@ -44,6 +111,31 @@ the child. The embedded host reuses process-level initialization across runs.
 The short counter example measures transport and serialization overhead.
 It cannot predict timings for larger inputs. Keep a worker for the active
 session instead of spawning one per call.
+
+### Isolated launch and recovery measurements
+
+On the same class of Apple M4 Pro, a second comparison used six pairs
+per mode. The supervised and restricted children gave identical outcomes
+to their respective in-process controls on 306 proposals each. The local
+release build used optimization level 2, 16 code generation units and no
+LTO. The steady-state difference is small relative to run-to-run variation.
+
+| Median | Supervised | Restricted pool |
+| --- | ---: | ---: |
+| Launch and admission | 142.34 ms | 142.77 ms |
+| Steady call, decision, save, acknowledgement and second save | 0.578 ms | 0.568 ms |
+| First call after a rejected review | 10.94 ms | 10.99 ms |
+
+The [load test](../examples/worker_load.rs) runs five users in one pool.
+Four independently compare results with the expected counter progression.
+Each hashes the entire sequence of saves before and after event delivery.
+All four histories matched at 50,000 commits per user. The run included
+1,250 rejected proposals, 1,500 invalid arguments, 500 recoveries and 68
+worker replacements during review or outbox replay. The fifth user reached
+the fuel limit 1,875 times with unchanged saved state. The pool charged
+1,016,984 exchanges and 466,013,227 framed bytes in 48.83 seconds.
+This is one fixture on one Mac, with in-memory saves, no service traffic
+and no external event delivery. Measure representative loads separately.
 
 ## Host decisions
 
@@ -139,10 +231,10 @@ The desktop command is `ink sandbox worker --stdio`. It uses private pipes
 and a cleared environment. Treat the protocol as an internal, versioned
 interface between trusted binaries. Do not expose the pipes as a network
 service or give any guest their handles. Each package runs in import-free
-Wasm, including compilation. The trusted CLI still has the OS permissions of
-its account. Add platform-specific privilege reduction, total resident-memory
-and process-count controls, scheduler limits and independent security review
-as appropriate. A child boundary alone cannot contain a compromised runtime.
+Wasm, including compilation. The standalone `Worker::spawn` API and private
+`--stdio` command retain the account's OS permissions. The pool adds a
+mandatory native handshake. A child boundary alone cannot contain a compromised
+runtime. Seek independent security review before public deployment.
 Systems that prohibit child processes can embed the metered `Session` API
 subject to their own execution, scheduling and deployment rules.
 

@@ -9,7 +9,7 @@ use verified_language::{
     packages,
     sandbox::{
         guest_digest,
-        process::{Mode, ProcessLimits, Worker},
+        process::{Mode, ProcessLimits, Quota, Worker, WorkerPool},
         Outcome, Policy, Session,
     },
     LangResult,
@@ -19,11 +19,21 @@ struct Fixture {
     ink: PathBuf,
     archive: Vec<u8>,
     policy: Policy,
+    pool: Option<WorkerPool>,
 }
 
 impl Fixture {
     fn worker(&self) -> LangResult<Worker> {
-        let worker = Worker::spawn(&self.ink, Mode::Local, ProcessLimits::default())?;
+        let worker = match &self.pool {
+            Some(pool) => pool.spawn(
+                1,
+                &self.ink,
+                Mode::Local,
+                ProcessLimits::default(),
+                512 << 20,
+            )?,
+            None => Worker::spawn(&self.ink, Mode::Local, ProcessLimits::default())?,
+        };
         if worker.guest_sha256() != guest_digest() {
             return Err("use the same bundled guest for both benchmarks".into());
         }
@@ -175,11 +185,20 @@ fn isolation(f: &Fixture) -> LangResult<Value> {
 }
 
 fn main() -> LangResult<()> {
-    let ink = std::env::args_os()
-        .nth(1)
+    let mut args = std::env::args_os().skip(1);
+    let ink = args
+        .next()
         .ok_or("pass an absolute path to a trusted ink binary")?;
+    let pool = match args.next() {
+        None => None,
+        Some(a) if a == "--isolated" && args.next().is_none() => {
+            Some(WorkerPool::new(Quota::default(), Quota::default())?)
+        }
+        _ => return Err("worker_bench ABSOLUTE_INK [--isolated]".into()),
+    };
     let dir = Path::new("examples/packages/counter");
     let f = Fixture {
+        pool,
         ink: ink.into(),
         archive: serde_json::to_vec(&packages::open(dir, None)?).map_err(|e| e.to_string())?,
         policy: serde_json::from_str(include_str!("packages/counter/host-policy.json"))
@@ -196,7 +215,7 @@ fn main() -> LangResult<()> {
     }
     println!(
         "{}",
-        json!({"guest":guest_digest(), "pairs":pairs, "isolation":isolation(&f)?})
+        json!({"guest":guest_digest(), "isolated":f.pool.is_some(),"pairs":pairs, "isolation":isolation(&f)?})
     );
     Ok(())
 }
