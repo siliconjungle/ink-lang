@@ -96,6 +96,9 @@ fn print(v: impl Serialize) -> Result<()> {
     Ok(())
 }
 pub fn command(args: &[String]) -> Result<()> {
+    if args == ["worker", "--stdio"] {
+        return process::serve();
+    }
     let first = args
         .iter()
         .position(|s| {

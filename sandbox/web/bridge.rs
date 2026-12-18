@@ -1,6 +1,6 @@
-//! Import-free worker protocol. The outer Wasm module hosts the same metered
-//! interpreter and signed catalog verifier as the CLI. No downloaded byte is
-//! passed to a platform WebAssembly compiler or a JavaScript evaluator.
+//! Shared browser, Node and desktop worker protocol. The outer Wasm module
+//! and the native child both host the metered interpreter and signed catalog
+//! verifier. No downloaded byte goes to a platform code loader.
 use crate::package_registry::{Receipt, SignedCatalog, Trust, VerifiedCatalog};
 use crate::sandbox::*;
 use serde::{Deserialize, Serialize};
@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 #[path = "graph.rs"]
 mod graph;
 use composition::{Budget, Composition, Plan};
+
+pub(super) const CAP: [usize; 3] = [6 << 20, 16 << 20, 24 << 20];
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -69,7 +71,7 @@ enum Command {
     },
 }
 #[derive(Default)]
-struct Host {
+pub(super) struct Host {
     configured: bool,
     trust: Option<Trust>,
     catalog: Option<VerifiedCatalog>,
@@ -78,7 +80,7 @@ struct Host {
     session: Option<Session>,
     graph: Option<Composition>,
 }
-enum Reply {
+pub(super) enum Reply {
     Json(Vec<u8>),
     Save(Vec<u8>),
 }
@@ -97,7 +99,7 @@ impl Host {
             || l.result_bytes > 4 << 20
             || l.archive_bytes > 16 << 20
         {
-            return Err("requested limits exceed the web host profile".into());
+            return Err("requested limits exceed the worker profile".into());
         }
         Ok(())
     }
@@ -173,11 +175,17 @@ impl Host {
             .as_mut()
             .ok_or_else(|| "open a sandbox package first".into())
     }
-    fn handle(&mut self, request: &[u8], payload: &[u8], aux: &[u8], now: u64) -> Result<Reply> {
+    pub(super) fn handle(
+        &mut self,
+        request: &[u8],
+        payload: &[u8],
+        aux: &[u8],
+        now: u64,
+    ) -> Result<Reply> {
         let command: Command =
-            serde_json::from_slice(request).map_err(|e| format!("web sandbox protocol: {e}"))?;
+            serde_json::from_slice(request).map_err(|e| format!("sandbox worker protocol: {e}"))?;
         if !self.configured && !matches!(command, Command::Configure { .. }) {
-            return Err("configure a web sandbox first".into());
+            return Err("configure a sandbox worker first".into());
         }
         match command {
             Command::Configure { local, trust } => {
@@ -190,7 +198,7 @@ impl Host {
                 if let Some(settings) = &trust {
                     settings.validate()?;
                     if settings.signature_workers != 1 {
-                        return Err("choose one signature worker in a browser".into());
+                        return Err("choose one signature thread in a sandbox worker".into());
                     }
                 }
                 self.configured = true;
@@ -198,6 +206,10 @@ impl Host {
                 encoded(json!({"format":1,"local":local,"guest_sha256":guest_digest()}))
             }
             Command::Catalog { previous_signature } => {
+                // Retain the last head for rollback detection, but suspend
+                // admission until a fresh verification has succeeded. This
+                // applies even to callers using the transport directly.
+                self.expires = 0;
                 self.refresh(payload, aux, previous_signature.as_deref(), now)
             }
             Command::Inspect { limits } => {
@@ -318,7 +330,6 @@ impl Host {
 mod abi {
     use super::*;
     use std::cell::RefCell;
-    const CAP: [usize; 3] = [6 << 20, 16 << 20, 24 << 20];
     #[derive(Default)]
     struct State {
         host: Host,

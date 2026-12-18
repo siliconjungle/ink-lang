@@ -7,14 +7,14 @@ pub struct Review<'a> {
     pub ticket: u64,
     pub calls: BTreeMap<&'a str, &'a Outcome>,
 }
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Delivery {
     pub committed: bool,
     pub version: u64,
     pub events: Vec<Event>,
     pub usage: Usage,
 }
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Receipt {
     pub outputs: BTreeMap<String, Value>,
     pub stages: BTreeMap<String, Delivery>,

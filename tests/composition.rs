@@ -58,6 +58,108 @@ fn check_error<T>(res: Result<T, String>, msg: &str) {
 }
 
 #[test]
+fn process_worker_links_the_same_plan_and_rolls_back_the_whole_review() {
+    use verified_language::sandbox::process::{Mode, ProcessLimits, Worker};
+    let a = Package::sample("draw");
+    let b = Package::sample("counter");
+    let binding = || BTreeMap::from([("sample".into(), a.member()), ("total".into(), b.member())]);
+    let plan: Plan =
+        serde_json::from_str(include_str!("../examples/composition/plan.json")).unwrap();
+    let args = serde_json::from_str(include_str!("../examples/composition/inputs.json")).unwrap();
+    let mut direct = Composition::link(plan.clone(), binding(), Budget::default()).unwrap();
+    let spawn = || {
+        Worker::spawn(
+            Path::new(env!("CARGO_BIN_EXE_ink")),
+            Mode::Local,
+            ProcessLimits::default(),
+        )
+        .unwrap()
+    };
+    let mut worker = spawn();
+    let stages = BTreeMap::from([
+        ("sample".to_string(), api(&a)),
+        ("total".to_string(), api(&b)),
+    ]);
+    let files = stages
+        .iter()
+        .map(|(id, api)| (id.clone(), serde_json::to_vec(api).unwrap()))
+        .collect::<BTreeMap<_, _>>();
+    let interfaces = files
+        .iter()
+        .map(|(k, v)| (k.clone(), v.as_slice()))
+        .collect();
+    assert_eq!(
+        worker.plan(&plan, &interfaces, &[]).unwrap(),
+        serde_json::to_value(plan.preflight(&stages, &[]).unwrap()).unwrap()
+    );
+    assert!(worker.plan(&plan, &interfaces, &[b"bad metadata"]).is_err());
+    assert!(worker.save().is_err());
+    assert!(worker
+        .compose(
+            &plan,
+            binding(),
+            Budget {
+                stages: 1,
+                ..Budget::default()
+            },
+            None
+        )
+        .is_err());
+    let loaded = worker
+        .compose(&plan, binding(), Budget::default(), None)
+        .unwrap();
+    assert_eq!(
+        loaded["description"],
+        serde_json::to_value(direct.description()).unwrap()
+    );
+    let first = worker.save().unwrap();
+    let review = worker.step(&args).unwrap();
+    assert_eq!(review.preview()["sample"].result, 3);
+    assert_eq!(review.preview()["total"].result, json!({"value":3}));
+    // Compare identical histories, including the speculative call. Rejecting
+    // recreates the machines and reloads their last accepted state.
+    let proposal = direct.propose(&args).unwrap();
+    assert_eq!(
+        serde_json::to_value(review.preview()).unwrap(),
+        serde_json::to_value(proposal.calls).unwrap()
+    );
+    let ticket = proposal.ticket;
+    direct.reject(ticket).unwrap();
+    drop(review);
+    assert_eq!(worker.save().unwrap(), first);
+    for id in ["sample", "total"] {
+        assert!(worker.pending(Some(id)).unwrap().is_empty());
+        assert_eq!(worker.status(Some(id)).unwrap().faults, 0);
+    }
+    let result = worker.step(&args).unwrap().accept().unwrap();
+    let expected = direct.invoke_validated(&args, |_| Ok(())).unwrap();
+    assert_eq!(
+        serde_json::to_value(&result).unwrap(),
+        serde_json::to_value(&expected).unwrap()
+    );
+    let mut bytes = serde_json::to_vec(&direct.checkpoint()).unwrap();
+    bytes.push(b'\n');
+    assert_eq!(worker.save().unwrap(), bytes);
+    worker.disable(Some("total")).unwrap();
+    assert!(worker.step(&args).is_err());
+    assert_eq!(worker.save().unwrap(), bytes);
+    worker.recover(Some("total")).unwrap();
+    worker.close();
+    let mut restored = spawn();
+    restored
+        .compose(&plan, binding(), Budget::default(), Some(&bytes))
+        .unwrap();
+    assert_eq!(
+        restored.pending(Some("total")).unwrap(),
+        result.stages["total"].events
+    );
+    restored.acknowledge(Some("total"), 1, 0).unwrap();
+    assert!(restored.pending(Some("total")).unwrap().is_empty());
+    let resumed = restored.step(&args).unwrap().accept().unwrap();
+    assert_eq!(resumed.outputs["total"], json!({"value":6}));
+}
+
+#[test]
 fn weighted_source_and_separate_state_match_independent_sessions() {
     let sample = Package::sample("draw");
     let total = Package::sample("counter");

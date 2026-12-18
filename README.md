@@ -142,7 +142,8 @@ checked public interfaces and portable source archives.
 mirroring and revocation on storage you choose. Use `ink module-limits`
 for the source and executable limits of this build. See [sandboxing](docs/sandbox.md)
 for metered execution, the [worker SDK](docs/web-sandbox.md) for browsers
-and Node, and [portable data](docs/portable-data.md) for schema upgrades.
+and Node, the [supervised worker](docs/desktop-sandbox.md) for desktop
+processes and [portable data](docs/portable-data.md) for schema upgrades.
 [Package composition](docs/composition.md) checks the types and grants for
 an entire plan, keeps each package in its own sandbox and commits the
 proposed state and events together.

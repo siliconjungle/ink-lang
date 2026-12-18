@@ -5,6 +5,7 @@ The host provides package bytes,
 trust settings, storage and a [sandbox policy](sandbox.md). It chooses where
 bytes come from and when to refresh them. No registry, account or application
 framework is required.
+Desktop Rust hosts can use the [same protocol in a supervised child](desktop-sandbox.md).
 
 ## Build
 

@@ -484,6 +484,80 @@ fn sandbox_rechecks_cached_bytes_before_opening_state() {
 
 #[cfg(ink_bundled_guest)]
 #[test]
+fn process_worker_rechecks_trust_during_review_and_rejects_stale_restarts() {
+    use sandbox::process::{Mode, ProcessLimits, Worker};
+    let f = Fixture::new();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let head = SignedCatalog::create(f.trust.registry.clone(), &f.authority, now, 3600)
+        .unwrap()
+        .change(&f.authority, now, 3600, grant(NAME, &f.author))
+        .unwrap()
+        .change(&f.authority, now, 3600, Change::Publish(f.proof.clone()))
+        .unwrap();
+    let revoked = head
+        .change(
+            &f.authority,
+            now,
+            3600,
+            Change::RevokePublisher(f.author.public_key()),
+        )
+        .unwrap();
+    let initial = head.to_bytes().unwrap();
+    let updated = revoked.to_bytes().unwrap();
+    let spawn = || {
+        Worker::spawn(
+            env!("CARGO_BIN_EXE_ink").as_ref(),
+            Mode::Registry(&f.trust),
+            ProcessLimits::default(),
+        )
+        .unwrap()
+    };
+    let mut worker = spawn();
+    let policy = serde_json::from_str(include_str!(
+        "../examples/packages/counter/host-policy.json"
+    ))
+    .unwrap();
+    assert!(worker.open(&f.bytes, &policy, None).is_err());
+    let catalog = worker.refresh(&initial, None).unwrap();
+    assert!(catalog.active);
+    assert_eq!(catalog.signature, head.signature);
+    let opened = worker.open(&f.bytes, &policy, None).unwrap();
+    assert_eq!(opened.provenance.unwrap().sequence, catalog.sequence);
+    let save = worker.save().unwrap();
+    let mut first = worker.propose("add", &serde_json::json!([1])).unwrap();
+    assert!(first.refresh(b"malformed", None).is_err());
+    assert!(first.accept().is_err());
+    assert!(worker.propose("add", &serde_json::json!([1])).is_err());
+    assert_eq!(worker.save().unwrap(), save);
+    worker.refresh(&initial, None).unwrap();
+    let mut proposal = worker.propose("add", &serde_json::json!([1])).unwrap();
+    let next = proposal
+        .refresh(&updated, Some((&initial, &catalog.signature)))
+        .unwrap();
+    assert!(!next.active);
+    assert!(proposal.accept().is_err());
+    assert!(worker.status(None).unwrap().disabled);
+    assert_eq!(worker.save().unwrap(), save);
+    assert!(worker.refresh(&initial, None).is_err());
+    worker.close();
+    let mut again = spawn();
+    assert!(again
+        .refresh(&initial, Some((&updated, &next.signature)))
+        .is_err());
+    assert!(again
+        .refresh(&initial, Some((&initial, &next.signature)))
+        .is_err());
+    again
+        .refresh(&updated, Some((&updated, &next.signature)))
+        .unwrap();
+    assert!(again.open(&f.bytes, &policy, Some(&save)).is_err());
+}
+
+#[cfg(ink_bundled_guest)]
+#[test]
 fn composition_uses_one_catalog_and_rejects_revocation_without_overwriting_state() {
     use serde_json::Value;
     let temp = Temp::new();

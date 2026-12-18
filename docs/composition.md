@@ -145,7 +145,8 @@ for executable linking.
 
 ## Atomic review and recovery
 
-Use `verified_language::sandbox::composition` in Rust or the
+Use `verified_language::sandbox::composition` in Rust, the
+[desktop worker](desktop-sandbox.md) or the
 [browser and Node SDK](web-sandbox.md#linked-packages). A complete runnable
 Rust example is in [composition_bench.rs](../examples/composition_bench.rs).
 The host supplies trusted bindings and validates all application rules.

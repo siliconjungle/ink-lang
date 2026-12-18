@@ -23,6 +23,147 @@ fn policy() -> Policy {
 }
 
 #[test]
+fn process_worker_rolls_back_discarded_calls_and_restores_only_accepted_bytes() {
+    use sandbox::process::{Mode, ProcessLimits, Worker};
+    let launch = || {
+        Worker::spawn(
+            Path::new(env!("CARGO_BIN_EXE_ink")),
+            Mode::Local,
+            ProcessLimits::default(),
+        )
+        .unwrap()
+    };
+    let bytes = archive();
+    let policy = policy();
+    let mut session = Session::new(&bytes, policy.clone()).unwrap();
+    let mut worker = launch();
+    assert_eq!(worker.guest_sha256(), sandbox::guest_digest());
+    assert!(worker.status(None).is_err());
+    let mut tight = Limits::default();
+    tight.compile_fuel = 200;
+    assert!(worker.inspect(&bytes, &tight).unwrap_err().contains("fuel"));
+    assert!(worker.inspect(b"not an archive", &policy.limits).is_err());
+    let inspect = worker.inspect(&bytes, &policy.limits).unwrap();
+    assert_eq!(inspect.report, *session.report());
+    assert_eq!(inspect.version, None);
+    assert_eq!(worker.open(&bytes, &policy, None).unwrap().version, Some(0));
+    assert!(worker.open(&bytes, &policy, None).is_err());
+    let before = worker.remaining();
+    let mut deep = serde_json::Value::Null;
+    for _ in 0..80 {
+        deep = serde_json::Value::Array(vec![deep]);
+    }
+    assert!(worker.propose("add", &deep).is_err());
+    assert!(worker
+        .propose("add", &json!(["\0".repeat(1 << 20)]))
+        .is_err());
+    assert_eq!(worker.remaining().exchanges, before.exchanges);
+    let initial = worker.save().unwrap();
+    let proposal = worker.propose("add", &json!([50])).unwrap();
+    assert_eq!(proposal.preview().result, json!({"value":50}));
+    drop(proposal);
+    assert_eq!(worker.save().unwrap(), initial);
+    assert!(!worker.status(None).unwrap().reviewing);
+    worker
+        .propose("add", &json!([4]))
+        .unwrap()
+        .reject()
+        .unwrap();
+    assert_eq!(worker.status(None).unwrap().faults, 2);
+    assert!(worker.pending(None).unwrap().is_empty());
+    let expected = session.invoke("add", &json!([20])).unwrap();
+    let outcome = worker
+        .propose("add", &json!([20]))
+        .unwrap()
+        .accept()
+        .unwrap();
+    assert_eq!(outcome, expected);
+    let save = worker.save().unwrap();
+    let mut reference = serde_json::to_vec(session.save()).unwrap();
+    reference.push(10);
+    assert_eq!(save, reference);
+    assert_eq!(worker.pending(None).unwrap(), expected.events);
+    assert_eq!(worker.status(None).unwrap().faults, 0);
+    assert!(worker.propose("add", &json!([60])).is_err());
+    assert_eq!(worker.save().unwrap(), save);
+    worker.disable(None).unwrap();
+    assert!(worker.status(None).unwrap().disabled);
+    assert!(worker.propose("clamp", &json!([1])).is_err());
+    worker.recover(None).unwrap();
+    worker.acknowledge(None, 1, 0).unwrap();
+    assert!(worker.pending(None).unwrap().is_empty());
+    worker.close();
+    worker.close();
+    assert!(worker.closed() && worker.save().is_err());
+    let mut second = launch();
+    assert!(second.open(&bytes, &policy, Some(b"broken")).is_err());
+    assert_eq!(
+        second.open(&bytes, &policy, Some(&save)).unwrap().version,
+        Some(1)
+    );
+    assert_eq!(second.save().unwrap(), save);
+    assert_eq!(
+        second
+            .propose("add", &json!([7]))
+            .unwrap()
+            .accept()
+            .unwrap()
+            .result,
+        json!({"value":27})
+    );
+}
+
+#[test]
+fn process_worker_retires_on_wall_time_and_cumulative_limits() {
+    use sandbox::process::{Mode, ProcessLimits, Worker};
+    use std::time::Duration;
+    let ink = Path::new(env!("CARGO_BIN_EXE_ink"));
+    assert!(Worker::spawn(Path::new("ink"), Mode::Local, ProcessLimits::default()).is_err());
+    let launch = || Worker::spawn(ink, Mode::Local, ProcessLimits::default()).unwrap();
+    let bytes = archive();
+    let policy = policy();
+    let mut worker = launch();
+    let start = worker.remaining();
+    worker.open(&bytes, &policy, None).unwrap();
+    let save = worker.save().unwrap();
+    let budget = worker.remaining();
+    assert_eq!(budget.exchanges + 2, start.exchanges);
+    assert!(budget.active_time < start.active_time);
+    assert!(budget.traffic_bytes + ((bytes.len() + save.len()) as u64) < start.traffic_bytes);
+    let mut review = worker.propose("add", &json!([20])).unwrap();
+    review.restrict(ProcessLimits {
+        request_timeout: Duration::from_nanos(1),
+        ..budget
+    });
+    assert!(review.accept().unwrap_err().contains("wall time"));
+    assert!(worker.closed());
+    let mut worker = launch();
+    worker.open(&bytes, &policy, Some(&save)).unwrap();
+    assert_eq!(worker.save().unwrap(), save);
+    worker.restrict(ProcessLimits {
+        exchanges: 1,
+        ..budget
+    });
+    worker.restrict(ProcessLimits::default());
+    assert!(worker.propose("ungranted", &json!([])).is_err());
+    assert_eq!(worker.remaining().exchanges, 0);
+    assert!(worker.save().is_err() && worker.closed());
+    let mut worker = launch();
+    worker.open(&bytes, &policy, None).unwrap();
+    worker.restrict(ProcessLimits {
+        traffic_bytes: 64,
+        ..budget
+    });
+    assert!(worker.save().is_err() && worker.closed());
+    let mut worker = launch();
+    worker.restrict(ProcessLimits {
+        active_time: Duration::from_nanos(1),
+        ..budget
+    });
+    assert!(worker.inspect(&bytes, &policy.limits).is_err() && worker.closed());
+}
+
+#[test]
 fn restricted_checking_recovers_the_original_failing_span_under_metering() {
     let mut unit = packages::open(Path::new("examples/packages/counter"), None)
         .unwrap()

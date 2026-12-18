@@ -1,4 +1,4 @@
-//! A web worker hosts a single trust domain and one live plan. Receipts pin
+//! A worker hosts a single trust domain and one live plan. Receipts pin
 //! *each* release independently, including two stages using the same archive.
 use super::*;
 use composition::Member;
@@ -14,7 +14,7 @@ pub(super) struct PublicFile {
 /// An advisory preview never updates the active session, grants or catalog.
 pub(super) fn preview(plan: Plan, files: Vec<PublicFile>, mut payload: &[u8]) -> Result<Reply> {
     if files.len() > 160 || payload.len() > 8 << 20 {
-        return Err("web interface preview limit".into());
+        return Err("worker interface preview limit".into());
     }
     let (mut bindings, mut deps) = (BTreeMap::new(), Vec::new());
     for file in files {
@@ -90,7 +90,7 @@ impl Host {
             || bindings.len() > budget.stages as usize
             || plan.stages.len() != bindings.len()
         {
-            return Err("invalid number of web composition bindings".into());
+            return Err("invalid number of worker composition bindings".into());
         }
         let mut members = BTreeMap::new();
         let mut receipts = BTreeMap::new();
@@ -107,7 +107,7 @@ impl Host {
             state += u64::from(policy.limits.state_bytes);
             pending += u64::from(policy.limits.pending_bytes);
             if state > 4 << 20 || pending > 4 << 20 {
-                return Err("aggregate save exceeds the web host profile".into());
+                return Err("aggregate save exceeds the worker profile".into());
             }
             if let Some(r) = provenance {
                 receipts.insert(id.clone(), r);
