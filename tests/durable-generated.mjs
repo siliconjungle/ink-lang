@@ -13,7 +13,7 @@ if(backend==='javascript'){
  factory={create:createState,restore:async bytes=>{const s=createState();await s.restore(bytes);return s;}};
 }else{
  const {StatefulModule}=await import(new URL('state-wasm.mjs',root));
- const module=await StatefulModule.instantiate(new Uint8Array(await readFile(new URL(`${backend}/target/wasm32-unknown-unknown/release/compiled_state.wasm`,root))));
+ const module=await StatefulModule.instantiate(new Uint8Array(await readFile(new URL(`${backend}/program.wasm`,root))));
  factory={create:()=>module.create(),restore:bytes=>module.restore(bytes)};
 }
 const id='00000000000000000000000000000001';

@@ -45,6 +45,65 @@ execution. Builders should use a trusted recursive checkout, Cargo config and
 toolchain. The build script invokes locked offline Cargo in the separate
 sandbox/guest workspace only on trusted distribution sources.
 
+## Share a trusted compiler across release targets
+
+Mod authors publish source. A release builder can supply one compiler
+image to every trusted host, including the [browser SDK](web-sandbox.md).
+This matters for fuel, allocation accounting and replay. Independent hosts
+can produce different Wasm even with the same Rust version.
+
+On a trusted source builder, first build the CLI from the locked checkout
+as above. Export to a fresh file. The command checks the embedded Wasm and
+its import list, and refuses an existing destination.
+
+~~~sh
+ink sandbox export-guest -o build/guest.wasm > build/guest.json
+ink sandbox status
+~~~
+
+Keep the `release_pin` in authenticated release configuration. Transfer
+`guest.wasm` by any appropriate mechanism. On the receiving build machine
+use the same source bytes and supply the pin independently of the download.
+In this example `APPROVED_PIN` is the trusted release value.
+
+~~~sh
+INK_BUILD_GUEST_FILE="$PWD/build/guest.wasm" INK_BUILD_GUEST_PIN="$APPROVED_PIN" \
+  cargo build --locked --release --features bundled-sandbox --bin ink
+INK_BUILD_GUEST_FILE="$PWD/build/guest.wasm" INK_BUILD_GUEST_PIN="$APPROVED_PIN" \
+  python3 tools/build_web_sandbox.py build/pinned-sdk
+node tools/verify_web_sandbox.mjs target/release/ink build/pinned-sdk
+~~~
+
+The same two variables work with an installer build from source. Leave
+them unset for `--binary` copies and `--data-only` builds. Native release
+builds with a pin can omit the Wasm Rust target. The SDK still needs it
+to compile its outer worker. The image is compiled into the host. Setting
+these variables when running the CLI cannot replace it.
+
+The raw `guest_sha256` identifies the executable recorded in traces.
+The separate `release_pin` binds the exact Wasm bytes to a versioned
+fingerprint of guest inputs. Those include the core, package and module
+loaders, protocol, guest manifests and lockfile, and each embedded standard
+module. See [the build-time encoding](../sandbox/release_guest.rs).
+Use identical source line endings. A one-sided configuration, relative
+file path, oversized image, malformed pin, source mismatch or byte mismatch
+stops the build. There is no fallback to a fresh guest on mismatch.
+
+The builder and toolchain remain trusted. A digest from the same untrusted
+source as the bytes provides no publisher authentication. Approve the
+pin through your own release process and never read it from an extension.
+The pin cannot verify how a builder obtained those bytes. Authenticate
+the complete host separately, keep the interpreter version and policy
+aligned, and compare the actual execution receipts before rollout.
+
+With a single approved image, the macOS and Linux ARM64 CLIs produced
+byte-identical packages, inspection reports, recordings, usage and saves
+for the counter, fill and linked examples where applicable. Linux replayed
+the Mac traces. The fill call used 11,180,402 fuel units and returned
+the same 222-byte save. The other saves were 864 and 1,112 bytes. A
+cross-linked Windows x64 CLI contained the same image. Windows execution
+still needs validation on a suitable host.
+
 ## Host contract
 
 * Supply a host-owned policy and an expected canonical archive SHA-256. Inspect

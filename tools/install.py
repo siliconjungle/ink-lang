@@ -127,6 +127,9 @@ def main():
                         help='compiler only, authoring tools with an external proof store, or the full pinned distribution')
     parser.add_argument('--cargo', default=os.environ.get('INK_CARGO', 'cargo'))
     args = parser.parse_args()
+    pinned = any(k in os.environ for k in ("INK_BUILD_GUEST_FILE", "INK_BUILD_GUEST_PIN"))
+    if args.binary and pinned:
+        parser.error("guest pins apply at build time. Unset them before copying an existing --binary")
     root = Path(__file__).resolve().parents[1]
     packages = {name: git(root / name, 'rev-parse', 'HEAD').decode().strip() for name in ['planner', 'knowledge']}
     for name, revision in packages.items():
@@ -145,7 +148,10 @@ def main():
             shutil.copy2(args.binary, binary)
         else:
             build_env = dict(portable_env(root, native=True), PATH=str(stage / 'bin') + os.pathsep + os.environ.get('PATH', ''))
-            subprocess.run([args.cargo, 'install', '--path', str(root), '--locked', '--bin', 'ink', '--root', str(stage)], check=True, env=build_env)
+            command = [args.cargo, 'install', '--path', str(root), '--locked', '--bin', 'ink', '--root', str(stage)]
+            if pinned:
+                command.extend(['--features', 'bundled-sandbox'])
+            subprocess.run(command, check=True, env=build_env)
         if not binary.is_file():
             raise ValueError('installation did not produce the Ink executable')
         resources = stage / 'share' / 'ink'

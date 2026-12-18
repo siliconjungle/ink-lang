@@ -21,7 +21,11 @@ node tools/verify_web_sandbox.mjs target/release/ink build/ink-worker
 
 Use a fresh output directory, Python 3 and a current Node with module workers
 and Web Crypto. Add `--offline` to the build script for a populated Cargo
-cache. Ship the directory together. The module URLs are relative to
+cache. To share a guest with other release targets, follow the
+[release pin procedure](sandbox.md#share-a-trusted-compiler-across-release-targets).
+The Node worker uses the built-in [Web Crypto implementation](https://nodejs.org/api/webcrypto.html)
+directly. A browser worker needs Web Crypto in its secure context.
+Ship the directory together. The module URLs are relative to
 `sandbox.mjs`. The build checks the Wasm imports and exports and writes a
 digest inventory to `ink-sandbox.json`. Pin the SDK itself through a trusted
 release channel. A digest shipped alongside a replaced verifier cannot

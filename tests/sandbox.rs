@@ -6,6 +6,10 @@ use verified_language::{
     sandbox::{self, Limits, Policy, Session},
 };
 
+#[allow(dead_code)]
+#[path = "../sandbox/release_guest.rs"]
+mod release_build;
+
 fn archive() -> Vec<u8> {
     serde_json::to_vec(&packages::open(Path::new("examples/packages/counter"), None).unwrap())
         .unwrap()
@@ -20,6 +24,73 @@ fn policy() -> Policy {
         "channels":{"ink:sample.counter/v1/changed":{"max_bytes":64,"integers":{"/value":[0,70]}}}
     }))
     .unwrap()
+}
+
+#[test]
+fn compiler_export_binds_sources_never_overwrites_or_loads_from_runtime_env() {
+    use sha2::{Digest, Sha256};
+    use std::{fs, process::Command};
+    let exe = env!("CARGO_BIN_EXE_ink");
+    let base = std::env::temp_dir().join(format!("ink-guest-export-{}", std::process::id()));
+    fs::create_dir(&base).unwrap();
+    let output = base.join("guest release.wasm");
+    let export = || {
+        Command::new(exe)
+            .args(["sandbox", "export-guest", "-o"])
+            .arg(&output)
+            .env("INK_BUILD_GUEST_FILE", base.join("missing.wasm"))
+            .env("INK_BUILD_GUEST_PIN", "wrong")
+            .output()
+            .unwrap()
+    };
+    let first = export();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    let bytes = fs::read(&output).unwrap();
+    assert_eq!(receipt["format"], "ink-compiler-guest-v1");
+    assert_eq!(receipt["bytes"], bytes.len());
+    assert_eq!(receipt["guest_sha256"], sandbox::guest_digest());
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&bytes)),
+        sandbox::guest_digest()
+    );
+    assert!(bytes.starts_with(b"\0asm\x01\0\0\0"));
+    let source = receipt["sources_sha256"].as_str().unwrap();
+    assert_eq!(source.len(), 64);
+    let mut hash = Sha256::new();
+    hash.update(b"Ink trusted compiler release v1\0");
+    for i in (0..64).step_by(2) {
+        hash.update([u8::from_str_radix(&source[i..i + 2], 16).unwrap()]);
+    }
+    hash.update((bytes.len() as u64).to_le_bytes());
+    hash.update(&bytes);
+    assert_eq!(receipt["release_pin"], format!("{:x}", hash.finalize()));
+    // Exercise the actual build-time verifier in a task-local directory.
+    let inputs = release_build::sources();
+    let expected = receipt["release_pin"].as_str().unwrap();
+    assert_eq!(release_build::pin(&inputs, &bytes), expected);
+    let mut stale = inputs;
+    stale[31] ^= 1;
+    let mut changed = bytes.clone();
+    *changed.last_mut().unwrap() ^= 1;
+    let destination = base.join("ink-guest.wasm");
+    for (source, executable) in [(&stale, &bytes), (&inputs, &changed)] {
+        let result = std::panic::catch_unwind(|| {
+            release_build::install(&base, executable, source, Some(expected));
+        });
+        assert!(result.is_err());
+        assert!(!destination.exists());
+    }
+    release_build::install(&base, &bytes, &inputs, Some(expected));
+    assert_eq!(fs::read(destination).unwrap(), bytes);
+    fs::write(&output, b"existing release").unwrap();
+    assert!(!export().status.success());
+    assert_eq!(fs::read(&output).unwrap(), b"existing release");
+    fs::remove_dir_all(base).unwrap();
 }
 
 #[test]

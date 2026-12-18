@@ -58,6 +58,8 @@ def main():
                     "link-arg=-zstack-size=8388608", "-C", "strip=symbols"])
     env = portable_env(REPO, cwd=REPO)
     if args.data_only:
+        if any(k in env for k in ("INK_BUILD_GUEST_FILE", "INK_BUILD_GUEST_PIN")):
+            cli.error("the data reader excludes all compiler guests. Unset the build guest variables")
         env["INK_SKIP_SANDBOX_BUILD"] = "1"
     artifacts = subprocess.check_output(command, cwd=REPO, env=env, text=True)
     binaries = []

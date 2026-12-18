@@ -210,7 +210,7 @@ async function exercise({moduleURL, fixture:f}) {
     graph.close();
     const resumed=await launch({trust:f.trust,store});
     await resumed.refresh();
-    await resumed.compose(f.graph.plan,members.toReversed(),{save:graphSave});
+    await resumed.compose(f.graph.plan,[...members].reverse(),{save:graphSave});
     assert((await resumed.pending('total')).length===1,'graph lost pending event');
     await resumed.acknowledge(1,0,'total');
     await resumed.disable('sample');

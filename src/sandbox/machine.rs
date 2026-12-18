@@ -23,6 +23,24 @@ pub fn guest_digest() -> String {
     format!("{:x}", Sha256::digest(GUEST))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn export_guest(path: &std::path::Path) -> Result<serde_json::Value, String> {
+    use std::io::Write;
+    // Parse the embedded compiler and check imports before producing any file.
+    trusted_runtime()?;
+    let mut file = std::fs::File::create_new(path).map_err(|e| e.to_string())?;
+    file.write_all(GUEST)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({
+        "format":"ink-compiler-guest-v1",
+        "guest_sha256":guest_digest(),
+        "bytes":GUEST.len(),
+        "sources_sha256":option_env!("INK_COMPILER_INPUTS_SHA256"),
+        "release_pin":option_env!("INK_COMPILER_GUEST_PIN")
+    }))
+}
+
 static ENGINE: OnceLock<Result<(Engine, Module), String>> = OnceLock::new();
 
 fn trusted_runtime() -> Result<&'static (Engine, Module), String> {

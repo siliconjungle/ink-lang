@@ -2,6 +2,8 @@
 //! The guest workspace has its own lock using a subset of the root lock.
 use std::{env, fs, path::PathBuf, process::Command};
 
+#[path = "sandbox/release_guest.rs"]
+mod release_guest;
 #[path = "runtime/src/toolchain/remap.rs"]
 mod remap;
 
@@ -38,25 +40,25 @@ fn main() {
     }
     println!("cargo:rerun-if-env-changed=CARGO_HOME");
     println!("cargo:rerun-if-env-changed=INK_SKIP_SANDBOX_BUILD");
+    println!("cargo:rerun-if-env-changed=INK_BUILD_GUEST_FILE");
+    println!("cargo:rerun-if-env-changed=INK_BUILD_GUEST_PIN");
     for path in [
         "build.rs",
         "runtime/src/toolchain/remap.rs",
-        "core/src",
-        "core/Cargo.toml",
-        "src/modules.rs",
-        "src/modules",
-        "src/packages",
-        "src/sandbox/protocol.rs",
-        "sandbox/guest/src",
-        "sandbox/guest/Cargo.toml",
-        "sandbox/guest/core/Cargo.toml",
-        "sandbox/guest/Cargo.lock",
-        "stdlib",
-        "knowledge/libraries",
-    ] {
+        "sandbox/release_guest.rs",
+    ]
+    .iter()
+    .chain(release_guest::INPUTS)
+    {
         println!("cargo:rerun-if-changed={path}");
     }
     let required = env::var_os("CARGO_FEATURE_BUNDLED_SANDBOX").is_some();
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    if let Some((path, pin)) = release_guest::selection(required) {
+        let image = release_guest::read_image(&path);
+        release_guest::install(&out, &image, &release_guest::sources(), Some(&pin));
+        return;
+    }
     let target = "wasm32-unknown-unknown";
     let compiler = env::var_os("RUSTC").unwrap();
     let installed = Command::new(compiler)
@@ -70,7 +72,7 @@ fn main() {
         assert!(!required, "bundled-sandbox requires the wasm32-unknown-unknown standard library and an enabled guest build");
         return;
     }
-    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let inputs = release_guest::sources();
     let build = out.join("guest");
     let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let flags = remap::flags(Some(&root), Some(&out)).expect("remap sandbox compiler paths");
@@ -97,10 +99,12 @@ fn main() {
         status.success(),
         "failed to build the import-free sandbox guest"
     );
-    fs::copy(
-        build.join(target).join("release/ink_sandbox_guest.wasm"),
-        out.join("ink-guest.wasm"),
-    )
-    .unwrap();
-    println!("cargo:rustc-cfg=ink_bundled_guest");
+    let image =
+        release_guest::read_image(&build.join(target).join("release/ink_sandbox_guest.wasm"));
+    assert_eq!(
+        inputs,
+        release_guest::sources(),
+        "guest sources changed during compilation"
+    );
+    release_guest::install(&out, &image, &inputs, None);
 }

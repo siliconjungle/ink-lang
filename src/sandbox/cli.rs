@@ -96,6 +96,11 @@ fn print(v: impl Serialize) -> Result<()> {
     Ok(())
 }
 pub fn command(args: &[String]) -> Result<()> {
+    if let [op, flag, file] = args {
+        if op == "export-guest" && flag == "-o" {
+            return print(machine::export_guest(Path::new(file))?);
+        }
+    }
     if args == ["worker", "--stdio"] {
         return process::serve(None);
     }
@@ -148,7 +153,9 @@ pub fn command(args: &[String]) -> Result<()> {
     }
     if op == "status" && args.len() == 1 && access.is_empty() {
         return print(
-            serde_json::json!({"available":available(),"guest_sha256":available().then(guest_digest),"limits":Limits::default()}),
+            serde_json::json!({"available":available(),"guest_sha256":available().then(guest_digest),
+                "release_pin":available().then_some(option_env!("INK_COMPILER_GUEST_PIN")),
+                "limits":Limits::default()}),
         );
     }
     let path = args.get(1).ok_or(usage)?;

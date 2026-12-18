@@ -917,6 +917,7 @@ fn run() -> LangResult<()> {
         println!("{}",verified_language::development::HELP);
         println!("ink sandbox status | inspect ARCHIVE | run ARCHIVE POLICY CALLS [--state SAVE] [--record TRACE] | replay ARCHIVE POLICY TRACE | bench ARCHIVE POLICY CALLS");
         println!("ink sandbox worker --stdio   (private binary protocol for trusted hosts)");
+        println!("ink sandbox export-guest -o FILE.wasm   (for trusted release builders)");
         println!("ink sandbox doctor [--memory-mib N]   (check native worker isolation)");
         println!("ink sandbox compose PLAN --bind ID ARCHIVE POLICY ... [--budget LIMITS] [--input JSON [--state SAVE]] [--trust FILE --cache DIR (--source URL_OR_DIR | --offline)]");
         println!("ink sandbox plan PLAN --api ID FILE.inki ... [--dependency FILE.inki ...] [--pin NEW_PLAN]");

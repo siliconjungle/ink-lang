@@ -97,6 +97,8 @@ fn generated_native_durable_hosts_recover_and_retry_after_process_death() {
         let built = Command::new("cargo")
             .args(["build", "--release", "--bin", "crash", "--manifest-path"])
             .arg(dir.join("Cargo.toml"))
+            .arg("--target-dir")
+            .arg(dir.join("target"))
             .output()
             .unwrap();
         assert!(
@@ -262,6 +264,8 @@ fn main(){let mut s=State::new();let mut out=vec![];
     let built = Command::new("cargo")
         .args(["build", "--release", "--bin", "changes", "--manifest-path"])
         .arg(dir.join("Cargo.toml"))
+        .arg("--target-dir")
+        .arg(dir.join("target"))
         .output()
         .unwrap();
     assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));

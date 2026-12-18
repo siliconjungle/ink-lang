@@ -106,6 +106,7 @@ async function exercise({moduleURL,fixture:f}) {
         && x.links.length===1 && x.links[0]===String((i+1)%items.length).padStart(4,'0')
         && x.type_id==='ink:sample.counter/v1/Count' && x.schema===1,'changed record '+i);
     }
+    const crypto = globalThis.crypto ?? (await import('node:crypto')).webcrypto;
     const samples=[];
     for(let n=0;n<14;n++) {
       const start=performance.now();
