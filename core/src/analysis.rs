@@ -153,30 +153,45 @@ pub fn function_dependencies(p: &Program, root: &str, limit: usize) -> LangResul
     Ok(result)
 }
 
-pub fn free_variables(e: &Expr) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    let mut pending = vec![(e, BTreeSet::new())];
-    while let Some((e, scope)) = pending.pop() {
-        match e {
-            Expr::Var(n) => {
-                if !scope.contains(n) {
-                    out.insert(n.clone());
+/// Report free uses in the lexical tree. Siblings share an immutable view of
+/// the same scope. Avoid cloning every enclosing binding at every AST edge.
+pub(crate) fn visit_free<'a>(e: &'a Expr, mut visit: impl FnMut(&'a str)) {
+    enum Task<'a> {
+        Visit(&'a Expr),
+        Enter(&'a str),
+        Exit,
+    }
+    use Task::*;
+    let mut bound = Vec::new();
+    let mut pending = vec![Visit(e)];
+    while let Some(task) = pending.pop() {
+        match task {
+            Enter(name) => bound.push(name),
+            Exit => {
+                bound.pop();
+            }
+            Visit(Expr::Var(n)) => {
+                if !bound.contains(&n.as_str()) {
+                    visit(n);
                 }
             }
-            Expr::Let(n, _, initializer, body) => {
-                pending.push((initializer, scope.clone()));
-                let mut local = scope;
-                local.insert(n.clone());
-                pending.push((body, local));
+            Visit(Expr::Let(name, _, initializer, body)) => {
+                // Bind only after the initializer has read the outer value.
+                pending.extend([Exit, Visit(body), Enter(name), Visit(initializer)]);
             }
-            Expr::Lambda(n, body) => {
-                let mut local = scope;
-                local.insert(n.clone());
-                pending.push((body, local));
-            }
-            _ => pending.extend(children(e).into_iter().map(|e| (e, scope.clone()))),
+            Visit(Expr::Lambda(name, body)) => pending.extend([Exit, Visit(body), Enter(name)]),
+            Visit(e) => pending.extend(children(e).into_iter().rev().map(Visit)),
         }
     }
+}
+
+pub fn free_variables(e: &Expr) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    visit_free(e, |n| {
+        if !out.contains(n) {
+            out.insert(n.to_owned());
+        }
+    });
     out
 }
 

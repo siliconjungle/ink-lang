@@ -227,16 +227,63 @@ fn copy_value(value: &Value, fuel: &mut u64) -> LangResult<Value> {
 }
 // Capture lexical dependencies only. Copy costs still charge the actual values
 // retained by the evaluator; unrelated prepared data does not enter a callback.
-fn copy_scope(env: &Env, body: &Expr, shadow: Option<&str>, fuel: &mut u64) -> LangResult<Env> {
+fn copy_scope(env: &Env, body: &Expr, fuel: &mut u64) -> LangResult<Env> {
+    let mut names = std::collections::BTreeSet::new();
+    crate::analysis::visit_free(body, |n| {
+        names.insert(n);
+    });
+    copy_names(env, names, fuel)
+}
+
+fn copy_names<'a>(
+    env: &Env,
+    names: impl IntoIterator<Item = &'a str>,
+    fuel: &mut u64,
+) -> LangResult<Env> {
     let mut captured = Env::new();
-    for name in crate::analysis::free_variables(body) {
-        if Some(name.as_str()) != shadow {
-            if let Some(value) = env.get(&name) {
-                captured.insert(name, copy_value(value, fuel)?);
-            }
+    for name in names {
+        if let Some(value) = env.get(name) {
+            captured.insert(name.to_owned(), copy_value(value, fuel)?);
         }
     }
     Ok(captured)
+}
+
+/// Compute the lexical captures for a sequence of lets, last binding first.
+/// For let x = a in b, capture FV(b) minus x. Add FV(a) only after removing x,
+/// since the initializer still sees any outer x. Names refer to the original
+/// tree and are used only for this evaluation. Neither results nor values are
+/// cached across calls.
+fn binding_captures<'a>(mut e: &'a Expr, env: &Env) -> Vec<Vec<&'a str>> {
+    let mut bindings = Vec::new();
+    while let Expr::Let(name, _, initializer, body) = e {
+        bindings.push((name.as_str(), initializer.as_ref()));
+        e = body;
+    }
+    // Only names available at entry or bound by this chain can hold a
+    // value. In particular, avoid storing a list of every enum qualifier
+    // from a large expression in each intermediate scope.
+    let bound: std::collections::BTreeSet<_> = bindings.iter().map(|(n, _)| *n).collect();
+    let available = |n: &str| bound.contains(n) || env.contains_key(n);
+    let mut live = std::collections::BTreeSet::new();
+    crate::analysis::visit_free(e, |n| {
+        if available(n) {
+            live.insert(n);
+        }
+    });
+    let mut captures = Vec::with_capacity(bindings.len());
+    while let Some((name, initializer)) = bindings.pop() {
+        live.remove(name);
+        captures.push(live.iter().copied().collect());
+        if !bindings.is_empty() {
+            crate::analysis::visit_free(initializer, |n| {
+                if available(n) {
+                    live.insert(n);
+                }
+            });
+        }
+    }
+    captures
 }
 
 // Immutable lexical projections can observe a child without first copying its
@@ -504,7 +551,9 @@ fn evaluate_binding(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> Lan
         Expr::Let(n, t, a, b) => {
             let at = crate::check::infer_context(a, types, p, t.as_deref())?;
             let value = expr(a, env, types, p, fuel, Some(&at), depth)?;
-            let mut local = copy_scope(env, b, Some(n), fuel)?;
+            let mut captures = binding_captures(e, env);
+            let names = captures.pop().ok_or("missing binding capture set")?;
+            let mut local = copy_names(env, names, fuel)?;
             local.insert(n.clone(), value);
             let mut ts = types.clone();
             ts.insert(n.clone(), at);
@@ -519,7 +568,8 @@ fn evaluate_binding(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> Lan
                 // The binding chain was checked as a unit on entry.
                 let at = crate::check::infer_context(a, &ts, p, t.as_deref())?;
                 let value = expr(a, &local, &ts, p, fuel, Some(&at), depth)?;
-                local = copy_scope(&local, b, Some(n), fuel)?;
+                let names = captures.pop().ok_or("missing binding capture set")?;
+                local = copy_names(&local, names, fuel)?;
                 local.insert(n.clone(), value);
                 ts.insert(n.clone(), at);
                 tail = b.as_ref();
@@ -638,7 +688,7 @@ fn evaluate_repeat(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> Lang
             let mut ts = types.clone();
             ts.insert(index.clone(), Type::U32);
             ts.insert(name.clone(), ty.clone());
-            let mut local = copy_scope(env, &args[2], None, fuel)?;
+            let mut local = copy_scope(env, &args[2], fuel)?;
             for i in 0..bound {
                 local.insert(index.clone(), Value::U32(i as u32));
                 local.insert(name.clone(), acc);
@@ -830,7 +880,7 @@ fn evaluate_array_operation(
                 return Err("output list".into());
             };
             let mut out = Vec::new();
-            let mut local = copy_scope(env, lambda, None, fuel)?;
+            let mut local = copy_scope(env, lambda, fuel)?;
             let mut ts = types.clone();
             for (i, x) in values.into_iter().enumerate() {
                 if n == "zip" && i >= other.len() {
@@ -899,8 +949,8 @@ fn evaluate_fold_until(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> 
     let Expr::Lambda(step_state, step_body) = step_inner.as_ref() else { return Err("fold_until nested lambda".into()); };
     // Capture the enclosing scope once, as foldr does. Both callbacks observe
     // the old accumulator; only the stop callback needs copies of moved values.
-    let mut stop_env = copy_scope(env, &args[2], None, fuel)?;
-    let mut step_env = copy_scope(env, &args[3], None, fuel)?;
+    let mut stop_env = copy_scope(env, &args[2], fuel)?;
+    let mut step_env = copy_scope(env, &args[3], fuel)?;
     let mut stop_types = types.clone();
     stop_types.insert(stop_item.clone(), (*item_type).clone());
     stop_types.insert(stop_state.clone(), ty.clone());
@@ -944,7 +994,7 @@ fn evaluate_foldr(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangR
             let Expr::Lambda(rest, body) = inner.as_ref() else {
                 return Err("foldr needs a nested lambda".into());
             };
-            let mut local = copy_scope(env, &args[2], None, fuel)?;
+            let mut local = copy_scope(env, &args[2], fuel)?;
             let Type::List(item_type) = crate::check::infer(&args[0], types, p)? else {
                 return Err("foldr needs a list".into());
             };
@@ -1251,7 +1301,7 @@ fn evaluate_map_filter(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> 
                     let Expr::Lambda(var, body) = &args[branch] else {
                         return Err("variant fold callback".into());
                     };
-                    let mut local = copy_scope(env, &args[branch], None, fuel)?;
+                    let mut local = copy_scope(env, &args[branch], fuel)?;
                     local.insert(var.clone(), value.to_eval()?);
                     let mut local_types = types.clone();
                     local_types.insert(var.clone(), input);
@@ -1278,7 +1328,7 @@ fn evaluate_map_filter(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> 
                 let Expr::Lambda(var, body) = &args[0] else {
                     return Err("variant lambda".into());
                 };
-                let mut local = copy_scope(env, &args[0], None, fuel)?;
+                let mut local = copy_scope(env, &args[0], fuel)?;
                 local.insert(var.clone(), payload.to_eval()?);
                 let mut ts = types.clone();
                 ts.insert(var.clone(), input_type.clone());
@@ -1322,7 +1372,7 @@ fn evaluate_map_filter(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> 
                 return Err("expected lambda".into());
             };
             let mut out = Vec::new();
-            let mut local = copy_scope(env, &args[0], None, fuel)?;
+            let mut local = copy_scope(env, &args[0], fuel)?;
             let Type::List(inner) = crate::check::infer_context(
                 xs,
                 types,
@@ -1626,8 +1676,8 @@ fn evaluate_local(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangR
             ts.insert(name.clone(), ty.clone());
             let mut stop_ts = types.clone();
             stop_ts.insert(stop_name.clone(), ty.clone());
-            let mut local = copy_scope(env, &a[3], None, fuel)?;
-            let mut stop_env = copy_scope(env, &a[2], None, fuel)?;
+            let mut local = copy_scope(env, &a[3], fuel)?;
+            let mut stop_env = copy_scope(env, &a[2], fuel)?;
             for i in 0..limit {
                 charge(fuel, 1)?;
                 stop_env.insert(stop_name.clone(), copy_value(&acc, fuel)?);
@@ -1689,7 +1739,7 @@ fn evaluate_local(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangR
                         let cost=(0..size).fold(0u64,|cost,i|cost.saturating_add(1+b.with_item(begin+i,|v|weight(v.unwrap()))));
                         charge(fuel,cost)?;
                         let view=Value::Buffer(b.range_snapshot(start,count));
-                        let mut local=copy_scope(env,&a[2],None,fuel)?;local.insert(name.clone(),view);
+                        let mut local=copy_scope(env, &a[2], fuel)?;local.insert(name.clone(),view);
                         let mut ts=types.clone();ts.insert(name.clone(),Type::Buffer(t.clone()));
                         return expr(body,&local,&ts,p,fuel,Some(&ty),depth);
                     }
@@ -1702,7 +1752,7 @@ fn evaluate_local(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangR
                         let Expr::Lambda(item, body) = &a[0] else {
                             unreachable!()
                         };
-                        let mut local = copy_scope(env, &a[0], None, fuel)?;
+                        let mut local = copy_scope(env, &a[0], fuel)?;
                         let mut ts = types.clone();
                         ts.insert(item.clone(), *t.clone());
                         let mut ys = vec![];
@@ -1716,7 +1766,7 @@ fn evaluate_local(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangR
                         let Expr::Lambda(item, body) = &a[0] else {
                             unreachable!()
                         };
-                        let mut local = copy_scope(env, &a[0], None, fuel)?;
+                        let mut local = copy_scope(env, &a[0], fuel)?;
                         let mut ts = types.clone();
                         ts.insert(item.clone(), *t.clone());
                         let mut ys = vec![];
@@ -1782,7 +1832,7 @@ fn evaluate_local(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangR
                         let Expr::Lambda(r, body) = rest.as_ref() else {
                             unreachable!()
                         };
-                        let mut local = copy_scope(env, &a[1], None, fuel)?;
+                        let mut local = copy_scope(env, &a[1], fuel)?;
                         let mut ts = types.clone();
                         local.insert(l.clone(), Value::Buffer(left));
                         local.insert(r.clone(), Value::Buffer(right));
@@ -1923,7 +1973,7 @@ fn indexed_values(
     let Expr::Lambda(item, body) = rest.as_ref() else {
         unreachable!()
     };
-    let mut local = copy_scope(env, callback, None, fuel)?;
+    let mut local = copy_scope(env, callback, fuel)?;
     let mut ts = types.clone();
     ts.insert(index.clone(), Type::U32);
     ts.insert(item.clone(), input.clone());

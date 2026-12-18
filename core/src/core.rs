@@ -659,9 +659,16 @@ struct Bounds {
     extended: bool,
     sequence: bool,
 }
+const MAX_EXPRESSION_DEPTH: usize = 32;
+/// Continuations in a sequential pure block are encoded as nested Let nodes
+/// on the v1 wire. Leave room for the enclosing module and nested expressions
+/// in the bounded JSON decoder. This allowance applies only at function entry.
+pub const MAX_LEADING_BINDINGS: usize = 48;
+const LEADING_VALUE_DEPTH: usize = 4;
+
 impl Bounds {
     fn step(&mut self, depth: usize) -> LangResult<()> {
-        if depth > 32 {
+        if depth > MAX_EXPRESSION_DEPTH {
             return Err("executable core nesting limit exceeded".into());
         }
         if self.remaining == 0 {
@@ -706,6 +713,30 @@ impl Bounds {
             }
             _ => Ok(()),
         }
+    }
+    /// An outer sequence is evaluated iteratively. Keep charging every
+    /// structural step and checking every name, annotation and initializer.
+    /// Beyond the ordinary depth allowance, only shallow values are accepted.
+    /// Never restart this allowance inside a nested expression or proof.
+    fn function_body(&mut self, mut body: &Expr) -> LangResult<()> {
+        let mut bindings = 0;
+        let mut depth = 0;
+        while let Expr::Let(name, annotation, initial, next) = body {
+            if bindings == MAX_LEADING_BINDINGS {
+                return Err("executable core leading binding limit exceeded".into());
+            }
+            self.step(depth)?;
+            self.extended = true;
+            self.name(name)?;
+            bindings += 1;
+            depth = bindings.min(MAX_EXPRESSION_DEPTH - LEADING_VALUE_DEPTH);
+            if let Some(t) = annotation {
+                self.ty(t, depth)?;
+            }
+            self.expr(initial, depth)?;
+            body = next;
+        }
+        self.expr(body, depth)
     }
     fn expr(&mut self, e: &Expr, d: usize) -> LangResult<()> {
         self.step(d)?;
@@ -873,7 +904,7 @@ fn validate(p: &Program) -> LangResult<(bool, bool)> {
         b.name(&f.name)?;
         b.params(&f.params)?;
         b.ty(&f.result, 0)?;
-        b.expr(&f.body, 0)?;
+        b.function_body(&f.body)?;
         fn new_record_expr(e: &Expr) -> bool {
             match e {
                 Expr::Record(..) | Expr::Field(..) => true,
