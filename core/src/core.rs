@@ -512,9 +512,24 @@ fn word_conversion_needed(p: &Program) -> bool {
 
 impl CheckedModule {
     pub fn from_source(program: Program) -> LangResult<Self> {
+        Self::admit(program, None).map(|(module, _)| module)
+    }
+    /// Admit an edited program. Only a previously admitted, immutable module
+    /// can witness the type of an unchanged pure body in an equivalent type
+    /// environment. The count is informational and has no authority on input.
+    pub fn recheck(&self, program: Program) -> LangResult<(Self, usize)> {
+        Self::admit(program, Some(self))
+    }
+    fn admit(program: Program, previous: Option<&Self>) -> LangResult<(Self, usize)> {
         let (extended, sequence) = validate(&program)?;
         let local = crate::local_collections::needed(&program);
-        crate::check::check(&program)?;
+        let reused = match previous {
+            Some(old) => crate::check::check_edit(&program, old)?,
+            None => {
+                crate::check::check(&program)?;
+                0
+            }
+        };
         crate::frozen::check(&program)?;
         let module = Self(WireModule {
             schema: 1,
@@ -555,7 +570,7 @@ impl CheckedModule {
         module.bytes()?;
         crate::contracts::check(&module)?;
         crate::protocol::check_source(&module)?;
-        Ok(module)
+        Ok((module, reused))
     }
 
     pub fn from_bytes(bytes: &[u8]) -> LangResult<Self> {

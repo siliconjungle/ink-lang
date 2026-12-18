@@ -599,12 +599,13 @@ pub fn typed_walk_context(
     Ok(())
 }
 
-fn type_children(ty: &Type, out: &mut BTreeSet<String>) {
+pub(crate) fn type_children(ty: &Type, out: &mut BTreeSet<String>) {
     match ty {
         Type::Named(n) => { out.insert(n.clone()); }
         Type::List(t) | Type::Option(t) | Type::Vector(t, _) | Type::Buffer(t) => type_children(t, out),
         Type::Result(a,b) | Type::Table(a,b) | Type::Map(a,b) => { type_children(a,out);type_children(b,out); }
-        _ => (),
+        Type::U64 | Type::U32 | Type::I32 | Type::F32 | Type::F64 | Type::Int
+        | Type::Unit | Type::String | Type::Bool | Type::Unknown => (),
     }
 }
 /// All nominal records on a recursive type path. No representation selection
