@@ -124,6 +124,7 @@ fn lex(source: &str) -> LangResult<Vec<Token>> {
 
 struct Parser {
     ts: Vec<Token>,
+    probe: Option<Box<Probe>>,
     at: usize,
     depth: usize,
     records: std::collections::BTreeSet<String>,
@@ -456,6 +457,7 @@ impl Parser {
         Ok(xs)
     }
     fn expr(&mut self, min: u8) -> LangResult<Expr> {
+        let begin = self.at;
         self.depth += 1;
         if self.depth > 128 {
             return Err(self.err("expression nesting limit exceeded"));
@@ -592,6 +594,23 @@ impl Parser {
         };
         loop {
             self.bounded_expression(&lhs)?;
+            if let Some(probe) = self.probe.as_mut() {
+                // The variable preceding an argument list is the callee's
+                // spelling. It will not survive as a separate variable.
+                let callee = matches!(lhs, Expr::Var(_))
+                    && self.ts.get(self.at).is_some_and(|t| t.text == "(");
+                if !callee && lhs == probe.needle && self.at > begin {
+                    let last = &self.ts[self.at - 1];
+                    let range = self.ts[begin].offset..last.offset + last.text.len();
+                    // Nested parentheses around the same expression produce
+                    // one mention. Retain its tightest written range.
+                    if !probe.ranges.last().is_some_and(|old| {
+                        range.start <= old.start && old.end <= range.end
+                    }) {
+                        probe.ranges.push(range);
+                    }
+                }
+            }
             if self.peek() == "(" {
                 let name = if let Expr::Var(n) = lhs {
                     n
@@ -2149,6 +2168,24 @@ pub fn parse_surface(
     parser(s, imported_records, false)?.program()
 }
 
+struct Probe {
+    needle: Expr,
+    ranges: Vec<std::ops::Range<usize>>,
+}
+
+/// Parse only for an exact structural lookup. No span is serialized in the
+/// executable IR. Callers should check occurrence counts after elaboration.
+pub fn expression_ranges(
+    source: &str,
+    imported_records: impl IntoIterator<Item = String>,
+    needle: Expr,
+) -> LangResult<Vec<std::ops::Range<usize>>> {
+    let mut parser = parser(source, imported_records, false)?;
+    parser.probe = Some(Box::new(Probe { needle, ranges: vec![] }));
+    parser.program()?;
+    Ok(parser.probe.take().ok_or("missing expression probe")?.ranges)
+}
+
 /// An external law source: its helper declarations and its `law` and
 /// `rewrite` declarations. Laws are not executable declarations.
 pub struct LawSource {
@@ -2197,6 +2234,7 @@ fn parser(
         .collect();
     let state_names=ts.windows(2).filter(|w|w[0].text=="state").map(|w|w[1].text.clone()).collect();
     Ok(Parser {
+        probe: None,
         state_names,
         ts,
         at: 0,
