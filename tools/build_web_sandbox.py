@@ -33,27 +33,34 @@ def main():
     cli.add_argument("output", type=Path)
     cli.add_argument("--cargo", default=os.environ.get("INK_CARGO", "cargo"))
     cli.add_argument("--offline", action="store_true")
+    cli.add_argument("--data-only", action="store_true", help="build a signed data reader without the guest or execution API")
     args = cli.parse_args()
+    example = "ink-data-reader" if args.data_only else "ink-web-sandbox"
+    feature = "data-reader" if args.data_only else "web-sandbox"
+    memory = 268435456 if args.data_only else 536870912
     output = args.output.absolute()
     if output.exists() or output.is_symlink():
         cli.error("choose a fresh output directory")
     # Cargo can run for several minutes. Do not pair an old bridge with a
     # newly edited worker or client when the source checkout is in use.
     sources = snapshot()
-    command = [args.cargo, "rustc", "--example", "ink-web-sandbox", "--release", "--locked",
-               "--no-default-features", "--features", "web-sandbox",
+    command = [args.cargo, "rustc", "--example", example, "--release", "--locked",
+               "--no-default-features", "--features", feature,
                "--target", "wasm32-unknown-unknown", "--message-format=json-render-diagnostics"]
     if args.offline:
         command.append("--offline")
-    command.extend(["--", "-C", "link-arg=--max-memory=536870912", "-C",
+    command.extend(["--", "-C", f"link-arg=--max-memory={memory}", "-C",
                     "link-arg=-zstack-size=8388608", "-C", "strip=symbols"])
-    artifacts = subprocess.check_output(command, cwd=REPO, text=True)
+    env = os.environ.copy()
+    if args.data_only:
+        env["INK_SKIP_SANDBOX_BUILD"] = "1"
+    artifacts = subprocess.check_output(command, cwd=REPO, env=env, text=True)
     binaries = []
     for line in artifacts.splitlines():
         if not line.startswith("{"):
             continue
         item = json.loads(line)
-        if item.get("reason") == "compiler-artifact" and item["target"]["name"].replace("_", "-") == "ink-web-sandbox":
+        if item.get("reason") == "compiler-artifact" and item["target"]["name"].replace("_", "-") == example:
             binaries.extend(Path(name) for name in item["filenames"] if name.endswith(".wasm"))
     if len(binaries) != 1:
         raise RuntimeError("expected one generated worker module")
@@ -68,9 +75,11 @@ def main():
         subprocess.run(["node", "-e", ABI_CHECK, str(module)], check=True)
         digest = hashlib.sha256(module.read_bytes()).hexdigest()
         (stage / "identity.mjs").write_text(f"export const wasmSha256 = '{digest}';\n")
-        for name in ["sandbox.mjs", "worker.mjs", "checkpoints.mjs"]:
+        entry = "data.mjs" if args.data_only else "sandbox.mjs"
+        for name in [entry, "worker.mjs", "checkpoints.mjs", "channel.mjs"]:
             (stage / name).write_bytes(sources[name])
-        info = dict(format=1, bytes=module.stat().st_size, wasm_sha256=digest, memory_max=536870912,
+        info = dict(format=1, bytes=module.stat().st_size, wasm_sha256=digest, memory_max=memory,
+                    data_only=args.data_only, entry=entry,
                     files={p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(stage.iterdir())})
         (stage / "ink-sandbox.json").write_text(json.dumps(info, indent=2) + "\n")
         stage.rename(output)

@@ -1,11 +1,10 @@
 // Native ↔ worker conformance. Private test keys are temporary and never served.
-// With --browser, only the five trusted SDK files are exposed on loopback.
+// With --browser, only the trusted SDK files are exposed on loopback.
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
-import {createServer} from 'node:http';
-import {createRequire} from 'node:module';
+import {inBrowser} from './web_worker_fixture.mjs';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -330,48 +329,11 @@ async function exercise({moduleURL, fixture:f}) {
   }
 }
 
-async function inBrowser(engine,f) {
-  const engines = createRequire(new URL('../bench/gpu/package.json',import.meta.url))('playwright-core');
-  assert(['chromium','firefox','webkit'].includes(engine));
-  const files = new Map(['sandbox.mjs','checkpoints.mjs','worker.mjs','identity.mjs','ink-sandbox.wasm']
-    .map(name=>['/'+name,readFileSync(join(sdk,name))]));
-  const server=createServer((req,res)=>{
-    if(req.url==='/'){
-      res.writeHead(200,{'Content-Type':'text/html',
-        'Content-Security-Policy':"default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; img-src data:"})
-        .end('<link rel="icon" href="data:,"><title>Ink worker check</title>');
-    }else if(files.has(req.url)){
-      res.writeHead(200,{'Content-Type':req.url.endsWith('.wasm')?'application/wasm':'text/javascript'})
-        .end(files.get(req.url));
-    }else res.writeHead(404).end();
-  });
-  await new Promise((ok,error)=>server.on('error',error).listen(0,'127.0.0.1',ok));
-  const base='http://127.0.0.1:'+server.address().port+'/';
-  let browser;
-  try {
-    const launch = {headless:true};
-    if(engine==='chromium'){
-      launch.chromiumSandbox=true;
-      launch.executablePath=process.env.INK_CHROME??(process.platform==='darwin'?'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome':undefined);
-    }
-    browser=await engines[engine].launch(launch);
-    const page=await browser.newPage();
-    const errors=[];
-    page.on('pageerror',e=>errors.push(e.message));
-    await page.goto(base);
-    const result=await page.evaluate(exercise,{moduleURL:base+'sandbox.mjs',fixture:f});
-    assert.deepEqual(errors,[]);
-    return {engine,version:browser.version(),...result};
-  } finally {
-    await browser?.close();
-    server.close();
-  }
-}
 
 try {
   const f=fixture();
   if (!args.length) {
-    for (const name of ['sandbox.mjs','worker.mjs','identity.mjs','checkpoints.mjs']) {
+    for (const name of ['sandbox.mjs','channel.mjs','worker.mjs','identity.mjs','checkpoints.mjs']) {
       copyFileSync(join(sdk,name),file(name));
     }
     // A minimal valid Wasm module is still the wrong trusted interpreter.
@@ -379,7 +341,7 @@ try {
     const bad = await import(pathToFileURL(file('sandbox.mjs')).href);
     await assert.rejects(bad.createSandbox({local:true}),/runtime digest differs/);
   }
-  const outcome=args.length ? await inBrowser(args[1],f) :
+  const outcome=args.length ? await inBrowser(args[1], sdk, 'sandbox.mjs', exercise, f) :
     {engine:'node',version:process.version,...await exercise({moduleURL:pathToFileURL(join(sdk,'sandbox.mjs')).href,fixture:f})};
   console.log(JSON.stringify({...outcome,snapshot_sha256:digest(Buffer.from(f.expected))}));
 } finally {

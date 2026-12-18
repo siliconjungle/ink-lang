@@ -10,6 +10,8 @@ use zeroize::Zeroizing;
 const HELP: &str = r#"ink registry keygen KEY | public KEY
 ink registry init DIR --id ID --root KEY -o TRUST [--ttl SECONDS]
 ink registry grant DIR PACKAGE PUBLIC_KEY --root KEY [--ttl SECONDS]
+ink registry pack-data HOST.inki POLICY.json VERSION ITEMS.json -o PACK
+ink registry load-data HOST.inki POLICY.json PACK ACCESS [--sha256 DIGEST] [-o DOCUMENT]
 ink registry sign ARCHIVE --key KEY -o ATTESTATION
 ink registry publish DIR ARCHIVE --signature ATTESTATION --root KEY [--ttl SECONDS]
 ink registry revoke DIR publisher PUBLIC_KEY --root KEY [--ttl SECONDS]
@@ -235,6 +237,13 @@ fn operator(op: &str, args: &[String]) -> LangResult<()> {
         "releases":c.releases.len(),"revoked_publishers":c.revoked_publishers.len(),"revoked_archives":c.revoked_archives.len()}),
     )
 }
+fn profile(api: &str, policy: &str) -> LangResult<data::Profile> {
+    data::Profile::from_interface(
+        &local::read(Path::new(policy), 1 << 20)?,
+        &local::read(Path::new(api), MAX_CATALOG)?,
+    )
+}
+
 pub fn command(args: &[String]) -> LangResult<()> {
     let Some((op, args)) = args.split_first() else {
         return Err(HELP.into());
@@ -318,10 +327,35 @@ pub fn command(args: &[String]) -> LangResult<()> {
             )?;
             show(proof)
         }
+        ("pack-data", [api, policy, version, items, tail @ ..]) => {
+            let f = flags(tail, &["-o"])?;
+            let out = path(&f, "-o")?;
+            let profile = profile(api, policy)?;
+            let version = Version::parse(version).map_err(|e| e.to_string())?;
+            let items = decode(&local::read(Path::new(items), MAX_ARCHIVE)?, MAX_ARCHIVE)?;
+            let bytes = profile.pack(version, items)?;
+            local::write(out, &bytes, false)?;
+            show(
+                serde_json::json!({"format":data::RELEASE,"sha256":fingerprint(&bytes),"bytes":bytes.len()}),
+            )
+        }
+        ("load-data", [api, policy, file, tail @ ..]) => {
+            let f = access(tail, &["--sha256", "-o"])?;
+            let profile = profile(api, policy)?;
+            let bytes = local::read(Path::new(file), profile.max_bytes())?;
+            client(&f, |c| {
+                let verified = c.load_data(&profile, &bytes, f.get("--sha256").copied())?;
+                c.ensure_fresh(now()?)?;
+                if let Some(out) = f.get("-o") {
+                    local::write(Path::new(out), &verified.document.encode()?, false)?;
+                }
+                show(serde_json::json!({"receipt": verified.receipt,"items":verified.items}))
+            })
+        }
         ("verify", [file, tail @ ..]) => {
             let f = access(tail, &[])?;
             let bytes = local::read(Path::new(file), MAX_ARCHIVE)?;
-            client(&f, |c| show(c.verify_archive(&bytes)?))
+            client(&f, |c| show(c.verify_object(&bytes)?))
         }
         ("list", args) => {
             let (query, tail) = match args {
@@ -351,7 +385,7 @@ pub fn command(args: &[String]) -> LangResult<()> {
                 if op == "vendor" {
                     return show(c.vendor(name, &version, pin, output)?);
                 }
-                let (bytes, receipt) = c.fetch(name, &version, pin)?;
+                let (bytes, receipt) = c.fetch_object(name, &version, pin)?;
                 c.check_clock(now()?)?;
                 local::write(output, &bytes, false)?;
                 show(receipt)

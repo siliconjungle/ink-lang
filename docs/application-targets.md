@@ -218,7 +218,8 @@ Workshop subscription alone gives code no runtime permission.
 For a restricted device, compile the trusted model ahead of time and supply
 platform-owned adapters for input, storage, audio, display, account entitlements
 and asset lifetimes. Keep a build option with no user executable content.
-A second option can allow prevalidated data packs only. Only enable bounded
+The [signed data reader](data-packs.md) also supports a typed content profile
+with author-supplied values and host-supplied schemas. Only enable bounded
 interpreted programs if allowed for that platform and release. Avoid assuming
 that a particular source of downloads, JIT, arbitrary file access, or an
 in-process compiler is available. Test suspend/resume, user changes,

@@ -955,3 +955,6 @@ fn offline_age_is_independent_and_successful_observations_resist_clock_rewind() 
     assert!(Client::connect(None, &f.trust, &cache, START + 11).is_err());
     assert!(Client::connect(Some(&f.source), &f.trust, &cache, START + 11).is_ok());
 }
+
+#[path = "package_registry/data.rs"]
+mod data_packs;

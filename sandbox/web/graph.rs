@@ -126,9 +126,9 @@ impl Host {
                 serde_json::from_slice(save).map_err(|_| "invalid composition save")?;
             Composition::resume(plan, members, budget, checkpoint)?
         };
-        let provenance = self.trust.as_ref().map(|_| &receipts);
+        let provenance = self.registry.trust.as_ref().map(|_| &receipts);
         let reply = encoded(json!({"description":graph.description(),"provenance":provenance}))?;
-        self.digests = receipts.into_values().map(|r| r.release.sha256).collect();
+        self.registry.digests = receipts.into_values().map(|r| r.release.sha256).collect();
         self.graph = Some(graph);
         Ok(reply)
     }

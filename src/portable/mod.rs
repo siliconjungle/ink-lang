@@ -69,7 +69,7 @@ impl Definition {
         self.defaults.insert(name.into(), value);
         Ok(self)
     }
-    fn layout(&self) -> LangResult<Layout> {
+    pub(crate) fn layout(&self) -> LangResult<Layout> {
         let shape = wire::descriptor(&self.shape);
         let schema =
             serde_json::to_vec(&("ink-portable-v1", &self.id, self.version, &self.role, shape))
@@ -82,8 +82,11 @@ impl Definition {
         })
     }
     pub fn encode(&self, value: Value) -> LangResult<Record> {
+        self.encode_with(&self.layout()?, value)
+    }
+    pub(crate) fn encode_with(&self, layout: &Layout, value: Value) -> LangResult<Record> {
         let data = wire::encode(
-            &self.layout()?,
+            layout,
             &Logical {
                 version: 1,
                 tables: vec![vec![(json!(0), value)]],
@@ -99,10 +102,21 @@ impl Definition {
         })
     }
     pub fn decode(&self, record: &Record) -> LangResult<Value> {
+        self.decode_with(&self.layout()?, record, limits().values)
+    }
+    pub(crate) fn decode_with(
+        &self,
+        layout: &Layout,
+        record: &Record,
+        values: usize,
+    ) -> LangResult<Value> {
         if self.id != record.type_id || self.version != record.schema {
             return Err("portable type or version mismatch".into());
         }
-        let mut data = wire::decode(&self.layout()?, &record.data, limits())?;
+        let mut bound = limits();
+        // The wire table includes a synthetic key alongside the public value.
+        bound.values = bound.values.min(values.saturating_add(1));
+        let mut data = wire::decode(layout, &record.data, bound)?;
         if data.version != 1
             || !data.outbox.is_empty()
             || data.tables.len() != 1

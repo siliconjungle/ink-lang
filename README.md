@@ -141,7 +141,9 @@ through a private preview of an expression or transaction.
 [Offline packages](docs/packages.md) provide versioned dependencies, explicit exports,
 checked public interfaces and portable source archives.
 [Signed catalogs](docs/package-registry.md) support publisher verification,
-mirroring and revocation on storage you choose. Use `ink module-limits`
+mirroring and revocation on storage you choose. [Signed data packs](docs/data-packs.md)
+let the host accept typed records and links with no guest execution.
+Use `ink module-limits`
 for the source and executable limits of this build. See [sandboxing](docs/sandbox.md)
 for metered execution, the [worker SDK](docs/web-sandbox.md) for browsers
 and Node, the [supervised worker](docs/desktop-sandbox.md) for desktop

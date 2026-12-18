@@ -13,5 +13,8 @@ mod package_registry;
 #[path = "../../src/packages/mod.rs"]
 mod packages;
 #[allow(dead_code, unused_imports)]
+#[path = "../../src/portable/mod.rs"]
+mod portable;
+#[allow(dead_code, unused_imports)]
 #[path = "../../src/sandbox/mod.rs"]
 mod sandbox;

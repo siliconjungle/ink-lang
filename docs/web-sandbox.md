@@ -7,6 +7,9 @@ bytes come from and when to refresh them. No registry, account or application
 framework is required.
 Desktop Rust hosts can use the [same protocol in a supervised child](desktop-sandbox.md).
 
+To accept typed records and links without any package execution, build the
+[standalone data reader](data-packs.md#browser-and-node-reader) instead.
+
 ## Build
 
 ~~~sh

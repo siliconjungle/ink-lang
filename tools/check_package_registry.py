@@ -95,7 +95,7 @@ if(data.next){
 const head=data.next??data;
 check('catalog',head.catalog,head.catalog.authority,head.signature);
 for(const {release,signature} of head.catalog.releases)
-    check('release',release,release.publisher,signature);
+    check(release.format===2?'data.release':'release',release,release.publisher,signature);
 """
 
 
@@ -159,8 +159,29 @@ def exercise(ink, base, server):
     assert server.objects[HEAD] == prior
     server.conflict = False
     call("registry", "mirror", mirror, *access)
+    # Signed data and executable archives share the same transport and storage.
+    api, pack, sig, received = [base / k for k in ("host.inki", "counts", "attestation", "received")]
+    rules = "examples/data/counter-policy.json"
+    call("package", "api", ENTRY, "-o", api)
+    meta = call("registry", "pack-data", api, rules, "1.0.0", "examples/data/readings.json", "-o", pack)
+    call("registry", "grant", registry, "sample.readings", publisher, *root)
+    call("registry", "sign", pack, "--key", author, "-o", sig)
+    call("registry", "publish", registry, pack, "--signature", sig, *root)
+    assert call("registry", "mirror", mirror, *access)["active_objects"] == 2
+    run(["node", "-e", VERIFY], input=server.objects[HEAD], check=True)
+    call("registry", "fetch", "sample.readings", "^1", "--sha256", meta["sha256"], *remote, "-o", received)
+    assert received.read_bytes() == pack.read_bytes()
+    read = ["registry", "load-data", api, rules, received]
+    values = call(*read, *remote)
+    assert values["items"][1]["value"]["value"] == 55
+    assert call(*read, *policy, "--offline") == values
+    call("registry", "vendor", "sample.readings", "^1", *remote, "-o", base / "invalid", reject="data pack")
+    if call("sandbox", "status")["available"]:
+        call("sandbox", "inspect", received, *remote, reject="data pack")
     call("registry", "revoke", registry, "publisher", publisher, *root)
     assert call("registry", "mirror", mirror, *access)["active_objects"] == 0
+    call(*read, *remote, reject="revoked")
+    call(*read, *policy, "--offline", reject="revoked")
     call("registry", "verify", copy, *remote, reject="revoked")
     call("registry", "verify", copy, *policy, "--offline", reject="revoked")
     server.objects[HEAD] = prior
@@ -180,7 +201,7 @@ def exercise(ink, base, server):
     call("registry", "verify", copy, "--trust", new, "--cache", base / "reader-cache",
          "--offline", reject="revoked")
     print(json.dumps(dict(independent_verification="Node Ed25519", requests=len(server.ops),
-                         content=digest, published_objects=2, revocation=True, rollback=True, rotation=True)))
+                         content=digest, data=meta["sha256"], published_objects=3, revocation=True, rollback=True, rotation=True)))
 
 
 if __name__ == "__main__":

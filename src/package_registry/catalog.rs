@@ -175,6 +175,7 @@ impl Catalog {
         let mut grants = BTreeMap::new();
         let mut keys = BTreeSet::new();
         let mut packages = BTreeMap::new();
+        let mut formats = BTreeMap::new();
         let mut archives = BTreeSet::new();
         for grant in &self.grants {
             let public = grant.validated_key()?;
@@ -194,8 +195,16 @@ impl Catalog {
                     r.package.name
                 ));
             }
+            if formats
+                .insert(&r.package.name, r.format)
+                .is_some_and(|kind| kind != r.format)
+            {
+                return Err("cannot change the release kind of a package".into());
+            }
             for dep in &r.dependencies {
-                if packages.get(&(&dep.name, &dep.version)) != Some(&dep) {
+                if formats.get(&dep.name) != Some(&FORMAT)
+                    || packages.get(&(&dep.name, &dep.version)) != Some(&dep)
+                {
                     return Err(format!(
                         "missing or different published dependency {} {}",
                         dep.name, dep.version
@@ -516,18 +525,29 @@ impl VerifiedCatalog {
             .ok_or("archive digest is absent from the signed catalog")?;
         self.admitted(*i)
     }
+    /// Source-only gate used by the compiler, vendor and sandbox paths.
     pub fn verify_archive(&self, bytes: &[u8]) -> LangResult<Receipt> {
+        if bytes.starts_with(data::MAGIC) {
+            return Err("expected a source archive, found a data pack".into());
+        }
+        self.verify_object(bytes)
+    }
+    /// Check transport provenance only. Use data::Profile::open before consuming data.
+    pub fn verify_object(&self, bytes: &[u8]) -> LangResult<Receipt> {
         if bytes.is_empty() || bytes.len() > MAX_ARCHIVE {
             return Err("invalid archive size".into());
         }
         let attestation = self.pinned(&fingerprint(bytes))?;
         attestation.check_bytes(bytes)?;
+        Ok(self.receipt(attestation))
+    }
+    pub(super) fn receipt(&self, attestation: &Attestation) -> Receipt {
         let c = &self.signed.catalog;
-        Ok(Receipt {
+        Receipt {
             registry: c.registry.clone(),
             authority: c.authority.clone(),
             sequence: c.sequence,
             release: attestation.release.clone(),
-        })
+        }
     }
 }

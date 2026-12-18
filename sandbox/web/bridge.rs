@@ -1,14 +1,14 @@
 //! Shared browser, Node and desktop worker protocol. The outer Wasm module
 //! and the native child both host the metered interpreter and signed catalog
 //! verifier. No downloaded byte goes to a platform code loader.
-use crate::package_registry::{
-    AuthorityRotation, Receipt, SignedCatalog, Trust, VerifiedCatalog, MAX_CATALOG,
-};
+use crate::package_registry::{Receipt, Trust};
 use crate::sandbox::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use serde_json::Value;
 use std::collections::BTreeMap;
+#[path = "authority.rs"]
+mod authority;
 #[path = "graph.rs"]
 mod graph;
 use composition::{Budget, Composition, Plan};
@@ -81,11 +81,7 @@ enum Command {
 #[derive(Default)]
 pub(super) struct Host {
     configured: bool,
-    trust: Option<Trust>,
-    catalog: Option<VerifiedCatalog>,
-    expires: u64,
-    observed: u64,
-    digests: Vec<String>,
+    registry: authority::Registry,
     session: Option<Session>,
     graph: Option<Composition>,
 }
@@ -112,19 +108,6 @@ impl Host {
         }
         Ok(())
     }
-    fn current(&self, now: u64) -> Result<Option<&VerifiedCatalog>> {
-        if self.trust.is_none() {
-            return Ok(None);
-        }
-        let verified = self.catalog.as_ref().ok_or("verified catalog required")?;
-        if now >= self.expires || now < verified.snapshot().catalog.issued {
-            return Err("catalog expired or clock changed".into());
-        }
-        for digest in &self.digests {
-            verified.pinned(digest)?;
-        }
-        Ok(Some(verified))
-    }
     fn check_input(&self, now: u64, bytes: &[u8], limits: &Limits) -> Result<Option<Receipt>> {
         if self.session.is_some() || self.graph.is_some() {
             return Err("one package per worker or one composition, close before switching".into());
@@ -133,93 +116,10 @@ impl Host {
         if bytes.len() > limits.archive_bytes as usize {
             return Err("archive exceeds sandbox limit".into());
         }
-        self.current(now)?
+        self.registry
+            .current(now)?
             .map(|v| v.verify_archive(bytes))
             .transpose()
-    }
-    fn refresh(
-        &mut self,
-        bytes: &[u8],
-        previous: &[u8],
-        previous_signature: Option<&str>,
-        now: u64,
-        offline: bool,
-    ) -> Result<Reply> {
-        let trust = self.trust.as_ref().ok_or("local preview has no registry")?;
-        let cached;
-        let trust = if offline {
-            if bytes != previous || previous_signature.is_none() {
-                return Err("offline reuse requires the saved signed checkpoint".into());
-            }
-            cached = trust.offline()?;
-            &cached
-        } else {
-            trust
-        };
-        let old = if previous.is_empty() {
-            None
-        } else {
-            Some(SignedCatalog::from_bytes(previous)?)
-        };
-        if old.as_ref().map(|s| s.signature.as_str()) != previous_signature {
-            return Err("inconsistent catalog checkpoint".into());
-        }
-        let verified = SignedCatalog::from_bytes(bytes)?.verify(trust, now, old.as_ref())?;
-        if let Some(c) = &self.catalog {
-            verified.snapshot().progresses(c.snapshot())?;
-        }
-        let active = self.digests.iter().all(|id| verified.pinned(id).is_ok());
-        if !active {
-            if let Some(session) = &mut self.session {
-                session.disable();
-            }
-            if let Some(graph) = &mut self.graph {
-                for id in graph.description().order.clone() {
-                    graph.disable(&id)?;
-                }
-            }
-        }
-        let head = &verified.snapshot().catalog;
-        self.expires = head
-            .expires
-            .min(head.issued.saturating_add(trust.max_age_seconds));
-        let reply = encoded(
-            json!({"sequence":head.sequence,"active":active,"expires":self.expires,
-            "signature":verified.snapshot().signature,"observed":now}),
-        )?;
-        self.catalog = Some(verified);
-        Ok(reply)
-    }
-    fn rotate(
-        &self,
-        bytes: &[u8],
-        aux: &[u8],
-        len: usize,
-        signature: Option<&str>,
-        now: u64,
-    ) -> Result<Reply> {
-        let trust = self.trust.as_ref().ok_or("local preview has no registry")?;
-        if len > MAX_CATALOG || len > aux.len() || aux.len() - len > MAX_CATALOG {
-            return Err("rotation checkpoint size".into());
-        }
-        let (before, head) = aux.split_at(len);
-        let old = (!before.is_empty())
-            .then(|| SignedCatalog::from_bytes(before))
-            .transpose()?;
-        if old.as_ref().map(|s| s.signature.as_str()) != signature {
-            return Err("inconsistent catalog checkpoint".into());
-        }
-        if let Some(active) = &self.catalog {
-            old.as_ref()
-                .ok_or("missing rotation checkpoint")?
-                .progresses(active.snapshot())?;
-        }
-        let head = (!head.is_empty())
-            .then(|| SignedCatalog::from_bytes(head))
-            .transpose()?;
-        let rotation = AuthorityRotation::from_bytes(bytes)?;
-        let (policy, verified) = rotation.verify(trust, now, old.as_ref(), head.as_ref())?;
-        encoded(json!({"trust":policy,"head":verified.snapshot(),"observed":now}))
     }
     fn session(&mut self) -> Result<&mut Session> {
         self.session
@@ -238,8 +138,8 @@ impl Host {
         if !self.configured && !matches!(command, Command::Configure { .. }) {
             return Err("configure a sandbox worker first".into());
         }
-        if self.trust.is_some() && now < self.observed {
-            self.expires = 0;
+        if self.registry.trust.is_some() && now < self.registry.observed {
+            self.registry.expires = 0;
             if !matches!(
                 command,
                 Command::Save
@@ -250,7 +150,7 @@ impl Host {
                 return Err("registry clock moved backwards".into());
             }
         }
-        self.observed = self.observed.max(now);
+        self.registry.observed = self.registry.observed.max(now);
         match command {
             Command::Configure { local, trust } => {
                 if self.configured || local == trust.is_some() {
@@ -266,7 +166,7 @@ impl Host {
                     }
                 }
                 self.configured = true;
-                self.trust = trust;
+                self.registry.trust = trust;
                 encoded(json!({"format":1,"local":local,"guest_sha256":guest_digest()}))
             }
             Command::Catalog {
@@ -276,15 +176,32 @@ impl Host {
                 // Retain the last head for rollback detection, but suspend
                 // admission until a fresh verification has succeeded. This
                 // applies even to callers using the transport directly.
-                self.expires = 0;
-                self.refresh(payload, aux, previous_signature.as_deref(), now, offline)
+                self.registry.expires = 0;
+                let (reply, active) = self.registry.refresh(
+                    payload,
+                    aux,
+                    previous_signature.as_deref(),
+                    now,
+                    offline,
+                )?;
+                if !active {
+                    if let Some(session) = &mut self.session {
+                        session.disable();
+                    }
+                    if let Some(graph) = &mut self.graph {
+                        for id in graph.description().order.clone() {
+                            graph.disable(&id)?;
+                        }
+                    }
+                }
+                Ok(reply)
             }
             Command::Rotate {
                 previous_signature,
                 previous_bytes,
             } => {
-                self.expires = 0;
-                self.rotate(
+                self.registry.expires = 0;
+                self.registry.rotate(
                     payload,
                     aux,
                     previous_bytes,
@@ -309,7 +226,7 @@ impl Host {
                     json!({"report":session.report(),"usage":session.preparation(),"provenance":receipt,
                     "version":session.save().version}),
                 )?;
-                self.digests = receipt.into_iter().map(|r| r.release.sha256).collect();
+                self.registry.digests = receipt.into_iter().map(|r| r.release.sha256).collect();
                 self.session = Some(session);
                 Ok(reply)
             }
@@ -327,16 +244,16 @@ impl Host {
                 aux,
             ),
             Command::Step { inputs } => {
-                self.current(now)?;
+                self.registry.current(now)?;
                 encoded(self.composition()?.propose(&inputs)?)
             }
             Command::Propose { entry, arguments } => {
-                self.current(now)?;
+                self.registry.current(now)?;
                 let (ticket, outcome) = self.session()?.propose(&entry, &arguments)?;
                 encoded(json!({"ticket":ticket,"outcome":outcome}))
             }
             Command::Accept { ticket } => {
-                if let Err(error) = self.current(now) {
+                if let Err(error) = self.registry.current(now) {
                     let _ = self.reject(ticket);
                     return Err(error);
                 }
@@ -370,7 +287,7 @@ impl Host {
                 )
             }
             Command::Pending { member } => {
-                self.current(now)?;
+                self.registry.current(now)?;
                 encoded(&self.member(member.as_deref())?.save().pending)
             }
             Command::Acknowledge {
@@ -378,7 +295,7 @@ impl Host {
                 position,
                 member,
             } => {
-                self.current(now)?;
+                self.registry.current(now)?;
                 let commit = commit.parse().map_err(|_| "bad commit cursor")?;
                 let position = position.parse().map_err(|_| "bad position cursor")?;
                 match member {
@@ -395,7 +312,7 @@ impl Host {
                 encoded(true)
             }
             Command::Recover { member } => {
-                self.current(now)?;
+                self.registry.current(now)?;
                 match member {
                     Some(id) => self.composition()?.recover(&id)?,
                     None => self.session()?.recover()?,
@@ -407,65 +324,5 @@ impl Host {
 }
 
 #[cfg(target_arch = "wasm32")]
-mod abi {
-    use super::*;
-    use std::cell::RefCell;
-    #[derive(Default)]
-    struct State {
-        host: Host,
-        slots: [Vec<u8>; 3],
-        output: Vec<u8>,
-    }
-    thread_local! {static STATE:RefCell<State>=RefCell::new(State::default());}
-    // Each buffer belongs to this instance. JS must copy bytes before the
-    // next call, which may grow linear memory. No host-provided pointer is used.
-    #[no_mangle]
-    pub extern "C" fn ink_reserve(index: usize, len: usize) -> usize {
-        if index >= CAP.len() || len > CAP[index] {
-            return 0;
-        }
-        STATE.with(|s| {
-            let mut state = s.borrow_mut();
-            let bytes = &mut state.slots[index];
-            bytes.clear();
-            if bytes.try_reserve_exact(len).is_err() {
-                return 0;
-            }
-            bytes.resize(len, 0);
-            bytes.as_mut_ptr() as usize
-        })
-    }
-    #[no_mangle]
-    pub extern "C" fn ink_dispatch(now: u64) -> u32 {
-        STATE.with(|s| {
-            let mut state = s.borrow_mut();
-            let State {
-                host,
-                slots,
-                output,
-            } = &mut *state;
-            let (kind, value) = match host.handle(&slots[0], &slots[1], &slots[2], now) {
-                Ok(Reply::Json(bytes)) => (1, bytes),
-                Ok(Reply::Save(bytes)) => (2, bytes),
-                Err(e) => (0, e.chars().take(4096).collect::<String>().into_bytes()),
-            };
-            for buf in slots {
-                if buf.capacity() > 1 << 20 {
-                    *buf = Vec::new()
-                } else {
-                    buf.clear()
-                }
-            }
-            *output = value;
-            kind
-        })
-    }
-    #[no_mangle]
-    pub extern "C" fn ink_response_ptr() -> usize {
-        STATE.with(|s| s.borrow().output.as_ptr() as usize)
-    }
-    #[no_mangle]
-    pub extern "C" fn ink_response_len() -> usize {
-        STATE.with(|s| s.borrow().output.len())
-    }
-}
+#[path = "abi.rs"]
+mod abi;

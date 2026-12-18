@@ -511,11 +511,41 @@ impl<'a> Client<'a> {
         self.ensure_fresh(self.observed)?;
         Ok(receipt)
     }
-    /// Read-only point-in-time metadata. For admission use Client::verify_archive or Client::fetch.
+    /// Check transport provenance for either format. This never authorizes execution.
+    pub fn verify_object(&self, bytes: &[u8]) -> LangResult<Receipt> {
+        let receipt = self.catalog.verify_object(bytes)?;
+        self.ensure_fresh(self.observed)?;
+        Ok(receipt)
+    }
+    /// Release typed data only if the same checkpoint is still current.
+    pub fn load_data(
+        &self,
+        profile: &data::Profile,
+        bytes: &[u8],
+        pin: Option<&str>,
+    ) -> LangResult<data::VerifiedData> {
+        let data = profile.open(&self.catalog, bytes, pin)?;
+        self.ensure_fresh(self.observed)?;
+        Ok(data)
+    }
+    /// Read-only point-in-time metadata. Recheck freshness before committing a change.
     pub fn catalog(&self) -> &VerifiedCatalog {
         &self.catalog
     }
     pub fn fetch(
+        &self,
+        name: &str,
+        version: &VersionReq,
+        pin: Option<&str>,
+    ) -> LangResult<(Vec<u8>, Receipt)> {
+        let value = self.fetch_object(name, version, pin)?;
+        if value.1.release.format != FORMAT {
+            return Err("expected a source archive, found a data pack".into());
+        }
+        Ok(value)
+    }
+    /// Fetch signed bytes for storage. No schema admission or source execution.
+    pub fn fetch_object(
         &self,
         name: &str,
         version: &VersionReq,
@@ -545,7 +575,7 @@ impl<'a> Client<'a> {
         let hash = &a.release.sha256;
         let limit = a.release.bytes as usize;
         if let Some(bytes) = self.cache.archive(hash, limit)? {
-            let receipt = self.catalog.verify_archive(&bytes)?;
+            let receipt = self.catalog.verify_object(&bytes)?;
             return Ok((bytes, receipt));
         }
         let source = self.source.ok_or("archive unavailable offline")?;
@@ -555,7 +585,7 @@ impl<'a> Client<'a> {
         if bytes.len() != limit || fingerprint(&bytes) != *hash {
             return Err("downloaded archive does not match signed release".into());
         }
-        let receipt = self.catalog.verify_archive(&bytes)?;
+        let receipt = self.catalog.verify_object(&bytes)?;
         self.cache.put_archive(hash, &bytes)?;
         Ok((bytes, receipt))
     }

@@ -81,6 +81,13 @@ impl Document {
         Ok(bytes)
     }
     pub fn decode(bytes: &[u8]) -> LangResult<Self> {
+        Self::decode_limited(bytes, MAX_ITEMS, MAX_ITEMS * MAX_LINKS)
+    }
+    pub(crate) fn decode_limited(
+        bytes: &[u8],
+        max_records: usize,
+        mut remaining_links: usize,
+    ) -> LangResult<Self> {
         if bytes.len() < 52 || bytes.len() > MAX_DOCUMENT {
             return Err("invalid portable document size".into());
         }
@@ -94,7 +101,7 @@ impl Document {
         }
         let revision = u64::from_le_bytes(r.take(8)?.try_into().unwrap());
         let count = r.number()? as usize;
-        if count > MAX_ITEMS {
+        if count > MAX_ITEMS.min(max_records) {
             return Err("too many portable records".into());
         }
         let mut entries = BTreeMap::new();
@@ -112,6 +119,9 @@ impl Document {
             if schema == 0 || n > MAX_LINKS {
                 return Err("invalid schema or link count".into());
             }
+            remaining_links = remaining_links
+                .checked_sub(n)
+                .ok_or("portable link budget exhausted")?;
             let mut links = BTreeSet::new();
             for _ in 0..n {
                 let target = r.key()?;

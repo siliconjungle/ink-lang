@@ -10,6 +10,9 @@ authorizes each package name and signs the list of releases and revocations.
 Recipients choose the trust anchor, source, cache, freshness limits and local
 policy. A valid signature confers **no execution permission**. Pass downloaded
 code through the [metered sandbox](sandbox.md), including compilation.
+For [data-only packs](data-packs.md), the recipient checks every record against
+its own trusted schemas. `registry verify` and `fetch` check provenance for
+either format. Use `registry load-data` to check content against those schemas.
 
 ## End-to-end example
 
@@ -242,13 +245,20 @@ Versions are strings. Arrays retain order.
 | Domain or structure | Fields in order |
 | --- | --- |
 | `ink.release.v1` | `format, publisher, package, sha256, bytes, dependencies` |
+| `ink.data.release.v1` | `format, publisher, package, sha256, bytes, dependencies` |
 | Package or dependency binding | `name, version, unit_sha256` |
 | Release attestation | `release, signature` |
 | `ink.catalog.v1` | `format, registry, authority, sequence, issued, expires, grants, releases, revoked_publishers, revoked_archives` |
 | Grant | `package, publisher` |
 | Catalog envelope | `catalog, signature` |
 
-Each release binds every transitive unit digest from the package lock in
+A format-2 data release uses the second domain. It has an empty dependency
+list and the SHA-256 of the complete pack for both hashes. All versions of
+a name keep the same format within a catalog. An older verifier that only
+understands source packages rejects mixed catalogs. Use separate catalogs
+while older clients still need source updates.
+
+Each format-1 source release binds every transitive unit digest from the package lock in
 ascending name order. Publish dependencies first. The same signed release
 can enter a second independently operated catalog if that operator authorizes
 the key and all dependencies. No URL is signed. The catalog scope is signed.

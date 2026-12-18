@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod catalog;
+pub mod data;
 mod rotation;
 pub use catalog::{Catalog, Change, Grant, Receipt, SignedCatalog, Trust, VerifiedCatalog};
 pub use rotation::AuthorityRotation;
@@ -162,6 +163,9 @@ pub struct Release {
 }
 impl Release {
     fn describe(bytes: &[u8], publisher: &str) -> LangResult<Self> {
+        if bytes.starts_with(data::MAGIC) {
+            return data::describe(bytes, publisher);
+        }
         let archive: Archive = decode(bytes, MAX_ARCHIVE)?;
         // Structural checks and hash binding only. The restricted compiler is
         // the sole authority over untrusted source semantics.
@@ -193,12 +197,17 @@ impl Release {
         Ok(release)
     }
     fn validate(&self) -> LangResult<()> {
-        if self.format != FORMAT
+        if !matches!(self.format, FORMAT | data::RELEASE)
             || self.bytes == 0
             || self.bytes as usize > MAX_ARCHIVE
             || self.dependencies.len() > 128
         {
             return Err("invalid release format or limits".into());
+        }
+        if self.format == data::RELEASE
+            && (!self.dependencies.is_empty() || self.package.unit_sha256 != self.sha256)
+        {
+            return Err("data releases must be self-contained".into());
         }
         self.package.validate()?;
         parse_hex::<32>(&self.sha256)?;
@@ -212,9 +221,14 @@ impl Release {
         }
         Ok(())
     }
-    /// Exact v1 signing bytes for an external signing implementation.
+    /// Exact signing bytes for an external signing implementation.
     pub fn signing_bytes(&self) -> LangResult<Vec<u8>> {
-        message(RELEASE_DOMAIN, self)
+        let domain: &[u8] = match self.format {
+            FORMAT => RELEASE_DOMAIN,
+            data::RELEASE => b"ink.data.release.v1\0",
+            _ => return Err("unsupported release format".into()),
+        };
+        message(domain, self)
     }
 }
 
