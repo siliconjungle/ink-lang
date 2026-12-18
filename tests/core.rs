@@ -36,6 +36,8 @@ fn executable_structure_budget_covers_large_flat_modules_and_stays_bounded() {
     assert_eq!(decoded.program().functions.len(), 1024);
 
     program.functions = functions(2_048);
+    assert!(CheckedModule::from_source(program.clone()).is_ok());
+    program.functions = functions(8_192);
     let error = CheckedModule::from_source(program).err().unwrap();
     assert!(error.contains("executable core structure size limit exceeded"));
 }
