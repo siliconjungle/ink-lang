@@ -20,7 +20,11 @@ path = "src/bin/ink.rs"
 members = []
 exclude = ["abi", "native-support", "runtime", "planner", "core", "lowerings/rust", "lowerings/wasm", "lowerings/gpu", "lowerings/js", "build", "build/**", "reports", "reports/**"]
 
+[features]
+bundled-sandbox = []
+
 [dependencies]
+wasmi = { version = "2.0.6", default-features = false, features = ["stable", "std", "validate", "deterministic", "portable-dispatch"] }
 ink-abi = { path = "abi" }
 ink-runtime = { path = "runtime" }
 ink-core = { path = "core" }

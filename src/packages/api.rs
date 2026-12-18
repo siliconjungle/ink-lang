@@ -172,7 +172,14 @@ pub(super) fn compile(
                     .chain(&p.keeps)
                     .find(|f| &f.name == name)
                     .ok_or_else(missing)?;
-                s.result = Some(binding.ty.clone());
+                s.result = Some(match &binding.ty {
+                    Type::Table(key, value)
+                        if **key == Type::U32 && loaded.value_states.contains(name) =>
+                    {
+                        (**value).clone()
+                    }
+                    ty => ty.clone(),
+                });
             }
             _ => return Err(missing()),
         }

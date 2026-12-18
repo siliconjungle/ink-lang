@@ -89,6 +89,8 @@ pub mod distribution;
 /// Filesystem/source module assembly belongs to the distribution.
 pub mod modules;
 pub mod packages;
+pub mod sandbox;
+pub mod portable;
 pub mod render;
 
 pub mod representations;

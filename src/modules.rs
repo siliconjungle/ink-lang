@@ -102,6 +102,8 @@ pub struct Declaration {
 }
 pub struct Loaded {
     pub package_exports: Option<BTreeSet<String>>,
+    /// Authored cell roots. Their one-key executable table is private to lowering.
+    pub value_states: BTreeSet<String>,
     pub program: Program,
     pub files: Vec<SourceFile>,
     pub type_names: SourceTypeNames,
@@ -1256,6 +1258,24 @@ fn load_impl(
             }
         }
     }
+    let value_states = surface
+        .program
+        .states
+        .iter()
+        .filter_map(|state| {
+            let mut ty = &state.ty;
+            // Resolve ordinary aliases for source descriptions. Elaboration checks
+            // alias recursion and remains authoritative for types and state layout.
+            for _ in 0..64 {
+                let Type::Named(n) = ty else { break };
+                let Some(next) = surface.aliases.get(n) else {
+                    break;
+                };
+                ty = next;
+            }
+            (!matches!(ty, Type::Table(..))).then(|| state.name.clone())
+        })
+        .collect();
     let program = surface
         .elaborate()
         .map_err(|e| format!("{}: {e}", loader.nodes[0].path.display()))?;
@@ -1300,6 +1320,7 @@ fn load_impl(
     }
     Ok(Loaded {
         package_exports: None,
+        value_states,
         program,
         files,
         type_names,

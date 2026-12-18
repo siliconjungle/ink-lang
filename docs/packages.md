@@ -26,7 +26,7 @@ The result is a record with value 100. Move the archive anywhere and repeat the
 last two commands. The registry is only needed during workspace resolution.
 Ordinary trusted compiler commands also accept a locked local ink.json with a
 sibling vendor directory or an .inkpkg archive. Run untrusted community content
-through the restricted host, never an ordinary build or a system compiler.
+through [the restricted host](sandbox.md), never an ordinary build or a system compiler.
 
 ## Manifest format 1
 
@@ -61,7 +61,7 @@ change apply(n:u32)->count.Count reads(count.Current) writes(count.Current) emit
   undeclared paths fail. An import of pkg:alias resolves the entry of that
   direct dependency only. Standard sources are compiler-embedded.
 * Only named concrete declarations in the entry can be public. Records, IDs,
-  single-tag enums, events, state, keeps, pure functions, queries and changes
+  payload-free enums, events, state, keeps, pure functions, queries and changes
   carry checked signatures. A public signature cannot refer to a private type.
   Generic templates require a concrete exported wrapper. Hidden state effects
   are reported as @internal. Generated symbol spellings are reserved.

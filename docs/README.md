@@ -4,6 +4,8 @@
 
 ## Start here
 
+- [Untrusted packages](sandbox.md) and [portable application records](portable-data.md).
+
 - [Current development and remaining work](current-development.md): local graphics/application progress, publication status and open gates.
 - [Installation and inspection](installation.md), [modules](modules.md), [packages](packages.md) and [source syntax](source-syntax.md).
 - [Typed graphics](graphics-source.md), [render frames](render-frames.md), [application hosts](applications.md) and [numerical libraries](numerical-libraries.md).

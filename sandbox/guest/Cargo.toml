@@ -1,0 +1,24 @@
+[package]
+name = "ink-sandbox-guest"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+ink-core = { path = "../../core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.10"
+semver = { version = "1", features = ["serde"] }
+
+[profile.release]
+opt-level = 2
+codegen-units = 16
+strip = true
+panic = "abort"
+
+[workspace]

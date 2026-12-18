@@ -1,0 +1,202 @@
+#![cfg(ink_bundled_guest)]
+use serde_json::json;
+use std::path::Path;
+use verified_language::{
+    packages,
+    sandbox::{self, Limits, Policy, Session},
+};
+
+fn archive() -> Vec<u8> {
+    serde_json::to_vec(&packages::open(Path::new("examples/packages/counter"), None).unwrap())
+        .unwrap()
+}
+fn policy() -> Policy {
+    serde_json::from_value(json!({
+        "package_sha256": "c97c216e2a57dd5a45d31402496c638d02cec19df2e83b9a46f7b7a4d88c3a25",
+        "entries":{"clamp":{},"add":{
+          "reads":["ink:sample.counter/v1/Current"],"writes":["ink:sample.counter/v1/Current"],
+          "emits":["ink:sample.counter/v1/changed"]
+        }},
+        "channels":{"ink:sample.counter/v1/changed":{"max_bytes":64,"integers":{"/value":[0,70]}}}
+    }))
+    .unwrap()
+}
+
+#[test]
+fn checked_effects_and_atomic_recovery() {
+    let bytes = archive();
+    let mut policy = policy();
+    policy.limits.disable_after = 2;
+    let mut s = Session::new(&bytes, policy.clone()).unwrap();
+    println!("prepare {:?}", s.preparation());
+    assert_eq!(s.report().entries["add"].requires, policy.entries["add"]);
+    assert_eq!(s.invoke("clamp", &json!([125])).unwrap().result, 100);
+    assert!(s.invoke("cap", &json!([])).is_err());
+    let first = s.invoke("add", &json!([40])).unwrap();
+    println!("apply {:?}", first.usage);
+    assert!(first.committed);
+    assert_eq!(first.events[0].value, json!({"value":40}));
+    let committed = s.save().clone();
+    assert!(s
+        .invoke("add", &json!([40]))
+        .unwrap_err()
+        .contains("constraint"));
+    assert_eq!(s.save(), &committed);
+    assert!(s
+        .invoke_validated("add", &json!([1]), |_| Err("veto".into()))
+        .is_err());
+    assert_eq!(s.save(), &committed);
+    assert!(s.disabled());
+    assert_eq!(s.faults(), 2);
+    assert!(s.invoke("add", &json!([1])).is_err());
+    s.recover().unwrap();
+    assert_eq!(
+        s.invoke("add", &json!([2])).unwrap().result,
+        json!({"value":42})
+    );
+    assert_eq!(s.save().pending.len(), 2);
+    s.acknowledge(1, 0).unwrap();
+    assert_eq!(s.save().pending.len(), 1);
+    let mut bad = committed.clone();
+    bad.checkpoint[0] ^= 255;
+    assert!(s.restore(bad).is_err());
+    assert_eq!(s.save().version, 2);
+    s.restore(committed.clone()).unwrap();
+    let next = s.invoke("add", &json!([2])).unwrap();
+    assert_eq!(next.result, json!({"value":42}));
+    assert_eq!(next.version, 2);
+    assert_eq!(s.save().pending[0], committed.pending[0]);
+    s.disable();
+    assert!(s.disabled());
+}
+
+#[test]
+fn source_and_execution_budgets_and_effect_grants_fail_closed() {
+    let bytes = archive();
+    for limits in [
+        Limits {
+            compile_fuel: 100,
+            ..Limits::default()
+        },
+        Limits {
+            memory_bytes: 65536,
+            ..Limits::default()
+        },
+        Limits {
+            archive_bytes: 100,
+            ..Limits::default()
+        },
+        Limits {
+            compile_allocation: 32,
+            ..Limits::default()
+        },
+    ] {
+        let error = sandbox::inspect(&bytes, &limits).unwrap_err();
+        println!("compile refusal {error}");
+    }
+    for i in 0..7 {
+        let mut p = policy();
+        match i {
+            0 => p.limits.call_fuel = 100,
+            1 => p.limits.call_allocation = 128,
+            2 => p.limits.result_bytes = 1,
+            3 => p.limits.events_per_call = 0,
+            4 => p.limits.state_bytes = 10,
+            5 => p.entries.get_mut("add").unwrap().writes.clear(),
+            _ => p.limits.pending_bytes = 10,
+        }
+        let mut s = Session::new(&bytes, p).unwrap();
+        let before = s.save().clone();
+        let err = s.invoke("add", &json!([1])).unwrap_err();
+        assert_eq!(s.save(), &before);
+        println!("invocation refusal {err}");
+    }
+    let mut wrong = policy();
+    wrong.package_sha256 = "untrusted".into();
+    assert!(Session::new(&bytes, wrong).is_err());
+}
+#[test]
+fn restricted_compiler_does_not_resolve_disk_or_foreign_binary_inputs() {
+    let mut a = packages::open(Path::new("examples/packages/counter"), None).unwrap();
+    a.root.sources.insert(
+        "lib.ink".into(),
+        "module X;import \"/tmp/not-a-module.ink\" as z;".into(),
+    );
+    let bytes = serde_json::to_vec(&a).unwrap();
+    assert!(sandbox::inspect(&bytes, &Limits::default())
+        .unwrap_err()
+        .contains("unsafe import"));
+    assert!(sandbox::inspect(b"\0asm\x01\0\0\0", &Limits::default()).is_err());
+}
+
+#[test]
+fn unwinding_validator_cannot_publish_the_candidate_vm() {
+    let mut s = Session::new(&archive(), policy()).unwrap();
+    s.invoke("add", &json!([1])).unwrap();
+    let initial = s.save().clone();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = s.invoke_validated("add", &json!([2]), |_| panic!("validator aborted"));
+    }));
+    assert!(outcome.is_err());
+    assert_eq!(&initial, s.save());
+    assert_eq!(
+        s.invoke("add", &json!([4])).unwrap().result,
+        json!({"value":5})
+    );
+}
+#[test]
+fn replay_rechecks_every_observation_and_failed_batches_leave_the_file_intact() {
+    let base =
+        std::path::PathBuf::from("build").join(format!("sandbox-replay-{}", std::process::id()));
+    std::fs::create_dir_all(&base).unwrap();
+    let path = |s: &str| base.join(s).to_str().unwrap().to_owned();
+    let (file, calls, save, record, permissions) = (
+        path("archive.inkpkg"),
+        path("calls.json"),
+        path("state.json"),
+        path("record.json"),
+        path("permissions.json"),
+    );
+    std::fs::write(&file, archive()).unwrap();
+    std::fs::write(
+        &calls,
+        r#"[{"entry":"add","arguments":[2]},{"entry":"add","arguments":[3]}]"#,
+    )
+    .unwrap();
+    std::fs::write(&permissions, serde_json::to_vec(&policy()).unwrap()).unwrap();
+    let run = || {
+        sandbox::command(&[
+            "run".into(),
+            file.clone(),
+            permissions.clone(),
+            calls.clone(),
+            "--state".into(),
+            save.clone(),
+            "--record".into(),
+            record.clone(),
+        ])
+    };
+    let replay = || {
+        sandbox::command(&[
+            "replay".into(),
+            file.clone(),
+            permissions.clone(),
+            record.clone(),
+        ])
+    };
+    run().unwrap();
+    replay().unwrap();
+    let bytes = std::fs::read(&save).unwrap();
+    std::fs::write(
+        &calls,
+        r#"[{"entry":"add","arguments":[2]},{"entry":"add","arguments":[100]}]"#,
+    )
+    .unwrap();
+    assert!(run().is_err());
+    assert_eq!(std::fs::read(&save).unwrap(), bytes);
+    let mut trace: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    trace["observations"][1]["result"]["value"] = json!(99);
+    std::fs::write(&record, serde_json::to_vec(&trace).unwrap()).unwrap();
+    assert!(replay().unwrap_err().contains("diverged at call 1"));
+}

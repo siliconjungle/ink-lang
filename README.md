@@ -137,7 +137,8 @@ remains available without becoming the default.
 
 [Offline packages](docs/packages.md) provide versioned dependencies, explicit exports,
 checked public interfaces and portable source archives. Use `ink module-limits`
-for the source and executable limits of this build.
+for the source and executable limits of this build. See [sandboxing](docs/sandbox.md)
+for metered execution and [portable data](docs/portable-data.md) for schema upgrades.
 
 Build with Git and Rust/Cargo:
 
