@@ -1,5 +1,24 @@
 # Implementation status
 
+## Authoring and distribution, 18 December 2026
+
+Start with [Writing Ink](docs/writing-ink.md) and the
+[standard library](docs/standard-library.md). Run `ink reference` and
+`ink examples` offline with the same compiler that will check the program.
+The [two-author example](examples/composition/README.md) covers publishing,
+separate trust decisions, composition, withdrawal and replay. The
+[application host](docs/applications.md) and
+[platform checks](docs/application-targets.md) document the integrated
+general-purpose build and the remaining device and deployment work.
+
+Treat this as a developer preview. Explicit package permissions, metering and
+[worker isolation](docs/desktop-sandbox.md) can be tested now. An independent
+security review and host-specific deployment tests still matter before accepting
+public uploads. The earlier integration snapshots below describe their own
+dates and scope.
+
+## Earlier integration overview
+
 Current-development overview reviewed **3 December 2026**. The older integrated
 milestones below retain their original revisions and evidence; they were not all
 rerun on this date. Ink is a working prototype. Execution, proof-based replacement

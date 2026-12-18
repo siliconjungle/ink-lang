@@ -22,6 +22,8 @@ also contains proposed features.
 [Language reference](https://siliconjungle.github.io/ink-spec-site/reference.html) ·
 [Design and ambitions](docs/vision.md) · [Benchmark evidence](BENCHMARKS.md)
 
+[Write and test Ink](docs/writing-ink.md) ·
+[Standard library](docs/standard-library.md) ·
 [Documentation index](docs/README.md) ·
 [Current development and remaining work](docs/current-development.md)
 
@@ -29,6 +31,24 @@ Build a [typed application](docs/applications.md) with checked graphics and a
 generic desktop or browser host. The [platform checks](docs/application-targets.md)
 describe the exercised hardware and the remaining deployment work. For downloaded
 code, use the [restricted package host](docs/sandbox.md).
+
+## Try a local package
+
+With [Ink installed](docs/installation.md), create an example in a new
+directory. No account, registry or optimisation database is required.
+
+~~~sh
+ink new demo.palette
+cd demo.palette
+ink test .
+ink run lib.ink shade arguments.json
+ink guide match
+ink reference weighted_v1
+~~~
+
+The three tests cover a seeded draw, a single positive weight and an empty
+palette. The first call returns `0`. The generated README walks through
+packaging, host review and isolated replay.
 
 ## Philosophy
 

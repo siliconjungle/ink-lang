@@ -78,6 +78,32 @@ survives. Repeating the same edit evaluates zero cells.
   A changed seed, source list, graph, algorithm, or compiler guest needs
   a fresh field. Concurrency may change across resumes.
 
+### Upgrading the compiler or a generation algorithm
+
+Save the authored inputs separately from the field cache. Include the seed,
+current source rows, overrides, rule versions and the requested windows.
+If edits are deltas, keep the original inputs plus the ordered deltas or
+materialize their current values. A lone final edit cannot reconstruct the
+whole field.
+
+For example, start a field with `start.json`, pause after 21 visits, finish
+the job and apply `edit.json`. An upgrade that changes the compiler guest
+changes the generation graph identity even when the same package archives
+can still be loaded. The host can rebuild without modifying the original.
+
+1. Keep the last trusted checkpoint, digest and authored inputs. Discard
+   any provisional output from an unfinished request.
+2. Recheck the packages and host grants. Generate into a **new** slot from
+   the full authored input, omitting `--resume`. Resume pauses with the new
+   slot and matching digest. Replay any retained edits in order.
+3. Validate the complete output by `(layer, cell, key)` and compare the
+   values that should survive the upgrade. Save the new receipt before
+   switching the active slot. On failure keep the previous slot.
+
+Keep the old compiler if a recorded execution must be replayed exactly.
+See [sandbox upgrades](sandbox.md#what-to-keep-across-a-compiler-upgrade)
+and the [working example](../examples/regions/README.md).
+
 ### Authority and limits
 
 Only the host selects archive files, policies, trust and worker counts.

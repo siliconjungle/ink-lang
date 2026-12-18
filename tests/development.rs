@@ -272,6 +272,134 @@ fn check_json_uses_original_module_and_position() {
 }
 
 #[test]
+fn new_package_works_offline_and_never_reuses_the_destination() {
+    let root = dir("starter");
+    let run = |cwd: &Path, args: &[&str], ok: bool| {
+        let r = Command::new(env!("CARGO_BIN_EXE_ink"))
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            r.status.success(),
+            ok,
+            "{args:?}: {}",
+            String::from_utf8_lossy(&r.stderr)
+        );
+        String::from_utf8(r.stdout).unwrap()
+    };
+    let guide = run(&root, &["guide"], true);
+    assert_eq!(guide, include_str!("../docs/writing-ink.md"));
+    let section = run(&root, &["guide", "GENERICS"], true);
+    assert!(section.starts_with("## Buffer"));
+    assert!(section.contains("twice<u32>(values)") && !section.contains("module Inventory;"));
+    run(
+        &root,
+        &["guide", "no-matching-section-in-this-guide"],
+        false,
+    );
+    for name in [
+        "../escape",
+        "demo..palette",
+        "demo.Bad",
+        "0bad",
+        "demo palette",
+    ] {
+        run(&root, &["new", name, "-o", "untouched"], false);
+        assert!(!root.join("untouched").exists());
+    }
+    let new = ["new", "demo.palette"];
+    let created: Value = serde_json::from_str(&run(&root, &new, true)).unwrap();
+    assert_eq!(created["directory"], "demo.palette");
+    let project = root.join("demo.palette");
+    assert_eq!(
+        created["files"].as_array().unwrap().len(),
+        fs::read_dir(&project).unwrap().count()
+    );
+    assert!(!project.join("policy.json").exists());
+    let report: Value = serde_json::from_str(&run(&project, &["test", "."], true)).unwrap();
+    assert_eq!(report["tests"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        run(
+            &project,
+            &["run", "lib.ink", "shade", "arguments.json"],
+            true
+        )
+        .trim(),
+        "0"
+    );
+    run(&project, &["package", "api", ".", "-o", "first.inki"], true);
+    run(
+        &project,
+        &["package", "pack", ".", "-o", "first.inkpkg"],
+        true,
+    );
+    let archive = verified_language::packages::open(&project.join("first.inkpkg"), None).unwrap();
+    assert_eq!(archive.root.manifest.exports, ["shade"]);
+    assert_eq!(archive.root.sources.keys().collect::<Vec<_>>(), ["lib.ink"]);
+    assert!(archive.lock.packages.is_empty());
+    let (loaded, _) = archive.compile(ModuleLimits::RESTRICTED).unwrap();
+    assert!(loaded.package_exports.unwrap().contains("shade"));
+    let original = project.join("lib.ink");
+    fs::write(&original, "working draft").unwrap();
+    run(&root, &new, false);
+    assert_eq!(fs::read_to_string(&original).unwrap(), "working draft");
+    run(
+        &root,
+        &["new", "demo.other", "-o", "a fresh directory"],
+        true,
+    );
+    assert!(root.join("a fresh directory/ink.lock").is_file());
+    let empty = root.join("empty");
+    fs::create_dir(&empty).unwrap();
+    run(&root, &["new", "demo.other", "-o", "empty"], false);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&empty, root.join("link")).unwrap();
+        run(&root, &["new", "demo.other", "-o", "link"], false);
+    }
+    assert_eq!(fs::read_dir(&empty).unwrap().count(), 0);
+}
+
+#[test]
+fn reserved_function_error_underlines_the_declaration_not_a_call() {
+    let root = dir("reserved");
+    let file = root.join("root.ink");
+    fs::write(&file, "module Root;\nfn example()->u32{return choose(true,1,0);}\nfn choose(n:u32)->u32{return n;}").unwrap();
+    let (ok, result) = cli(&["check", file.to_str().unwrap(), "--json"]);
+    assert!(!ok);
+    let d = &result["diagnostics"][0];
+    assert_eq!(d["path"], json!(file));
+    assert_eq!(d["line"], 3);
+    assert_eq!(d["column"], 4);
+    assert_eq!(d["end_line"], 3);
+    assert_eq!(d["end_column"], 10);
+    assert!(d["message"]
+        .as_str()
+        .unwrap()
+        .contains("reserved function name 'choose'"));
+}
+
+#[test]
+fn writing_guide_examples_are_independent_test_programs() {
+    let root = dir("writing");
+    let guide = include_str!("../docs/writing-ink.md").replace("\r\n", "\n");
+    let mut examples = 0;
+    for block in guide.split("~~~ink\n").skip(1) {
+        let (source, _) = block.split_once("\n~~~").expect("unclosed Ink example");
+        assert!(source.starts_with("module ") && source.contains("fn test_"));
+        examples += 1;
+        fs::write(root.join(format!("sample{examples}.test.ink")), source).unwrap();
+    }
+    assert!(examples >= 12);
+    let (ok, report) = cli(&["test", root.to_str().unwrap()]);
+    assert!(ok, "{report}");
+    assert_eq!(report["files"], examples);
+    assert!(report["tests"].as_array().unwrap().len() >= examples);
+    assert_eq!(report["failures"], 0);
+}
+
+#[test]
 fn search_indexes_are_complete_and_respect_package_exports() {
     let all = development::index::reference("");
     for (id, _) in modules::STANDARD {
@@ -284,12 +412,35 @@ fn search_indexes_are_complete_and_respect_package_exports() {
             "{id}"
         );
     }
+    assert!(all["syntax"][0].as_str().unwrap().contains("Writing Ink"));
+    assert!(all["standard"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|item| !item["documentation"].as_str().unwrap().is_empty()));
+    let (_, choice) = cli(&["reference", "CHOOSE"]);
+    assert_eq!(choice["reserved_functions"], json!(["choose"]));
+    let (_, fallback) = cli(&["reference", "unwrap_or"]);
+    assert_eq!(fallback["reserved_functions"], json!([]));
+    assert!(fallback["methods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["name"] == "unwrap_or" && e["action_only"] == true));
+    assert!(fallback["syntax"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s.as_str().unwrap().contains("match value")));
     let (_, filtered) = cli(&["reference", "weighted_v1"]);
     assert!(filtered["standard"]
         .as_array()
         .unwrap()
         .iter()
-        .any(|s| s["name"] == "weighted_v1"));
+        .any(|s| s["name"] == "weighted_v1"
+            && s["documentation"].as_str().unwrap().contains("zero-based")));
+    let (_, by_description) = cli(&["reference", "Zero weights never win"]);
+    assert_eq!(by_description["standard"][0]["name"], "weighted_v1");
     let (_, private) = cli(&["reference", "cap", "--package", "examples/packages/counter"]);
     assert_eq!(private["exports"], json!([]));
     let (_, api) = cli(&[
@@ -903,6 +1054,62 @@ fn lsp_builtin_overloads_and_imported_parameter_help() {
         .iter()
         .any(|i| i["label"].as_str().unwrap().starts_with("List<T>.at_or")));
     assert!(result(7).is_null());
+}
+
+#[test]
+fn lsp_distinguishes_pure_functions_and_actions_and_shows_standard_notes() {
+    let dir = dir("author-help");
+    let uri = format!("file://{}", dir.to_string_lossy().replace(' ', "%20"));
+    let file = format!("{uri}/main.ink");
+    // The pure method is intentionally invalid. Completion should not suggest
+    // it, but hovering the written name should explain how to fix the call.
+    let text = r#"module Main;
+import "std:random" as rng;
+fn draw()->Option<u32>{return rng.weighted_v1(0,0,[1,2]);}
+fn read_value(value:Option<u32>)->u32{return value.unwrap_or(0);}
+query lookup(other:Option<u32>)->u32{return other.unwrap_or(0);}"#;
+    let request = |id: u32, op: &str, needle: &str| {
+        let prefix = &text[..text.find(needle).unwrap() + needle.len()];
+        let line = prefix.matches('\n').count();
+        let character = prefix.rsplit('\n').next().unwrap().encode_utf16().count();
+        json!({"id":id,"method":format!("textDocument/{op}"),"params":{"textDocument":{"uri":file},"position":{"line":line,"character":character}}})
+    };
+    let replies = protocol(vec![
+        json!({"id":1,"method":"initialize","params":{"rootUri":uri}}),
+        json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":file,"version":1,"languageId":"ink","text":text}}}),
+        request(2, "completion", "return value."),
+        request(3, "completion", "return other."),
+        request(4, "hover", "return value.unwrap"),
+        request(5, "hover", "return rng.weighted"),
+        request(6, "completion", "return rng."),
+        json!({"id":7,"method":"shutdown","params":null}),
+        json!({"method":"exit"}),
+    ]);
+    let result = |i: u32| &replies.iter().find(|r| r["id"] == i).unwrap()["result"];
+    let offers = |i, name: &str| {
+        result(i)["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["label"] == name)
+    };
+    assert!(offers(2, "map"));
+    assert!(!offers(2, "unwrap_or"));
+    assert!(offers(3, "unwrap_or"));
+    assert!(result(4)["contents"]["value"]
+        .as_str()
+        .unwrap()
+        .contains("match value"));
+    assert!(result(5)["contents"]["value"]
+        .as_str()
+        .unwrap()
+        .contains("Zero weights never win"));
+    assert!(result(6)["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["label"] == "weighted_v1"
+            && s["documentation"].as_str().unwrap().contains("zero-based")));
 }
 
 #[test]

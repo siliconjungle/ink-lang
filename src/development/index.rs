@@ -2,6 +2,8 @@ use super::*;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 const EXAMPLES: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/examples.rs"));
+const WRITING: &str = include_str!("../../docs/writing-ink.md");
+const STANDARD_GUIDE: &str = include_str!("../../docs/standard-library.md");
 
 pub(super) const KEYWORDS: &[&str] = &[
     "module",
@@ -127,15 +129,69 @@ pub(super) fn symbols(path: &Path, source: &str) -> LangResult<Outline> {
     }
     Ok((result, imports))
 }
+// The guide describes already indexed symbols. It cannot introduce or
+// rename exports, add source offsets or participate in compilation.
+fn standard_notes() -> BTreeMap<(&'static str, &'static str), &'static str> {
+    let mut notes = BTreeMap::new();
+    let mut module = "";
+    for line in STANDARD_GUIDE.lines() {
+        if let Some(id) = line.strip_prefix("## ") {
+            module = id;
+        } else if let Some((name, note)) = line.strip_prefix("- `").and_then(|s| s.split_once("` "))
+        {
+            notes.insert((module, name), note);
+        }
+    }
+    notes
+}
+
+#[test]
+fn guide_covers_every_indexed_symbol_exactly_once() {
+    let mut notes: BTreeMap<_, _> = standard_notes()
+        .into_iter()
+        .map(|((module, name), note)| ((module, name.to_owned()), note))
+        .collect();
+    let count = STANDARD_GUIDE
+        .lines()
+        .filter(|line| line.starts_with("- `"))
+        .count();
+    assert_eq!(
+        count,
+        notes.len(),
+        "duplicate or malformed standard library note"
+    );
+    for &(id, source) in modules::STANDARD {
+        let (entries, _) = symbols(Path::new(id), source).unwrap();
+        assert!(!entries.is_empty(), "{id}");
+        for entry in entries {
+            let name = entry.name;
+            let note = notes
+                .remove(&(id, name.clone()))
+                .unwrap_or_else(|| panic!("missing {id}.{name}"));
+            assert!(!note.trim().is_empty(), "empty note for {id}.{name}");
+        }
+    }
+    assert!(notes.is_empty(), "stale notes: {:?}", notes.keys());
+}
+
 pub(super) fn standard() -> &'static BTreeMap<String, Vec<Symbol>> {
     static CATALOG: OnceLock<BTreeMap<String, Vec<Symbol>>> = OnceLock::new();
     CATALOG.get_or_init(|| {
+        let notes = standard_notes();
         modules::STANDARD
             .iter()
             .map(|(id, source)| {
-                let items = symbols(Path::new(id), source)
+                let mut items = symbols(Path::new(id), source)
                     .map(|(s, _)| s)
                     .unwrap_or_default();
+                for item in &mut items {
+                    if let Some(note) = notes.get(&(*id, item.name.as_str())) {
+                        if !item.documentation.is_empty() {
+                            item.documentation.insert_str(0, "\n\n");
+                        }
+                        item.documentation.insert_str(0, note);
+                    }
+                }
                 (id.to_string(), items)
             })
             .collect()
@@ -143,6 +199,27 @@ pub(super) fn standard() -> &'static BTreeMap<String, Vec<Symbol>> {
 }
 fn matches(text: &str, query: &str) -> bool {
     query.is_empty() || text.to_lowercase().contains(query)
+}
+pub(super) fn guide(query: &str) -> LangResult<String> {
+    let query = query.to_lowercase();
+    let mut matches = WRITING
+        .split("\n## ")
+        .enumerate()
+        .filter(|(_, text)| matches(text, &query));
+    let Some((first, text)) = matches.next() else {
+        return Err("No matching section. Try ink guide, ink reference or ink examples.".into());
+    };
+    let mut guide = if first == 0 {
+        String::new()
+    } else {
+        "## ".to_owned()
+    };
+    guide.push_str(text);
+    for (_, section) in matches {
+        guide.push_str("\n## ");
+        guide.push_str(section);
+    }
+    Ok(guide)
 }
 pub fn reference(query: &str) -> Value {
     let query = query.to_lowercase();
@@ -165,12 +242,17 @@ pub fn reference(query: &str) -> Value {
         .filter(|s| s.matches(&query))
         .collect();
     let keywords: Vec<_> = KEYWORDS.iter().filter(|k| matches(k, &query)).collect();
-    let syntax = include_str!("../../docs/source-syntax.md");
-    let sections = syntax
-        .split("\n## ")
+    let reserved = ink_core::check::reserved_function_names()
+        .filter(|name| matches(name, &query))
+        .collect::<std::collections::BTreeSet<_>>();
+    // Keep legacy proof-format searches available after the source guide.
+    let sections = [WRITING, include_str!("../../docs/source-syntax.md")]
+        .iter()
+        .flat_map(|text| text.split("\n## "))
         .filter(|section| matches(section, &query))
         .collect::<Vec<_>>();
     json!({"format":1,"keywords":keywords,"builtins":builtins,"standard":symbols,
+        "reserved_functions":reserved,
         "syntax":sections,"types":signatures::TYPES,"methods":methods,"limits":{"development":modules::ModuleLimits::DEVELOPMENT,
         "restricted":modules::ModuleLimits::RESTRICTED}})
 }

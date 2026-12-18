@@ -7,7 +7,13 @@ boundary for downloaded code.
 
 ## Local CLI and agent workflow
 
+Start with [Writing Ink](writing-ink.md). Each complete program in that
+guide runs as a compiler regression test. The [standard library](standard-library.md)
+describes each indexed declaration, including the preconditions of helper functions.
+
 ~~~sh
+ink guide
+ink guide constraints
 ink reference weighted_v1
 ink reference clamp --package examples/packages/counter
 ink examples weighted_v1
@@ -18,6 +24,14 @@ ink targets examples/generation.ink
 ink dev examples/generation.ink
 ~~~
 
+* `ink new demo.palette` creates an offline, versioned example package
+  in a new directory. Supply `-o DIRECTORY` to choose another location.
+  The parent must exist. The returned JSON lists the files and next
+  argument vectors to run **inside** that directory. Only `lib.ink` ships
+  in the starter archive. The host remains responsible for approving any
+  code it loads.
+* `guide [SEARCH]` prints the writing guide as Markdown, filtering whole
+  sections by a case-insensitive substring. Use `reference` for JSON.
 * `reference` returns JSON with surface syntax sections, type and keyword names,
   fixed primitives, standard library declarations, source signatures, docs and
   locations. Search is a case-insensitive substring match. The reference is
@@ -28,6 +42,15 @@ ink dev examples/generation.ink
   null. Prefer `overloads` for editor or agent use. The numeric families are
   generated from the core tables. Generic forms retain their type variables
   and constraints. Run the checker on the actual use to resolve them.
+* The `syntax` array includes the writing guide, followed by the existing
+  proof syntax reference. `reserved_functions` lists built-in names that
+  cannot name a root pure function, for example `choose`. Keyword and method
+  names follow their own rules. Both arrays respect the search term.
+* When `action_only` is true, a method is unavailable in a pure `fn`.
+  The editor omits such completions inside a recognized function but keeps
+  hover help for a method already written there. For example, a pure function
+  handles `None` with `match` instead of the action method `Option.unwrap_or`.
+  A false flag alone does not establish that a use is well typed.
 * Search `methods` by name, receiver pattern or documentation. For example,
   `ink reference put_many` shows the arguments, return type and direct
   `receiver_access` of the table operation. Only checked effects establish

@@ -49,6 +49,8 @@ pub(super) struct Entry {
     /// Direct receiver requirement, independent of transitive effect checking.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub receiver_access: Option<&'static str>,
+    /// A true value rules out a pure function. False is not a typing grant.
+    pub action_only: bool,
     // Original reference v1 primitive default. Read overloads for all forms.
     signature: Option<(Vec<Type>, Type)>,
     pub overloads: Vec<Signature>,
@@ -60,6 +62,8 @@ impl Entry {
             name,
             kind,
             receiver,
+            action_only: receiver == Some("Table<K, V>")
+                || (receiver == Some("Option<T>") && name == "unwrap_or"),
             receiver_access: if receiver == Some("Table<K, V>") {
                 Some(
                     if matches!(
@@ -472,7 +476,7 @@ pub(super) fn methods() -> &'static [Entry] {
             "unwrap_or",
             &[("fallback", "T")],
             "T",
-            "Use the fallback for None in an action.",
+            "Use the fallback for None in an action. In a pure function use match value { Some(x) => x, None => fallback, }.",
         );
         method(
             option,

@@ -11,11 +11,24 @@ pub mod live;
 mod lsp;
 pub mod maps;
 mod signatures;
+mod starter;
 mod targets;
 mod tests;
 
-pub const COMMANDS: &[&str] = &["lsp", "reference", "examples", "dev", "debug", "test", "targets"];
-pub const HELP: &str = "ink check SOURCE --json
+pub const COMMANDS: &[&str] = &[
+    "new",
+    "guide",
+    "lsp",
+    "reference",
+    "examples",
+    "dev",
+    "debug",
+    "test",
+    "targets",
+];
+pub const HELP: &str = "ink new NAME [-o DIRECTORY]
+ink guide [SEARCH]
+ink check SOURCE --json
 ink dev SOURCE [--stdio]
 ink debug SOURCE ENTRY JSON_ARGUMENT_ARRAY [--limit EXPRESSIONS]
 ink lsp [--stdio]
@@ -91,6 +104,15 @@ pub fn check(path: &Path) -> LangResult<Value> {
 pub fn command(args: &[String]) -> LangResult<()> {
     let tail = &args[1..];
     let value = match args[0].as_str() {
+        "new" => starter::create(tail)?,
+        "guide" if tail.len() <= 1 => {
+            let guide = index::guide(tail.first().map(String::as_str).unwrap_or(""))?;
+            use std::io::Write;
+            return std::io::stdout()
+                .lock()
+                .write_all(guide.as_bytes())
+                .map_err(|e| e.to_string());
+        }
         "lsp" if tail.is_empty() || tail == ["--stdio"] => {
             return lsp::serve(std::io::stdin().lock(), std::io::stdout().lock())
         }

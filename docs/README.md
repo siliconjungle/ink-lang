@@ -4,6 +4,7 @@
 
 ## Start here
 
+- [Write your first Ink program](writing-ink.md) and [explore the standard library](standard-library.md).
 - [Publish and run two isolated extensions](../examples/composition/README.md).
 - [Signed package catalogs, mirrors and revocation](package-registry.md).
 - [Trusted applications](applications.md), [device validation and deployment](application-targets.md).

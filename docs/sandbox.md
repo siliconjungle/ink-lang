@@ -207,3 +207,16 @@ captured value. Ink evaluation fuel and the sandbox's Wasm fuel are different
 quantities. Replaying an old recording requires its pinned guest digest.
 An upgrade of the guest can change Wasm fuel and allocation counts even
 when the source, pure results and saves are identical.
+
+## What to keep across a compiler upgrade
+
+| Item | Upgrade check |
+| --- | --- |
+| Package archive | Recheck the exact archive, public API, trust, requested effects and grants. An unchanged API does not authorize new bytes. |
+| Save | Restore a copy against its package and program identities. Test a continuation, including pending events, with external delivery disabled before promoting it. Use [portable records](portable-data.md) and explicit migrations for changed schemas. |
+| Execution recording | Keep the original package, policy and compiler guest together. A changed guest cannot replay that trace. Record a fresh run after validating the upgrade. |
+| Generated field | Keep the seed and authored inputs separately. [Rebuild the field](generation.md#upgrading-the-compiler-or-a-generation-algorithm) if the graph identity changes. |
+
+Do not edit identity fields to force an old checkpoint to load. Check
+`ink sandbox status` for the compiler guest digest and release pin. Keep
+the previous save and toolchain available until the new copy passes review.

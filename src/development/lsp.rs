@@ -406,6 +406,14 @@ impl Server {
             None
         };
         let (qualifier, sought) = at(text, call.map_or(cursor, |c| c.0));
+        // Inspect the original document before local bindings and imported
+        // members replace this scope. Keep hover and signature help available
+        // for an already-typed method so it can explain the restriction.
+        let pure = items
+            .iter()
+            .rev()
+            .find(|s| s.end <= cursor)
+            .is_some_and(|s| s.kind == "fn");
         let locals = bindings::locals(&items, text, cursor);
         if !locals.is_empty() {
             let shadowed = locals
@@ -508,7 +516,9 @@ impl Server {
                 result.extend(aliases.keys().map(|name| json!({"label":name,"kind":9})));
             } else if let Some(receiver) = member {
                 result.extend(
-                    calls::lookup(Some(receiver), explicit.as_deref(), "").map(calls::completion),
+                    calls::lookup(Some(receiver), explicit.as_deref(), "")
+                        .filter(|entry| !pure || !entry.action_only)
+                        .map(calls::completion),
                 );
             }
             return Ok(json!({"isIncomplete":false,"items":result}));
