@@ -4,6 +4,10 @@ Use ordinary Ink modules for your algorithm. Put boundaries, resource grants and
 persistent collections in the host. A community author can supply the entire
 selection algorithm as an ordinary package with a single pure export.
 
+Try [Mosaic](../examples/regions/mosaic/README.md) to edit these generators
+in a browser, keep authored cells fixed and move a bounded window. Its
+export includes the source, packages, plan and checkpoint for the CLI.
+
 ## Generate a region from the command line
 
 The [start plan](../examples/regions/start.json) requests twelve cells on

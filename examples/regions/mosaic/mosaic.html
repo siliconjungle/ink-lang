@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; script-src 'sha256-__SCRIPT_HASH__' 'wasm-unsafe-eval'; worker-src blob:; style-src 'unsafe-inline'; connect-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'">
+<link rel="icon" href="data:,">
+<title>Mosaic · Ink examples</title>
+<style>/*STYLE*/</style>
+</head>
+<body>
+<svg width="0" height="0" class="definitions" aria-hidden="true"><defs>
+  <symbol id="flower" viewBox="0 0 36 36"><path d="M18 0v36M0 18h36M5.3 5.3l25.4 25.4m0-25.4L5.3 30.7" stroke="currentColor" stroke-width="7"/></symbol>
+  <symbol id="code" viewBox="0 0 24 24"><path d="m7 7-5 5 5 5m10 0 5-5-5-5M14 4l-4 16"/></symbol>
+  <symbol id="down" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></symbol>
+  <symbol id="arrow" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></symbol>
+  <symbol id="restart" viewBox="0 0 24 24"><path d="M3 9a9 9 0 1 1 1 8M3 3v6h6"/></symbol>
+  <symbol id="pin" viewBox="0 0 24 24"><path d="M8 3h8m-7 0-1 9-3 3v1h14v-1l-3-3-1-9M12 16v6"/></symbol>
+  <symbol id="block" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m5.7 5.7 12.6 12.6"/></symbol>
+  <symbol id="clear" viewBox="0 0 24 24"><path d="M8 19h6l8-8-8-8L2 15l4 4h15M7 10l8 8"/></symbol>
+  <symbol id="undo" viewBox="0 0 24 24"><path d="M3 9h11a6 6 0 0 1 0 12h-3M8 4 3 9l5 5"/></symbol>
+  <symbol id="shuffle" viewBox="0 0 24 24"><path d="M3 6h2c7 0 7 12 14 12h2m-3-3 3 3-3 3M3 18h2c2.2 0 3.5-1 5-3m4-6c1.6-2 3-3 5-3h2m-3-3 3 3-3 3"/></symbol>
+  <symbol id="check" viewBox="0 0 24 24"><path d="m4 12 5 5 11-11" stroke-width="3"/></symbol>
+  <symbol id="cross" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+  <symbol id="target" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="1.5"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3"/></symbol>
+</defs></svg>
+<header><div class="frame nav">
+  <div class="brand"><svg aria-hidden="true"><use href="#flower"/></svg>Ink</div>
+  <span class="series">Language examples</span>
+  <div class="actions">
+    <button id="viewCode"><svg><use href="#code"/></svg>Edit source</button>
+    <button id="save" class="strong" disabled><svg><use href="#down"/></svg>Export</button>
+  </div>
+</div></header>
+<main class="frame">
+  <div class="intro">
+    <div><h1>Mosaic</h1><p>Pin a tile or exclude a color. Ink regenerates just the cells that depend on your edit.</p></div>
+    <form id="seedForm" class="seed">
+      <label for="seed">Seed</label>
+      <input id="seed" name="seed" inputmode="numeric" maxlength="10" pattern="[0-9]{1,10}" required value="42" aria-label="Seed, press Enter to apply">
+      <button id="random" type="button" aria-label="Random seed" title="Try a random seed"><svg><use href="#shuffle"/></svg></button>
+      <button id="applySeed" type="submit" hidden>Apply</button>
+    </form>
+  </div>
+  <div class="work">
+    <section aria-label="Procedural canvas" class="field">
+      <div class="toolbar">
+        <div class="switch view" role="group" aria-label="Layer">
+          <button id="finalLayer" aria-pressed="true">Constrained</button>
+          <button id="baseLayer" aria-pressed="false">Weighted fill</button>
+        </div>
+        <div class="pan" role="group" aria-label="Move the window">
+          <button data-move="-1,0" title="Move left" aria-label="Move left"><svg class="west"><use href="#arrow"/></svg></button>
+          <button data-move="0,-1" title="Move up" aria-label="Move up"><svg class="north"><use href="#arrow"/></svg></button>
+          <button id="home" title="Return to center" aria-label="Return to center"><svg><use href="#target"/></svg></button>
+          <button data-move="0,1" title="Move down" aria-label="Move down"><svg class="south"><use href="#arrow"/></svg></button>
+          <button data-move="1,0" title="Move right" aria-label="Move right"><svg><use href="#arrow"/></svg></button>
+        </div>
+      </div>
+      <div class="board">
+        <div id="tiles" role="group" aria-label="Generated cells. Move the cursor with arrow keys. Press Enter to edit."></div>
+        <div class="cover" id="cover"><svg><use href="#flower"/></svg><span id="startStatus">Opening the Ink worker…</span></div>
+      </div>
+      <div class="statusline"><span id="hover">10 × 7 tiles</span><span id="bounds">x −4…5 &nbsp; y −3…3</span></div>
+    </section>
+    <aside>
+      <section class="edit">
+        <div class="row"><h2>Edit tiles</h2>
+          <div class="history"><button id="undoBtn" title="Undo last change" aria-label="Undo last change" disabled><svg><use href="#undo"/></svg></button>
+          <button id="reset" title="Reset field" aria-label="Reset field"><svg><use href="#restart"/></svg></button></div>
+        </div>
+        <div class="switch tools" role="group" aria-label="Tile tool">
+          <button data-mode="pin" aria-pressed="true"><svg><use href="#pin"/></svg>Pin</button>
+          <button data-mode="ban" aria-pressed="false"><svg><use href="#block"/></svg>Exclude</button>
+          <button data-mode="clear" aria-pressed="false"><svg><use href="#clear"/></svg>Clear</button>
+        </div>
+        <div id="palette" role="group" aria-label="Color to apply"></div>
+        <p id="guide">Choose a color, then click a tile to keep it fixed through seed changes.</p>
+      </section>
+      <section class="activity">
+        <div class="row"><h2>Generation</h2><span id="state" role="status" aria-live="polite">Starting</span></div>
+        <div id="measure"><strong id="count">–</strong> <span id="total"></span> <span>cells evaluated</span></div>
+        <div id="meter" role="progressbar" aria-label="Cells evaluated" aria-valuemin="0" aria-valuemax="157" aria-valuenow="0"><i></i></div>
+        <p id="note" aria-live="polite">Two local Ink packages run inside a metered worker.</p>
+        <label class="choice"><input type="checkbox" id="highlight"> Highlight changed tiles</label>
+        <div class="row run">
+          <button id="restartBtn" disabled>Rebuild</button>
+          <button id="pause" disabled>Pause</button>
+          <button id="step" disabled>Step 12</button>
+        </div>
+      </section>
+      <details id="help"><summary>How the rules work</summary>
+      <p>Fill samples four colors with weights of 50, 30, 15 and 5. The second layer gives the sampled color three points and each match with the left or upper fill tile two. The lowest color index breaks ties.</p>
+      <p>Exclusions veto a color. Pins bypass scoring. The sunburst at (0, 0) is an authored tile outside the generator’s palette. Clear it to see what would grow in its place.</p>
+      <p>Pan to request neighboring cells. Edits keep their world coordinates as the window moves. Rebuild starts from scratch. Step 12 pauses after each batch of twelve cells.</p>
+      <p>The board shows 70 cells. The worker also computes 87 upstream cells. A paused job keeps edits private until it finishes.</p>
+      </details>
+    </aside>
+  </div>
+  <div class="error" id="error" role="alert" hidden><span></span><button id="dismiss" hidden>Keep board</button><button id="retry">Retry</button></div>
+  <footer><span><i id="dot"></i>Local authoring · unsigned packages</span><button id="licenses">Licenses</button></footer>
+</main>
+<dialog id="panel" aria-labelledby="panelTitle">
+  <div class="row"><h2 id="panelTitle">Ink source</h2><button id="close" aria-label="Close"><svg><use href="#cross"/></svg></button></div>
+  <div id="tabs" class="switch"></div>
+  <p id="info"></p>
+  <pre id="source" tabindex="0"></pre>
+  <textarea id="editor" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Ink source" maxlength="32768" hidden></textarea>
+  <div id="editActions" hidden>
+    <p id="editMessage" role="status" aria-live="polite"></p>
+    <div class="row"><button id="restoreCode">Restore example</button><button id="runCode" class="strong">Check &amp; run</button></div>
+  </div>
+  <div id="downloads"></div>
+</dialog>
+<noscript>Enable JavaScript and WebAssembly in your browser to run this local example.</noscript>
+<script id="runtime" type="application/octet-stream">__RUNTIME__</script>
+<script id="legal" type="application/octet-stream">__NOTICES__</script>
+<script type="module">/*APPLICATION*/</script>
+</body>
+</html>

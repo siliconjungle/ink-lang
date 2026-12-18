@@ -155,6 +155,9 @@ proposed state and events together.
 runs signed algorithms over bounded regions. Use `ink sandbox generate`
 to combine authored inputs, named streams and constraint search, then
 resume a checkpoint in a browser worker or on another machine.
+The [offline Mosaic example](examples/regions/mosaic/README.md) lets you
+edit two Ink generators, inspect the affected cells and export a project
+that the CLI can rebuild.
 
 For the compiler and sandbox alone, the [small source checkout](docs/installation.md#build-without-the-proof-store)
 skips the proof store, proof archives and historical benchmarks.
