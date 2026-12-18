@@ -59,6 +59,39 @@ their numeric values at the destination. Records returned by source helpers may
 still exist before detachment; public output records remain necessary. No
 arithmetic, loop ordering, equality, source identity or planner authority changes.
 
+## Small direct calls
+
+For an unguarded scalar-list destination with zero to four arguments, the
+ordinary implementation can read captured values and check the remaining
+typed handles in parameter order. The adapter supplies those values to the
+destination body in local variables. This avoids an argument array copy, a
+second mapped array and a spread. The variables are local to the invocation,
+including for reentrant destination setters. The emitter includes this path
+only for modules with an eligible signature. Larger arities, preconditions,
+residual bodies and deep-copy output paths retain the general adapter.
+
+The conformance fixture exercises all 63 binding masks for arities zero
+through five, getter order, reentry, foreign handles, retry and contracts.
+Instrumentation of 1,000 calls on the small shift fixture counted 1,000
+argument slices and 1,000 maps before and zero of either on the direct path.
+This checks those two operations, without estimating total engine allocations.
+
+On an Apple M4 Pro the unmodified call-boundary rollout measured the
+following for `shift-prepared-8`. Times are medians of per-process medians
+for the gate's pinned baseline and the new candidate. Each engine used five
+fresh processes with 15 calibrated samples per process. Ratios use paired
+samples. The A/A column compares two copies of the baseline.
+
+| Engine | Baseline ns | Candidate ns | Paired ratio | A/A |
+| --- | ---: | ---: | ---: | ---: |
+| Node 22.22.1 | 79.81 | 53.96 | 0.670 | 0.998 |
+| Node 26.1.0 | 79.94 | 50.57 | 0.635 | 1.000 |
+| Chrome 159 | 67.14 | 42.72 | 0.632 | 1.008 |
+
+The module for this fixture grew by 1,234 bytes relative to the prior
+candidate. The measurements cover this particular workload. They grant no
+rewrite authority, change no rollout threshold and imply no selection rule.
+
 ## Validation and measurements
 
 `lowerings/js/tests/call_boundaries.rs` compares complete results against the
