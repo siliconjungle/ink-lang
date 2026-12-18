@@ -23,7 +23,7 @@ def audit(catalog, scope):
     if catalog["schema"] != 1 or catalog["complete_cpu_targets"] != cpu or catalog["gpu_targets"] != gpu:
         raise ValueError("parity target inventory changed or omits a required target")
     required_suites = {
-        "binding_limits", "generation_library", "generation_jobs", "sandbox",
+        "binding_limits", "generation_library", "generation_jobs", "sandbox", "composition",
         "portable", "applications", "development", "packages", "package_registry",
         "render_frame",
         "nested_input_demand",
@@ -109,7 +109,7 @@ def partition(items, index, count):
 
 def run_test_partition(suites, index, count, env, receipt):
     command = ["cargo", "test", "--locked", "--no-run", "--message-format=json"]
-    if "sandbox" in suites:
+    if {"sandbox", "composition"}.intersection(suites):
         command += ["--features", "bundled-sandbox"]
     for suite in suites:
         command += ["--test", suite]
@@ -198,7 +198,7 @@ def main():
                 raise ValueError("all-target --run requires INK_TEST_CHROME for actual browser GPU checks")
             env["INK_TEST_WGPU"] = "1"
         command = ["cargo", "test", "--locked"]
-        if "sandbox" in suites:
+        if {"sandbox", "composition"}.intersection(suites):
             # Without the guest, Cargo would silently run zero sandbox tests.
             # Require the Wasm build for a complete conformance run.
             command += ["--features", "bundled-sandbox"]

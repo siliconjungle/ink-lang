@@ -916,6 +916,7 @@ fn run() -> LangResult<()> {
     if cmd == "help" || cmd == "--help" {
         println!("{}",verified_language::development::HELP);
         println!("ink sandbox status | inspect ARCHIVE | run ARCHIVE POLICY CALLS [--state SAVE] [--record TRACE] | replay ARCHIVE POLICY TRACE | bench ARCHIVE POLICY CALLS");
+        println!("ink sandbox compose PLAN --bind ID ARCHIVE POLICY ... [--budget LIMITS] [--input JSON [--state SAVE]] [--trust FILE --cache DIR (--source URL_OR_DIR | --offline)]");
         println!("ink registry help  (signed catalogs, publishing, revocation, verification and mirroring)");
         println!("ink package lock|check|api|pack|publish DIR [--registry DIR] [-o FILE]\nink package compare OLD.inki NEW.inki\nink module-limits");
         println!("ink compile SOURCE --optimise KNOWLEDGE_DIRECTORY [--snapshot SNAPSHOT.json] --target rust|javascript|rust-wasm|wgpu|webgpu -o OUTPUT\nink compile SOURCE --plan PACKET.json --target TARGET -o OUTPUT\nink build SOURCE --plan PACKET.json --target rust -o DIRECTORY\nink check-plan SOURCE PACKET.json [--core]\nink --version\nink doctor [--python PATH]\nink explain SOURCE [--core] [--selection PACKAGE.json | --optimise SNAPSHOT.json]\nink modules SOURCE");

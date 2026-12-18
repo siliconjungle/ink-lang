@@ -9,10 +9,12 @@ commands, the filesystem loader and generated native code remain trusted paths.
 
 For browsers and Node, use the [worker SDK](web-sandbox.md). It runs the
 same compiler guest, policy checks and signed catalog verifier.
+Use [package composition](composition.md) for a typed plan involving
+multiple independently authorized sandboxes and one host decision.
 
 For [signed releases](package-registry.md), append
-`--source SOURCE --trust TRUST.json --cache CACHE` to inspect, run, replay or
-bench. The host verifies the same immutable input bytes before starting the
+`--source SOURCE --trust TRUST.json --cache CACHE` to inspect, compose, run,
+replay or bench. The host verifies the same immutable input bytes before starting the
 guest. Explicit `--offline` can replace the source while the cached catalog
 is fresh. A valid signature cannot increase the permissions in a host policy.
 

@@ -49,9 +49,22 @@ function fixture() {
   const answers = JSON.parse(ink('sandbox','run',algorithm,join(fill,'host-policy.json'),file('queries')));
   assert.deepEqual(answers.observations[3].result,rows);
   const generator = {archive:[...readFileSync(algorithm)],queries,answers,policy:json(join(fill,'host-policy.json'))};
+  const draw = 'examples/packages/draw', drawArchive = file('draw.inkpkg');
+  const drawKey = file('second-publisher');
+  const drawPublisher = ink('registry','keygen',drawKey);
+  ink('package','pack',draw,'-o',drawArchive);
+  ink('registry','grant',registry,'sample.draw',drawPublisher,...auth);
+  ink('registry','sign',drawArchive,'--key',drawKey,'-o',file('draw-proof'));
+  ink('registry','publish',registry,drawArchive,'--signature',file('draw-proof'),...auth);
+  const plan='examples/composition/plan.json', inputs='examples/composition/inputs.json';
+  const graphRun=JSON.parse(ink('sandbox','compose',plan,'--bind','sample',drawArchive,
+      join(draw,'host-policy.json'),'--bind','total',archive,policy,'--input',inputs,'--state',file('graph.save')));
+  const graph={plan:json(plan),inputs:json(inputs),expected:[...readFileSync(file('graph.save'))],
+    archive:[...readFileSync(drawArchive)],policy:json(join(draw,'host-policy.json')),
+    publisher:drawPublisher,native:graphRun};
   const catalog = [...readFileSync(join(registry,'catalog.json'))];
   ink('registry','revoke',registry,'publisher',publisher,...auth);
-  return {generator,archive:[...readFileSync(archive)],policy:json(policy),calls:json(calls),
+  return {generator,graph,archive:[...readFileSync(archive)],policy:json(policy),calls:json(calls),
     trust:json(file('trust')),catalog,revoked:[...readFileSync(join(registry,'catalog.json'))],
     guest:status.guest_sha256,publisher,native,expected:[...readFileSync(file('expected.json'))]};
 }
@@ -150,6 +163,39 @@ async function exercise({moduleURL, fixture:f}) {
     assert((await gen.status()).version===0,'pure generator changed state');
     gen.close();
     generate.sort((a,b)=>a-b);
+    const graph=await launch({trust:f.trust,store});
+    const members=[{id:'sample',archive:Uint8Array.from(f.graph.archive),policy:f.graph.policy},
+                   {id:'total',archive,policy:f.policy}];
+    await graph.refresh();
+    await fails(()=>graph.compose(f.graph.plan,members,{budget:{stages:1}}),/number|limit/);
+    const link=await graph.compose(f.graph.plan,members);
+    assert(link.provenance.sample.release.publisher===f.graph.publisher &&
+           link.provenance.total.release.publisher===f.publisher,'composition publisher mismatch');
+    assert(link.description.plan_sha256===f.graph.native.plan_sha256,'different link identity');
+    await fails(()=>graph.open(archive,f.policy),/one package/);
+    const step=await graph.step(f.graph.inputs,async calls=>{
+      assert(calls.sample.result===calls.total.result.value,'unlinked records');
+      calls.total.result.value=999;
+      return true;
+    });
+    assert(stable(step.outputs)===stable(f.graph.native.receipt.outputs),'preview affected receipt');
+    assert(stable(step.stages.total.events)===stable(f.graph.native.receipt.stages.total.events),'event mismatch');
+    const graphSave=await graph.save();
+    assert(sameBytes(graphSave,f.graph.expected),'exact graph checkpoint differs across hosts');
+    await fails(()=>graph.step(f.graph.inputs,()=>false),/declined/);
+    assert(sameBytes(await graph.save(),graphSave),'declined graph changed checkpoint');
+    graph.close();
+    const resumed=await launch({trust:f.trust,store});
+    await resumed.refresh();
+    await resumed.compose(f.graph.plan,members.toReversed(),{save:graphSave});
+    assert((await resumed.pending('total')).length===1,'graph lost pending event');
+    await resumed.acknowledge(1,0,'total');
+    await resumed.disable('sample');
+    await fails(()=>resumed.step(f.graph.inputs),/disabled/);
+    await resumed.recover('sample');
+    assert((await resumed.step(f.graph.inputs)).outputs.total.value===2*step.outputs.total.value,
+           'reopened composition did not continue from the last accepted state');
+    const continued=await resumed.save();
     const restore=await launch({trust:f.trust,store});
     await restore.refresh();
     await restore.open(archive,f.policy,save);
@@ -159,11 +205,20 @@ async function exercise({moduleURL, fixture:f}) {
     assert((await restore.invoke('add',[2])).result.value===13,'snapshot continuation');
     // Another tab learns about a revoked publisher while this action is held
     // for review. The original host must recheck the shared checkpoint.
-    await fails(()=>session.invoke('add',[2],async()=>{
-      const result=await restore.refresh(revoked);
-      assert(!result.active && (await restore.status()).disabled,'live revoke');
+    await fails(()=>resumed.step(f.graph.inputs,async()=>{
+      await fails(()=>session.invoke('add',[2],async()=>{
+        const result=await restore.refresh(revoked);
+        assert(!result.active && (await restore.status()).disabled,'live revoke');
+        return true;
+      }), /checkpoint changed/);
       return true;
-    }), /checkpoint changed/);
+    }),/checkpoint changed/);
+    assert(sameBytes(await resumed.save(),continued),'catalog change published a graph proposal');
+    assert(!(await resumed.refresh()).active,'revoked composition active');
+    assert((await resumed.status('total')).disabled && (await resumed.status('sample')).disabled,
+      'revocation must suspend entire plan');
+    await fails(()=>resumed.recover('sample'),/revoked|blocked/);
+    resumed.close();
     assert(sameBytes(await session.save(),save),'race with revocation published a proposal');
     await fails(()=>session.refresh(catalog),/rollback/);
     assert(!(await session.refresh()).active,'revoked checkpoint ignored offline');
@@ -185,7 +240,7 @@ async function exercise({moduleURL, fixture:f}) {
     await fails(()=>local.status(),/Closed/);
     return {init_ms:initialized-start, admission_inspection_open_ms:ready-initialized,
       p50_ms:timings[16],p95_ms:timings[30],rounds:timings.length,
-      exact_save:save.length,guest:f.guest,revoked:true,rollback:true,limited:true,
+      exact_save:save.length,exact_graph_save:graphSave.length,graph_revoke:true,guest:f.guest,revoked:true,rollback:true,limited:true,
       generator_cells:generate.length,generator_p50_ms:generate[6],preserved_authored_cell:true,
       checkpoints:browser?'indexeddb':'memory'};
   } finally {

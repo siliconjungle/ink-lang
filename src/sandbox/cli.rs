@@ -2,6 +2,7 @@
 //! package contents, checked effects or event payloads.
 use super::*;
 use serde::de::DeserializeOwned;
+mod compose;
 use std::{
     fs,
     io::{Read, Write},
@@ -60,6 +61,9 @@ fn load<T: DeserializeOwned>(path: &str, cap: usize) -> Result<T> {
     serde_json::from_slice(&read(path, cap)?).map_err(|e| format!("{path}: {e}"))
 }
 fn write(path: &str, v: &impl Serialize) -> Result<()> {
+    write_bounded(path, v, u64::MAX)
+}
+fn write_bounded(path: &str, v: &impl Serialize, limit: u64) -> Result<()> {
     let path = Path::new(path);
     let stage = path.with_file_name(format!(
         ".ink-{}-{}.tmp",
@@ -71,8 +75,11 @@ fn write(path: &str, v: &impl Serialize) -> Result<()> {
     let mut f = fs::File::create_new(&stage).map_err(|e| e.to_string())?;
     let result = (|| -> Result<()> {
         serde_json::to_writer(&mut f, v).map_err(|e| e.to_string())?;
-        f.write_all(b"\n")
-            .and_then(|()| f.sync_all())
+        f.write_all(b"\n").map_err(|e| e.to_string())?;
+        if f.metadata().map_err(|e| e.to_string())?.len() > limit {
+            return Err("checkpoint exceeds host file limit".into());
+        }
+        f.sync_all()
             .and_then(|()| fs::rename(&stage, path))
             .map_err(|e| e.to_string())
     })();
@@ -101,6 +108,9 @@ pub fn command(args: &[String]) -> Result<()> {
     let (args, access) = args.split_at(first);
     let usage="ink sandbox status | inspect ARCHIVE | run ARCHIVE POLICY CALLS [--state SAVE] [--record TRACE] | replay ARCHIVE POLICY TRACE | bench ARCHIVE POLICY CALLS [--repeat N] [--trust FILE --cache DIR (--source DIR_OR_URL | --offline)]";
     let op = args.first().ok_or(usage)?.as_str();
+    if op == "compose" {
+        return compose::command(&args[1..], access);
+    }
     if op == "status" && args.len() == 1 && access.is_empty() {
         return print(
             serde_json::json!({"available":available(),"guest_sha256":available().then(guest_digest),"limits":Limits::default()}),

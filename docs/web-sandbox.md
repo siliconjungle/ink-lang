@@ -1,6 +1,7 @@
 # Running a metered Ink package in a worker
 
-Use one worker per active package instance. The host provides package bytes,
+Use one worker per active package or [composition](composition.md).
+The host provides package bytes,
 trust settings, storage and a [sandbox policy](sandbox.md). It chooses where
 bytes come from and when to refresh them. No registry, account or application
 framework is required.
@@ -84,14 +85,53 @@ host has a pinned policy. `open` always checks the package and grants. Use
   to signed expiry or a shorter local maximum age. Keep checking policy
   before external delivery. A revoked session retains the last accepted save.
 * The optional reviewer must return exactly `true` to accept. It gets a
-  detached preview. A thrown error or refusal discards the candidate and
-  counts a fault. Without a reviewer only the static policy applies.
+  detached preview. A thrown error or refusal discards the candidate.
+  A single-session rejection counts a fault. A composition veto cannot
+  identify a faulty member, so it leaves member fault counters unchanged.
+  Without a reviewer only the static policy applies.
   Serialize calls per session. Only accepted outcomes can be delivered.
   Use `status()`, `disable()` and `recover()` for host fault handling.
   Recovering checks grants and restores the accepted checkpoint.
 * Keep wide integers exact with `BigInt`. Unsafe integral Numbers are
   rejected. Exact wide reads and writes require engines with JSON reviver
   source access and `JSON.rawJSON` respectively. Keep saves opaque.
+
+## Linked packages
+
+Call `compose(plan, members, {budget, save})` in place of `open`.
+Supply each member as `{id, archive, policy}`. Both options are optional.
+All members use the worker's current catalog and the same pinned guest.
+Each gets an isolated instance, its own permissions and a private outbox.
+
+~~~js
+await worker.refresh(catalogBytes)
+const linked = await worker.compose(plan, [
+  {id: "sample", archive: drawBytes, policy: drawPolicy},
+  {id: "total", archive: counterBytes, policy: counterPolicy},
+], {save: previousSave})
+
+const receipt = await worker.step({seed: 17, slot: 23}, async calls => {
+  const n = calls.sample.result
+  return n >= 1 && n <= 4 && calls.total.events.length === 1
+})
+await persistAtomically(await worker.save())
+await deliverOnce(instanceId, linked.description.plan_sha256, "total",
+                  receipt.stages.total.events[0])
+~~~
+
+The embedding supplies storage, instance identity, delivery and validation.
+Drain retained events too. Call `pending("total")`, then
+`acknowledge(commit, position, "total")` after delivery and persist again.
+`status(id)`, `disable(id)` and `recover(id)` select a stage. If a publisher
+is revoked at refresh, all members stop. A shared catalog change during review
+prevents acceptance. Reauthorize the complete set before continuing.
+
+The web profile caps the graph at four stages, 16 MiB of combined archives,
+128 MiB of aggregate guest linear memory, 16 MiB of logical transfer, 4 MiB
+of combined state and 4 MiB of combined pending data. Standard per-package
+limits and the worker timeout also apply. Rejecting a change can require
+recompiling the affected members on the next call. See the
+[plan format and host responsibilities](composition.md).
 
 ## Explicit unsigned work
 

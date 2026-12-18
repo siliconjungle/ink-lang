@@ -28,6 +28,21 @@ pub struct Report {
     pub program_sha256: String,
     pub entries: BTreeMap<String, Entry>,
 }
+
+// The ordinary report wire stays stable. Only the host building a composition
+// asks the checked compiler for signatures. No .inki file enters this path.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Signature {
+    pub params: Vec<(String, ink_core::core::Type)>,
+    pub result: ink_core::core::Type,
+}
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Boundary {
+    pub apis: BTreeMap<String, String>,
+    pub calls: BTreeMap<String, Signature>,
+}
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {

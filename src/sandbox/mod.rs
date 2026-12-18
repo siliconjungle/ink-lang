@@ -3,6 +3,7 @@
 //! the host. Effects cross this boundary only as validated outbox data.
 #[cfg(not(target_arch = "wasm32"))]
 mod cli;
+pub mod composition;
 mod machine;
 mod protocol;
 #[cfg(not(target_arch = "wasm32"))]
@@ -141,19 +142,27 @@ pub struct Outcome {
 fn byte_len<T: Serialize>(v: &T) -> Result<usize> {
     Ok(serde_json::to_vec(v).map_err(|e| e.to_string())?.len())
 }
-fn prepare(archive: &[u8], limits: &Limits) -> Result<(Machine, Report, Usage)> {
+fn admit<T: serde::de::DeserializeOwned>(
+    archive: &[u8],
+    limits: &Limits,
+    method: &str,
+) -> Result<(Machine, T, Usage)> {
     limits.validate()?;
     if archive.len() > limits.archive_bytes as usize {
         return Err("archive exceeds sandbox limit".into());
     }
     let mut machine = Machine::new(limits)?;
-    let (report, usage) = machine.call::<Report>(
-        "prepare",
+    let (report, usage) = machine.call::<T>(
+        method,
         archive,
         limits.compile_fuel,
         limits.compile_allocation,
         2 << 20,
     )?;
+    Ok((machine, report, usage))
+}
+fn prepare(archive: &[u8], limits: &Limits) -> Result<(Machine, Report, Usage)> {
+    let (machine, report, usage) = admit::<Report>(archive, limits, "prepare")?;
     if report.format != 1 {
         return Err("invalid sandbox report format".into());
     }
@@ -187,6 +196,18 @@ pub struct Session {
 impl Session {
     pub fn new(archive: &[u8], policy: Policy) -> Result<Self> {
         let (machine, report, preparation) = prepare(archive, &policy.limits)?;
+        Self::from_admission(archive, policy, machine, report, preparation)
+    }
+    fn from_admission(
+        archive: &[u8],
+        policy: Policy,
+        machine: Machine,
+        report: Report,
+        preparation: Usage,
+    ) -> Result<Self> {
+        if report.format != 1 {
+            return Err("invalid sandbox report format".into());
+        }
         if policy.package_sha256 != report.package_sha256 {
             return Err("archive does not match host pin".into());
         }
@@ -277,6 +298,20 @@ impl Session {
     /// program-bound snapshot. Recheck pending events before offering them.
     pub fn restore(&mut self, save: Save) -> Result<()> {
         self.idle()?;
+        self.validate_save(&save)?;
+        // Use a separate instance so a failed restore cannot poison the live VM.
+        let limits = &self.policy.limits;
+        let (mut candidate, report, usage) = prepare(&self.archive, limits)?;
+        if report != self.report {
+            return Err("changed guest report".into());
+        }
+        Self::reload(&mut candidate, &save, limits)?;
+        self.machine = Some(candidate);
+        self.save = save;
+        self.preparation = usage;
+        Ok(())
+    }
+    fn validate_save(&self, save: &Save) -> Result<()> {
         let limits = &self.policy.limits;
         if self.disabled
             || save.format != 1
@@ -308,15 +343,6 @@ impl Session {
             self.validate_event(event)?;
             last = Some((event.commit, event.position));
         }
-        // Use a separate instance so a failed restore cannot poison the live VM.
-        let (mut candidate, report, usage) = prepare(&self.archive, limits)?;
-        if report != self.report {
-            return Err("changed guest report".into());
-        }
-        Self::reload(&mut candidate, &save, limits)?;
-        self.machine = Some(candidate);
-        self.save = save;
-        self.preparation = usage;
         Ok(())
     }
     /// The receiver acknowledges only after delivery. It must deduplicate
@@ -392,12 +418,7 @@ impl Session {
         self.faults = 0;
         candidate.outcome
     }
-    fn stage_call(
-        &mut self,
-        entry: &str,
-        arguments: &Value,
-        validate: impl Fn(&Event) -> Result<()>,
-    ) -> Result<PendingCall> {
+    fn authorized(&self, entry: &str) -> Result<&Entry> {
         self.idle()?;
         if self.disabled {
             return Err("sandbox disabled".into());
@@ -406,8 +427,7 @@ impl Session {
             .report
             .entries
             .get(entry)
-            .ok_or("private or unknown package entry")?
-            .clone();
+            .ok_or("private or unknown package entry")?;
         let grant = self.policy.entries.get(entry).ok_or("host denied entry")?;
         let required = &declaration.requires;
         if !required.reads.is_subset(&grant.reads)
@@ -420,6 +440,15 @@ impl Session {
         {
             return Err("checked effects exceed the host grant".into());
         }
+        Ok(declaration)
+    }
+    fn stage_call(
+        &mut self,
+        entry: &str,
+        arguments: &Value,
+        validate: impl Fn(&Event) -> Result<()>,
+    ) -> Result<PendingCall> {
+        let declaration = self.authorized(entry)?.clone();
         if !arguments.is_array()
             || byte_len(arguments)? > self.policy.limits.argument_bytes as usize
         {

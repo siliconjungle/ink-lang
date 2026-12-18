@@ -23,7 +23,7 @@ mod transport;
 #[cfg(not(target_arch = "wasm32"))]
 pub use cli::command;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use cli::gate;
+pub(crate) use cli::{gate, gate_batch};
 #[cfg(not(target_arch = "wasm32"))]
 pub use local::{mirror, Client, Directory, KeyFile, Source, Target};
 #[cfg(all(not(target_arch = "wasm32"), feature = "registry-http"))]

@@ -85,7 +85,15 @@ pub extern "C" fn output() -> u32 {
 }
 #[no_mangle]
 pub extern "C" fn prepare() -> u32 {
-    exchange(check)
+    exchange(|bytes| check(bytes, None))
+}
+#[no_mangle]
+pub extern "C" fn prepare_link() -> u32 {
+    exchange(|bytes| {
+        let mut boundary = Boundary::default();
+        let report = check(bytes, Some(&mut boundary))?;
+        Ok((report, boundary))
+    })
 }
 #[no_mangle]
 pub extern "C" fn invoke() -> u32 {
@@ -103,10 +111,51 @@ fn exchange<T: serde::Serialize>(f: impl FnOnce(&[u8]) -> LangResult<T>) -> u32 
         buf.len() as u32
     })
 }
-fn check(bytes: &[u8]) -> LangResult<Report> {
+// Walk the actual linked record definitions, including fields in dependencies.
+// Local mutable collections cannot be represented by the value transport.
+fn transferable(name: &str, module: &CheckedModule) -> LangResult<bool> {
+    use ink_core::core::Type;
+    let p = module.program();
+    let (params, result) = p
+        .functions
+        .iter()
+        .find(|f| f.name == name)
+        .map(|f| (&f.params, &f.result))
+        .or_else(|| {
+            p.actions
+                .iter()
+                .find(|a| a.name == name)
+                .map(|a| (&a.params, &a.result))
+        })
+        .ok_or("missing linked entry")?;
+    let mut pending = vec![result];
+    pending.extend(params.iter().map(|(_, t)| t));
+    let mut visited = std::collections::BTreeSet::new();
+    while let Some(t) = pending.pop() {
+        match t {
+            Type::Named(n) if visited.insert(n) => {
+                if let Some(fields) = p.records.get(n) {
+                    pending.extend(fields.iter().map(|(_, t)| t));
+                }
+            }
+            Type::List(t) | Type::Vector(t, _) | Type::Option(t) => pending.push(t),
+            Type::Result(a, b) => pending.extend([a.as_ref(), b.as_ref()]),
+            Type::Table(..) | Type::Buffer(..) | Type::Map(..) | Type::Unknown => return Ok(false),
+            _ => {}
+        }
+    }
+    Ok(true)
+}
+fn check(bytes: &[u8], mut boundary: Option<&mut Boundary>) -> LangResult<Report> {
     let archive: packages::Archive = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     let (loaded, interfaces) = archive.compile(modules::ModuleLimits::RESTRICTED)?;
     let api = &interfaces[&archive.root.manifest.name];
+    if let Some(out) = boundary.as_deref_mut() {
+        out.apis = interfaces
+            .iter()
+            .map(|(name, i)| (name.clone(), i.api_sha256.clone()))
+            .collect();
+    }
     let mut ids = BTreeMap::new();
     for file in &loaded.files {
         for decl in &file.declarations {
@@ -162,6 +211,17 @@ fn check(bytes: &[u8]) -> LangResult<Report> {
                     .collect::<LangResult<_>>()?;
             }
             _ => continue,
+        }
+        if let Some(out) = boundary.as_deref_mut() {
+            if transferable(name, &module)? {
+                out.calls.insert(
+                    name.clone(),
+                    Signature {
+                        params: symbol.params.clone(),
+                        result: symbol.result.clone().ok_or("missing checked result")?,
+                    },
+                );
+            }
         }
         entries.insert(
             name.clone(),

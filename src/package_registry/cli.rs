@@ -135,6 +135,26 @@ pub(crate) fn gate(args: &[String], archive: &[u8]) -> LangResult<Option<Receipt
     let f = access(args, &[])?;
     client(&f, |c| c.verify_archive(archive).map(Some))
 }
+/// Check the entire set against one verified catalog revision. Only the host
+/// supplies the source options. No package participates in transport selection.
+pub(crate) fn gate_batch<'a>(
+    args: &[String],
+    archives: impl Iterator<Item = (&'a String, &'a [u8])>,
+) -> LangResult<Option<std::collections::BTreeMap<String, Receipt>>> {
+    if args.is_empty() {
+        return Ok(None);
+    }
+    let f = access(args, &[])?;
+    client(&f, |c| {
+        let mut receipts = std::collections::BTreeMap::new();
+        for (id, bytes) in archives {
+            let receipt = c.verify_archive(bytes).map_err(|e| format!("{id}: {e}"))?;
+            receipts.insert(id.clone(), receipt);
+        }
+        c.check_clock(now()?)?;
+        Ok(Some(receipts))
+    })
+}
 fn operator(op: &str, args: &[String]) -> LangResult<()> {
     let (dir, rest) = args.split_first().ok_or(HELP)?;
     let root = Path::new(dir);

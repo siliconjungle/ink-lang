@@ -6,23 +6,63 @@ use crate::sandbox::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use serde_json::Value;
+use std::collections::BTreeMap;
+#[path = "graph.rs"]
+mod graph;
+use composition::{Budget, Composition, Plan};
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
-    Configure { local: bool, trust: Option<Trust> },
-    Catalog { previous_signature: Option<String> },
-    Inspect { limits: Option<Limits> },
-    Open { policy: Policy },
-    Propose { entry: String, arguments: Value },
-    Accept { ticket: u64 },
-    Reject { ticket: u64 },
+    Configure {
+        local: bool,
+        trust: Option<Trust>,
+    },
+    Catalog {
+        previous_signature: Option<String>,
+    },
+    Inspect {
+        limits: Option<Limits>,
+    },
+    Open {
+        policy: Policy,
+    },
+    Compose {
+        plan: Plan,
+        bindings: Vec<graph::Binding>,
+        budget: Option<Budget>,
+    },
+    Propose {
+        entry: String,
+        arguments: Value,
+    },
+    Step {
+        inputs: BTreeMap<String, Value>,
+    },
+    Accept {
+        ticket: u64,
+    },
+    Reject {
+        ticket: u64,
+    },
     Save,
-    Status,
-    Pending,
-    Recover,
-    Disable,
-    Acknowledge { commit: String, position: String },
+    Status {
+        member: Option<String>,
+    },
+    Pending {
+        member: Option<String>,
+    },
+    Recover {
+        member: Option<String>,
+    },
+    Disable {
+        member: Option<String>,
+    },
+    Acknowledge {
+        commit: String,
+        position: String,
+        member: Option<String>,
+    },
 }
 #[derive(Default)]
 struct Host {
@@ -30,8 +70,9 @@ struct Host {
     trust: Option<Trust>,
     catalog: Option<VerifiedCatalog>,
     expires: u64,
-    digest: Option<String>,
+    digests: Vec<String>,
     session: Option<Session>,
+    graph: Option<Composition>,
 }
 enum Reply {
     Json(Vec<u8>),
@@ -64,14 +105,14 @@ impl Host {
         if now >= self.expires || now < verified.snapshot().catalog.issued {
             return Err("catalog expired or clock changed".into());
         }
-        if let Some(digest) = &self.digest {
+        for digest in &self.digests {
             verified.pinned(digest)?;
         }
         Ok(Some(verified))
     }
     fn check_input(&self, now: u64, bytes: &[u8], limits: &Limits) -> Result<Option<Receipt>> {
-        if self.session.is_some() {
-            return Err("one package per worker, close before switching".into());
+        if self.session.is_some() || self.graph.is_some() {
+            return Err("one package per worker or one composition, close before switching".into());
         }
         Self::limits(limits)?;
         if bytes.len() > limits.archive_bytes as usize {
@@ -101,13 +142,15 @@ impl Host {
         if let Some(c) = &self.catalog {
             verified.snapshot().progresses(c.snapshot())?;
         }
-        let active = self
-            .digest
-            .as_ref()
-            .is_none_or(|id| verified.pinned(id).is_ok());
+        let active = self.digests.iter().all(|id| verified.pinned(id).is_ok());
         if !active {
             if let Some(session) = &mut self.session {
                 session.disable();
+            }
+            if let Some(graph) = &mut self.graph {
+                for id in graph.description().order.clone() {
+                    graph.disable(&id)?;
+                }
             }
         }
         let head = &verified.snapshot().catalog;
@@ -170,9 +213,25 @@ impl Host {
                     json!({"report":session.report(),"usage":session.preparation(),"provenance":receipt,
                     "version":session.save().version}),
                 )?;
-                self.digest = receipt.map(|r| r.release.sha256);
+                self.digests = receipt.into_iter().map(|r| r.release.sha256).collect();
                 self.session = Some(session);
                 Ok(reply)
+            }
+            Command::Compose {
+                plan,
+                bindings,
+                budget,
+            } => self.compose(
+                now,
+                plan,
+                bindings,
+                budget.unwrap_or_default(),
+                payload,
+                aux,
+            ),
+            Command::Step { inputs } => {
+                self.current(now)?;
+                encoded(self.composition()?.propose(&inputs)?)
             }
             Command::Propose { entry, arguments } => {
                 self.current(now)?;
@@ -181,48 +240,69 @@ impl Host {
             }
             Command::Accept { ticket } => {
                 if let Err(error) = self.current(now) {
-                    let _ = self.session()?.reject(ticket);
+                    let _ = self.reject(ticket);
                     return Err(error);
                 }
-                encoded(self.session()?.accept(ticket)?)
+                if let Some(graph) = &mut self.graph {
+                    encoded(graph.accept(ticket)?)
+                } else {
+                    encoded(self.session()?.accept(ticket)?)
+                }
             }
             Command::Reject { ticket } => {
-                self.session()?.reject(ticket)?;
+                self.reject(ticket)?;
                 encoded(true)
             }
-            Command::Save => serde_json::to_vec(self.session()?.save())
-                .map(|mut bytes| {
-                    // The native CLI writes one newline after the compact value.
-                    bytes.push(10);
-                    Reply::Save(bytes)
-                })
-                .map_err(|e| e.to_string()),
-            Command::Status => {
-                let s = self.session()?;
+            Command::Save => if let Some(graph) = &self.graph {
+                serde_json::to_vec(&graph.checkpoint())
+            } else {
+                serde_json::to_vec(self.session()?.save())
+            }
+            .map(|mut bytes| {
+                // The native CLI writes one newline after the compact value.
+                bytes.push(10);
+                Reply::Save(bytes)
+            })
+            .map_err(|e| e.to_string()),
+            Command::Status { member } => {
+                let reviewing = self.graph.as_ref().is_some_and(Composition::reviewing);
+                let s = self.member(member.as_deref())?;
                 encoded(
                     json!({"version":s.save().version,"pending":s.save().pending.len(),"disabled":s.disabled(),
-                    "reviewing":s.reviewing(),"faults":s.faults()}),
+                    "reviewing":reviewing || s.reviewing(),"faults":s.faults()}),
                 )
             }
-            Command::Pending => {
+            Command::Pending { member } => {
                 self.current(now)?;
-                encoded(&self.session()?.save().pending)
+                encoded(&self.member(member.as_deref())?.save().pending)
             }
-            Command::Acknowledge { commit, position } => {
+            Command::Acknowledge {
+                commit,
+                position,
+                member,
+            } => {
                 self.current(now)?;
-                self.session()?.acknowledge(
-                    commit.parse().map_err(|_| "bad commit cursor")?,
-                    position.parse().map_err(|_| "bad position cursor")?,
-                )?;
+                let commit = commit.parse().map_err(|_| "bad commit cursor")?;
+                let position = position.parse().map_err(|_| "bad position cursor")?;
+                match member {
+                    Some(id) => self.composition()?.acknowledge(&id, commit, position)?,
+                    None => self.session()?.acknowledge(commit, position)?,
+                }
                 encoded(true)
             }
-            Command::Disable => {
-                self.session()?.disable();
+            Command::Disable { member } => {
+                match member {
+                    Some(id) => self.composition()?.disable(&id)?,
+                    None => self.session()?.disable(),
+                }
                 encoded(true)
             }
-            Command::Recover => {
+            Command::Recover { member } => {
                 self.current(now)?;
-                self.session()?.recover()?;
+                match member {
+                    Some(id) => self.composition()?.recover(&id)?,
+                    None => self.session()?.recover()?,
+                }
                 encoded(true)
             }
         }

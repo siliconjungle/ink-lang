@@ -138,10 +138,12 @@ export async function createSandbox({local = false, trust = null, store, timeout
     active = Object.freeze(checked);
     return active;
   }
-  async function invoke(entry, args, validate) {
+  async function review(command, validate) {
     if (validate !== undefined && typeof validate !== 'function') throw Error('Expected a validation function');
     await admission();
-    const {ticket, outcome} = await transport.send({op:'propose', entry, arguments:args});
+    const preview = await transport.send(command);
+    const {ticket} = preview;
+    const outcome = command.op === 'step' ? preview.calls : preview.outcome;
     try {
       if (validate !== undefined && await validate(outcome) !== true) throw Error('Host declined sandbox action');
       await admission();
@@ -151,6 +153,26 @@ export async function createSandbox({local = false, trust = null, store, timeout
     }
     // The approved result comes from Rust, even if a UI modified the preview.
     return transport.send({op:'accept', ticket});
+  }
+  async function compose(plan, members, {budget,save}={}) {
+    if (!Array.isArray(members) || !members.length || members.length > 4) {
+      throw Error('Expected one to four web composition members');
+    }
+    await admission();
+    // Preserve the exact signed bytes and member boundaries. Neither JS nor
+    // the transport interprets an archive as metadata or executable code.
+    const parts = [];
+    let length = 0;
+    const bindings = members.map(({id, archive, policy}) => {
+      const part = copyBytes(archive, 16*mib-length);
+      parts.push(part);
+      length += part.length;
+      return {id, bytes:part.length, policy};
+    });
+    const payload = new Uint8Array(length);
+    let offset = 0;
+    for (const part of parts) { payload.set(part,offset); offset += part.length; }
+    return transport.send({op:'compose', plan, bindings, budget}, payload, save);
   }
   const call = (command, payload, aux) => exclusive(async () => {
     await admission();
@@ -166,12 +188,14 @@ export async function createSandbox({local = false, trust = null, store, timeout
     refresh: catalog => exclusive(() => refresh(catalog)),
     inspect: (bytes, limits) => call({op:'inspect', limits}, bytes),
     open: (bytes, policy, save) => call({op:'open', policy}, bytes, save),
-    invoke: (entry, args, validate) => exclusive(() => invoke(entry, args, validate)),
-    pending: () => call({op:'pending'}),
-    acknowledge: (commit, position) => call({op:'acknowledge', commit:cursor(commit), position:cursor(position)}),
-    recover: () => call({op:'recover'}),
-    disable: () => exclusive(() => transport.send({op:'disable'})),
-    status: () => exclusive(() => transport.send({op:'status'})),
+    invoke: (entry, args, validate) => exclusive(() => review({op:'propose', entry, arguments:args},validate)),
+    compose: (plan, members, options) => exclusive(() => compose(plan, members, options)),
+    step: (inputs, validate) => exclusive(() => review({op:'step', inputs},validate)),
+    pending: member => call({op:'pending',member}),
+    acknowledge: (commit, position, member) => call({op:'acknowledge', member, commit:cursor(commit), position:cursor(position)}),
+    recover: member => call({op:'recover',member}),
+    disable: member => exclusive(() => transport.send({op:'disable',member})),
+    status: member => exclusive(() => transport.send({op:'status',member})),
     save: () => exclusive(() => transport.send({op:'save'})),
     get closed() { return transport.closed; },
     close: () => transport.close(),

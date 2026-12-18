@@ -482,6 +482,129 @@ fn sandbox_rechecks_cached_bytes_before_opening_state() {
     }
 }
 
+#[cfg(ink_bundled_guest)]
+#[test]
+fn composition_uses_one_catalog_and_rejects_revocation_without_overwriting_state() {
+    use serde_json::Value;
+    let temp = Temp::new();
+    let root = temp.0.join("registry");
+    let trust = temp.0.join("trust.json");
+    let cache = temp.0.join("cache");
+    let state = temp.0.join("state.json");
+    let authority = KeyFile::generate(&temp.0.join("authority")).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let policy = Directory::initialize(&root, "scope".into(), &authority, now, 3600).unwrap();
+    fs::write(&trust, serde_json::to_vec(&policy).unwrap()).unwrap();
+    let source = Directory::open(&root).unwrap();
+    let install = |name: &str| {
+        let author = KeyFile::generate(&temp.0.join(format!("{name}.key"))).unwrap();
+        let path = PathBuf::from("examples/packages").join(name);
+        let package = packages::open(&path, None).unwrap();
+        source
+            .update(
+                &authority,
+                now,
+                None,
+                grant(&package.root.manifest.name, &author),
+                None,
+            )
+            .unwrap();
+        let bytes = serde_json::to_vec(&package).unwrap();
+        let file = temp.0.join(format!("{name}.inkpkg"));
+        fs::write(&file, &bytes).unwrap();
+        source
+            .update(
+                &authority,
+                now,
+                None,
+                Change::Publish(Attestation::sign(&bytes, &author).unwrap()),
+                Some(&bytes),
+            )
+            .unwrap();
+        (file, author.public_key())
+    };
+    let (draw, author) = install("draw");
+    let (total, _) = install("counter");
+    let invoke = |input: Option<&str>, offline: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ink"));
+        cmd.args([
+            "sandbox",
+            "compose",
+            "examples/composition/plan.json",
+            "--bind",
+            "total",
+        ])
+        .arg(&total)
+        .args([
+            "examples/packages/counter/host-policy.json",
+            "--bind",
+            "sample",
+        ])
+        .arg(&draw)
+        .arg("examples/packages/draw/host-policy.json");
+        if let Some(input) = input {
+            cmd.args(["--input", input, "--state"]).arg(&state);
+        }
+        cmd.arg("--trust").arg(&trust).arg("--cache").arg(&cache);
+        if offline {
+            cmd.arg("--offline");
+        } else {
+            cmd.arg("--source").arg(&root);
+        }
+        cmd.output().unwrap()
+    };
+    let input = Some("examples/composition/inputs.json");
+    let read = |input, offline| {
+        let run = invoke(input, offline);
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        serde_json::from_slice::<Value>(&run.stdout).unwrap()
+    };
+    let report = read(None, false);
+    assert!(!state.exists());
+    assert_eq!(
+        report["description"]["order"],
+        serde_json::json!(["sample", "total"])
+    );
+    assert_eq!(
+        report["provenance"]["sample"]["sequence"],
+        report["provenance"]["total"]["sequence"]
+    );
+    assert_eq!(
+        report["provenance"]["sample"]["release"]["publisher"],
+        author
+    );
+    let first = read(input, false);
+    let second = read(input, true);
+    assert_eq!(second["receipt"]["stages"]["total"]["version"], 2);
+    assert_eq!(
+        second["receipt"]["outputs"]["total"]["value"],
+        2 * first["receipt"]["outputs"]["total"]["value"]
+            .as_u64()
+            .unwrap()
+    );
+    let before = fs::read(&state).unwrap();
+    let bad = temp.0.join("bad.json");
+    fs::write(&bad, br#"{"seed":17,"seed":18,"slot":23}"#).unwrap();
+    assert!(!invoke(bad.to_str(), true).status.success());
+    assert_eq!(fs::read(&state).unwrap(), before);
+    source
+        .update(&authority, now, None, Change::RevokePublisher(author), None)
+        .unwrap();
+    for offline in [false, true] {
+        let denied = invoke(input, offline);
+        assert!(!denied.status.success());
+        assert!(String::from_utf8_lossy(&denied.stderr).contains("revoked"));
+        assert_eq!(fs::read(&state).unwrap(), before);
+    }
+}
+
 #[test]
 fn parallel_checks_reject_a_bad_author_signature_even_under_a_valid_catalog_signature() {
     let f = Fixture::new();
