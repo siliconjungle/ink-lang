@@ -1,0 +1,251 @@
+// Native ↔ worker conformance. Private test keys are temporary and never served.
+// With --browser, only the five trusted SDK files are exposed on loopback.
+import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
+import {createHash} from 'node:crypto';
+import {copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {createServer} from 'node:http';
+import {createRequire} from 'node:module';
+import {tmpdir} from 'node:os';
+import {join,resolve} from 'node:path';
+import {pathToFileURL} from 'node:url';
+const [binary,dir,...args] = process.argv.slice(2);
+if (!dir || ![0,2].includes(args.length) || args.length && args[0]!=='--browser') {
+  throw Error('usage: node tools/verify_web_sandbox.mjs INK WORKER_DIRECTORY [--browser chromium|firefox|webkit]');
+}
+const tmp = mkdtempSync(join(tmpdir(),'ink-browser-sandbox-'));
+const file = name => join(tmp,name);
+const sdk = resolve(dir);
+const ink = (...args) => execFileSync(resolve(binary),args,{encoding:'utf8',timeout:90000}).trim();
+const json = path => JSON.parse(readFileSync(path));
+const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+function fixture() {
+  const counter = 'examples/packages/counter';
+  const archive = file('counter.inkpkg');
+  const key = file('publisher'), root = file('operator'), registry = file('origin');
+  const auth = ['--root',root];
+  ink('package','pack',counter,'-o',archive);
+  const status = JSON.parse(ink('sandbox','status'));
+  assert.equal(status.available,true);
+  const policy = join(counter,'host-policy.json'), calls = join(counter,'calls.json');
+  const native = JSON.parse(ink('sandbox','run',archive,policy,calls,'--state',file('expected.json')));
+  ink('registry','keygen',root);
+  const publisher = ink('registry','keygen',key);
+  ink('registry','init',registry,'--id','org.example.community',...auth,'-o',file('trust'));
+  ink('registry','grant',registry,'sample.counter',publisher,...auth);
+  ink('registry','sign',archive,'--key',key,'-o',file('proof'));
+  ink('registry','publish',registry,archive,'--signature',file('proof'),...auth);
+  const fill = 'examples/packages/fill', algorithm = file('fill.inkpkg');
+  ink('package','pack',fill,'-o',algorithm);
+  ink('registry','grant',registry,'sample.fill',publisher,...auth);
+  ink('registry','sign',algorithm,'--key',key,'-o',file('generator-proof'));
+  ink('registry','publish',registry,algorithm,'--signature',file('generator-proof'),...auth);
+  const [sample] = json(join(fill, 'calls.json'));
+  const rows = [{key:7,words:[29,0,4294967295]}];
+  const queries = Array.from({length:12},(_,x)=>({
+    entry:'generate',arguments:[{...sample.arguments[0],x,ports:[{rows:x===3?rows:[]}]}],
+  }));
+  writeFileSync(file('queries'),JSON.stringify(queries));
+  const answers = JSON.parse(ink('sandbox','run',algorithm,join(fill,'host-policy.json'),file('queries')));
+  assert.deepEqual(answers.observations[3].result,rows);
+  const generator = {archive:[...readFileSync(algorithm)],queries,answers,policy:json(join(fill,'host-policy.json'))};
+  const catalog = [...readFileSync(join(registry,'catalog.json'))];
+  ink('registry','revoke',registry,'publisher',publisher,...auth);
+  return {generator,archive:[...readFileSync(archive)],policy:json(policy),calls:json(calls),
+    trust:json(file('trust')),catalog,revoked:[...readFileSync(join(registry,'catalog.json'))],
+    guest:status.guest_sha256,publisher,native,expected:[...readFileSync(file('expected.json'))]};
+}
+
+async function exercise({moduleURL, fixture:f}) {
+  const {createSandbox,memoryCheckpoints,indexedDBCheckpoints} = await import(moduleURL);
+  const browser = typeof indexedDB !== 'undefined';
+  const store = browser ? indexedDBCheckpoints('ink-checkpoint-test') : memoryCheckpoints();
+  const assert = (value,message) => { if (!value) throw Error(message); };
+  // Diagnostic object key order is incidental. Keep arrays in protocol
+  // order and compare the actual committed save as unmodified bytes below.
+  const stable=value=>JSON.stringify(value,(_,v)=>v && typeof v==='object' && !Array.isArray(v)
+    ? Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])) : v);
+  const sameBytes = (a,b) => a.length===b.length && a.every((x,i)=>x===b[i]);
+  const fails = async (fn,pattern) => {
+    try { await fn(); } catch (e) { if (!pattern.test(String(e))) throw e; return; }
+    throw Error('Expected failure matching '+pattern);
+  };
+  const sessions = [];
+  async function launch(options) {
+    const session = await createSandbox(options);
+    sessions.push(session);
+    return session;
+  }
+  const archive = new Uint8Array(f.archive), catalog = new Uint8Array(f.catalog);
+  const revoked = new Uint8Array(f.revoked);
+  const start = performance.now();
+  try {
+    await fails(()=>createSandbox(), /local preview/);
+    await fails(()=>createSandbox({trust:f.trust}), /checkpoint store/);
+    const session = await launch({trust:f.trust,store});
+    const initialized = performance.now();
+    assert(session.info.guest_sha256===f.guest, 'Worker and native compiler digests differ');
+    await fails(()=>session.inspect(archive),/Refresh/);
+    const approved = await session.refresh(catalog);
+    assert(approved.active, 'catalog inactive');
+    const altered = archive.slice(); altered[altered.length-1]^=1;
+    await fails(()=>session.inspect(altered), /absent/);
+    const inspected = await session.inspect(archive);
+    assert(inspected.provenance.release.publisher===f.publisher,'publisher identity');
+    assert(inspected.report.package_sha256===f.policy.package_sha256,'content pin');
+    const opened = await session.open(archive,f.policy);
+    assert(opened.version===0,'unexpected initial version');
+    const ready = performance.now();
+    for (const [i,call] of f.calls.entries()) {
+      const outcome = await session.invoke(call.entry,call.arguments, async preview=>{
+        assert(preview.committed===f.native.observations[i].committed,'preview changed commit flag');
+        // An untrusted UI mutating its copy must never affect committed data.
+        if(preview.events.length)preview.events[0].value={value:999};
+        return true;
+      });
+      const observation=f.native.observations[i];
+      for(const key of ['result','committed','events','version']){
+        assert(stable(outcome[key])===stable(observation[key]),'native/worker '+key+' mismatch');
+      }
+      assert(outcome.usage.fuel===f.native.usage[i].fuel,'instruction budget differs');
+    }
+    const save = await session.save();
+    assert(sameBytes(save,f.expected),'exact native and worker saves differ');
+    await fails(()=>session.invoke('add',[1],false), /validation function/);
+    await fails(()=>session.invoke('add',[2 ** 55]), /BigInt/);
+    assert(sameBytes(await session.save(),save),'invalid request changed state');
+    await fails(()=>session.invoke('add',[1],async()=>{
+      await fails(()=>session.invoke('clamp',[2]), /pending/);
+      return false;
+    }), /declined/);
+    assert(sameBytes(await session.save(),save),'declined action changed state');
+    assert((await session.status()).faults===1,'rejection accounting');
+    const timings=[];
+    for(let i=0;i<36;i++){
+      const t=performance.now();
+      const out=await session.invoke('clamp',[100+i]);
+      if(i>=4)timings.push(performance.now()-t);
+      assert(out.result===100,'unexpected clamp');
+    }
+    timings.sort((a,b)=>a-b);
+    const corrupt=await launch({trust:f.trust,store:{
+      ...store,async load(scope){return {...await store.load(scope),signature:'mismatch'};},
+    }});
+    await fails(()=>corrupt.refresh(),/inconsistent catalog checkpoint/);
+    await fails(()=>corrupt.inspect(archive),/Refresh/);
+    corrupt.close();
+    const gen=await launch({trust:f.trust,store});
+    const {archive:source,policy:plan,queries,answers}=f.generator;
+    await gen.refresh();
+    const loaded=await gen.open(Uint8Array.from(source),plan);
+    assert(loaded.provenance.release.publisher===f.publisher,'generator signer');
+    const generate=[];
+    for(const [i,q] of queries.entries()){
+      const t=performance.now();
+      const reply=await gen.invoke(q.entry,q.arguments,o=>!o.committed && !o.events.length && o.result.length===1);
+      generate.push(performance.now()-t);
+      assert(stable(reply.result)===stable(answers.observations[i].result),'generator output '+i);
+      assert(reply.usage.fuel===answers.usage[i].fuel,'generator cost '+i);
+    }
+    assert((await gen.status()).version===0,'pure generator changed state');
+    gen.close();
+    generate.sort((a,b)=>a-b);
+    const restore=await launch({trust:f.trust,store});
+    await restore.refresh();
+    await restore.open(archive,f.policy,save);
+    assert((await restore.pending()).length===2,'outbox lost on restore');
+    await restore.acknowledge(1,0);
+    assert((await restore.pending()).length===1,'acknowledgement cursor');
+    assert((await restore.invoke('add',[2])).result.value===13,'snapshot continuation');
+    // Another tab learns about a revoked publisher while this action is held
+    // for review. The original host must recheck the shared checkpoint.
+    await fails(()=>session.invoke('add',[2],async()=>{
+      const result=await restore.refresh(revoked);
+      assert(!result.active && (await restore.status()).disabled,'live revoke');
+      return true;
+    }), /checkpoint changed/);
+    assert(sameBytes(await session.save(),save),'race with revocation published a proposal');
+    await fails(()=>session.refresh(catalog),/rollback/);
+    assert(!(await session.refresh()).active,'revoked checkpoint ignored offline');
+    await fails(()=>session.recover(),/revoked|blocked/);
+    await fails(()=>session.invoke('clamp',[1]),/revoked|blocked/);
+    assert(sameBytes(await session.save(),save),'revocation discarded the accepted state');
+    restore.close();session.close();
+    const local=await launch({local:true});
+    await fails(()=>local.refresh(catalog), /Local preview/);
+    await local.open(archive,{...f.policy,limits:{call_fuel:100,disable_after:1}});
+    await fails(()=>local.invoke('add',[1]),/fuel/);
+    const state=await local.status();
+    assert(state.disabled && state.version===0,'fuel failure did not disable');
+    await local.recover();
+    assert(!(await local.status()).disabled,'recovery failed');
+    await local.disable();
+    await fails(()=>local.invoke('clamp',[1]),/disabled/);
+    local.close();
+    await fails(()=>local.status(),/Closed/);
+    return {init_ms:initialized-start, admission_inspection_open_ms:ready-initialized,
+      p50_ms:timings[16],p95_ms:timings[30],rounds:timings.length,
+      exact_save:save.length,guest:f.guest,revoked:true,rollback:true,limited:true,
+      generator_cells:generate.length,generator_p50_ms:generate[6],preserved_authored_cell:true,
+      checkpoints:browser?'indexeddb':'memory'};
+  } finally {
+    for(const s of sessions)s.close();
+    await store.close?.();
+  }
+}
+
+async function inBrowser(engine,f) {
+  const engines = createRequire(new URL('../bench/gpu/package.json',import.meta.url))('playwright-core');
+  assert(['chromium','firefox','webkit'].includes(engine));
+  const files = new Map(['sandbox.mjs','checkpoints.mjs','worker.mjs','identity.mjs','ink-sandbox.wasm']
+    .map(name=>['/'+name,readFileSync(join(sdk,name))]));
+  const server=createServer((req,res)=>{
+    if(req.url==='/'){
+      res.writeHead(200,{'Content-Type':'text/html',
+        'Content-Security-Policy':"default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; img-src data:"})
+        .end('<link rel="icon" href="data:,"><title>Ink worker check</title>');
+    }else if(files.has(req.url)){
+      res.writeHead(200,{'Content-Type':req.url.endsWith('.wasm')?'application/wasm':'text/javascript'})
+        .end(files.get(req.url));
+    }else res.writeHead(404).end();
+  });
+  await new Promise((ok,error)=>server.on('error',error).listen(0,'127.0.0.1',ok));
+  const base='http://127.0.0.1:'+server.address().port+'/';
+  let browser;
+  try {
+    const launch = {headless:true};
+    if(engine==='chromium'){
+      launch.chromiumSandbox=true;
+      launch.executablePath=process.env.INK_CHROME??(process.platform==='darwin'?'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome':undefined);
+    }
+    browser=await engines[engine].launch(launch);
+    const page=await browser.newPage();
+    const errors=[];
+    page.on('pageerror',e=>errors.push(e.message));
+    await page.goto(base);
+    const result=await page.evaluate(exercise,{moduleURL:base+'sandbox.mjs',fixture:f});
+    assert.deepEqual(errors,[]);
+    return {engine,version:browser.version(),...result};
+  } finally {
+    await browser?.close();
+    server.close();
+  }
+}
+
+try {
+  const f=fixture();
+  if (!args.length) {
+    for (const name of ['sandbox.mjs','worker.mjs','identity.mjs','checkpoints.mjs']) {
+      copyFileSync(join(sdk,name),file(name));
+    }
+    // A minimal valid Wasm module is still the wrong trusted interpreter.
+    writeFileSync(file('ink-sandbox.wasm'),Buffer.from('0061736d01000000','hex'));
+    const bad = await import(pathToFileURL(file('sandbox.mjs')).href);
+    await assert.rejects(bad.createSandbox({local:true}),/runtime digest differs/);
+  }
+  const outcome=args.length ? await inBrowser(args[1],f) :
+    {engine:'node',version:process.version,...await exercise({moduleURL:pathToFileURL(join(sdk,'sandbox.mjs')).href,fixture:f})};
+  console.log(JSON.stringify({...outcome,snapshot_sha256:digest(Buffer.from(f.expected))}));
+} finally {
+  rmSync(tmp,{recursive:true,force:true});
+}

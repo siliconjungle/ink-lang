@@ -8,10 +8,12 @@ use wasmi::{
     StoreLimitsBuilder,
 };
 
+// A reference constant can duplicate this multi-megabyte image in separate
+// code generation units. Give the embedded guest a single storage location.
 #[cfg(ink_bundled_guest)]
-const GUEST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ink-guest.wasm"));
+static GUEST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ink-guest.wasm"));
 #[cfg(not(ink_bundled_guest))]
-const GUEST: &[u8] = &[];
+static GUEST: &[u8] = &[];
 
 pub fn available() -> bool {
     !GUEST.is_empty()

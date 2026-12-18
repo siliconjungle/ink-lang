@@ -9,6 +9,7 @@
 - [Development tools, language server and source maps](development-tools.md).
 - [Deterministic generation, constraint search and incremental updates](generation.md).
 - [Untrusted packages](sandbox.md) and [portable application records](portable-data.md).
+- [Metered Ink workers for browsers and Node](web-sandbox.md).
 
 - [Current development and remaining work](current-development.md): local graphics/application progress, publication status and open gates.
 - [Installation and inspection](installation.md), [modules](modules.md), [packages](packages.md) and [source syntax](source-syntax.md).

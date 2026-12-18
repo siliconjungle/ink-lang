@@ -7,6 +7,9 @@ initialization, restore and execution all run inside one metered WebAssembly
 instance. Only the prebuilt guest is a Wasm module. Ordinary development
 commands, the filesystem loader and generated native code remain trusted paths.
 
+For browsers and Node, use the [worker SDK](web-sandbox.md). It runs the
+same compiler guest, policy checks and signed catalog verifier.
+
 For [signed releases](package-registry.md), append
 `--source SOURCE --trust TRUST.json --cache CACHE` to inspect, run, replay or
 bench. The host verifies the same immutable input bytes before starting the
@@ -64,6 +67,13 @@ sandbox/guest workspace only on trusted distribution sources.
   panic unwinding enabled, a validator panic also discards the candidate,
   counts toward disabling and continues unwinding in the host. Hosts built
   with panic abort cannot recover from a trusted host panic.
+* For asynchronous host review, use `let (ticket, preview) =
+  session.propose(entry, args)?`. Review the whole result and ordered events
+  without delivering anything. Finish with `session.accept(ticket)?` or
+  `session.reject(ticket)?`. Each ticket is private to one session and works
+  once. While waiting, `save()` remains at the last accepted state. A second
+  call, restore, recovery or acknowledgement fails. Rejections count as
+  faults. Disabling the session discards the proposal. Use a host deadline.
 * Persist the host save before delivering effects. The pending event list
   survives recovery. Use the instance identity, commit and event position as
   an idempotency key and acknowledge only after successful delivery. Retain

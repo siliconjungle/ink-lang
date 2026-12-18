@@ -141,7 +141,8 @@ checked public interfaces and portable source archives.
 [Signed catalogs](docs/package-registry.md) support publisher verification,
 mirroring and revocation on storage you choose. Use `ink module-limits`
 for the source and executable limits of this build. See [sandboxing](docs/sandbox.md)
-for metered execution and [portable data](docs/portable-data.md) for schema upgrades.
+for metered execution, the [worker SDK](docs/web-sandbox.md) for browsers
+and Node, and [portable data](docs/portable-data.md) for schema upgrades.
 [Generation](docs/generation.md) covers named streams, constraint search and
 incremental recomputation of authored and generated data.
 

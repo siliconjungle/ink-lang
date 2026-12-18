@@ -328,7 +328,7 @@ impl SignedCatalog {
         }
         next.signed(authority)
     }
-    pub(super) fn progresses(&self, prior: &SignedCatalog) -> LangResult<()> {
+    pub(crate) fn progresses(&self, prior: &SignedCatalog) -> LangResult<()> {
         let a = &prior.catalog;
         let b = &self.catalog;
         if b.sequence < a.sequence || b.issued < a.issued {

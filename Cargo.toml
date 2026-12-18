@@ -16,6 +16,12 @@ name = "verified_language"
 name = "ink"
 path = "src/bin/ink.rs"
 
+[[example]]
+name = "ink-web-sandbox"
+path = "sandbox/web/host.rs"
+crate-type = ["cdylib"]
+required-features = ["web-sandbox"]
+
 [workspace]
 members = []
 exclude = ["abi", "native-support", "runtime", "planner", "core", "lowerings/rust", "lowerings/wasm", "lowerings/gpu", "lowerings/js", "build", "build/**", "reports", "reports/**"]
@@ -24,6 +30,7 @@ exclude = ["abi", "native-support", "runtime", "planner", "core", "lowerings/rus
 default = ["registry-http"]
 registry-http = ["dep:ureq", "dep:url"]
 bundled-sandbox = []
+web-sandbox = ["bundled-sandbox"]
 
 [dependencies]
 wasmi = { version = "2.0.6", default-features = false, features = ["stable", "std", "validate", "deterministic", "portable-dispatch"] }

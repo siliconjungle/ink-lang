@@ -53,7 +53,7 @@ impl Default for Limits {
     }
 }
 impl Limits {
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         if self.compile_fuel == 0
             || self.call_fuel == 0
             || self.memory_bytes > 512 << 20
@@ -165,6 +165,13 @@ pub fn inspect(archive: &[u8], limits: &Limits) -> Result<(Report, Usage)> {
     Ok((report, usage))
 }
 
+// The candidate machine is private to the session while an external host
+// reviews an operation. The visible save remains the last accepted value.
+struct PendingCall {
+    outcome: Outcome,
+    checkpoint: Vec<u8>,
+    pending: Vec<Event>,
+}
 pub struct Session {
     archive: Vec<u8>,
     machine: Option<Machine>,
@@ -174,6 +181,8 @@ pub struct Session {
     save: Save,
     faults: u32,
     disabled: bool,
+    ticket: u64,
+    review: Option<PendingCall>,
 }
 impl Session {
     pub fn new(archive: &[u8], policy: Policy) -> Result<Self> {
@@ -198,6 +207,8 @@ impl Session {
             save,
             faults: 0,
             disabled: false,
+            ticket: 0,
+            review: None,
         })
     }
     pub fn preparation(&self) -> &Usage {
@@ -209,6 +220,9 @@ impl Session {
     pub fn save(&self) -> &Save {
         &self.save
     }
+    pub fn reviewing(&self) -> bool {
+        self.review.is_some()
+    }
     pub fn disabled(&self) -> bool {
         self.disabled
     }
@@ -216,10 +230,12 @@ impl Session {
         self.faults
     }
     pub fn disable(&mut self) {
+        self.review = None;
         self.disabled = true;
         self.machine = None;
     }
     pub fn recover(&mut self) -> Result<()> {
+        self.idle()?;
         self.restart()?;
         self.disabled = false;
         self.faults = 0;
@@ -260,6 +276,7 @@ impl Session {
     /// Restore a host-owned save only after the guest validates the exact
     /// program-bound snapshot. Recheck pending events before offering them.
     pub fn restore(&mut self, save: Save) -> Result<()> {
+        self.idle()?;
         let limits = &self.policy.limits;
         if self.disabled
             || save.format != 1
@@ -305,6 +322,7 @@ impl Session {
     /// The receiver acknowledges only after delivery. It must deduplicate
     /// by the host's instance ID plus commit and position.
     pub fn acknowledge(&mut self, commit: u64, position: u64) -> Result<()> {
+        self.idle()?;
         let index = self
             .save
             .pending
@@ -325,6 +343,62 @@ impl Session {
         arguments: &Value,
         validate: impl Fn(&Event) -> Result<()>,
     ) -> Result<Outcome> {
+        let review = self.stage_call(entry, arguments, validate)?;
+        Ok(self.publish(review))
+    }
+    fn idle(&self) -> Result<()> {
+        if self.review.is_some() {
+            return Err("sandbox proposal awaits review".into());
+        }
+        Ok(())
+    }
+    /// Run checks and return a preview for an asynchronous host. The ticket
+    /// is unique within this session. No effects are deliverable from a preview.
+    pub fn propose(&mut self, entry: &str, arguments: &Value) -> Result<(u64, &Outcome)> {
+        let ticket = self
+            .ticket
+            .checked_add(1)
+            .ok_or("sandbox review ticket exhausted")?;
+        let proposal = self.stage_call(entry, arguments, |_| Ok(()))?;
+        self.ticket = ticket;
+        let preview = &self.review.insert(proposal).outcome;
+        Ok((ticket, preview))
+    }
+    fn take_proposal(&mut self, ticket: u64) -> Result<PendingCall> {
+        if self.ticket != ticket {
+            return Err("stale sandbox review ticket".into());
+        }
+        self.review
+            .take()
+            .ok_or_else(|| "no pending sandbox proposal".into())
+    }
+    /// Finalize one reviewed transition. Persist the save before delivery.
+    pub fn accept(&mut self, ticket: u64) -> Result<Outcome> {
+        let proposal = self.take_proposal(ticket)?;
+        Ok(self.publish(proposal))
+    }
+    /// Drop the candidate, keep the accepted save, and account for a fault.
+    pub fn reject(&mut self, ticket: u64) -> Result<()> {
+        self.take_proposal(ticket)?;
+        self.reject_invocation();
+        Ok(())
+    }
+    fn publish(&mut self, candidate: PendingCall) -> Outcome {
+        if candidate.outcome.committed {
+            self.save.pending = candidate.pending;
+            self.save.checkpoint = candidate.checkpoint;
+            self.save.version = candidate.outcome.version;
+        }
+        self.faults = 0;
+        candidate.outcome
+    }
+    fn stage_call(
+        &mut self,
+        entry: &str,
+        arguments: &Value,
+        validate: impl Fn(&Event) -> Result<()>,
+    ) -> Result<PendingCall> {
+        self.idle()?;
         if self.disabled {
             return Err("sandbox disabled".into());
         }
@@ -357,10 +431,7 @@ impl Session {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.try_call(entry, arguments, &declaration, validate)
         })) {
-            Ok(Ok(outcome)) => {
-                self.faults = 0;
-                Ok(outcome)
-            }
+            Ok(Ok(outcome)) => Ok(outcome),
             Ok(Err(error)) => {
                 self.reject_invocation();
                 Err(error)
@@ -385,7 +456,7 @@ impl Session {
         arguments: &Value,
         declaration: &Entry,
         validate: impl Fn(&Event) -> Result<()>,
-    ) -> Result<Outcome> {
+    ) -> Result<PendingCall> {
         if self.machine.is_none() {
             self.restart()?;
         }
@@ -437,24 +508,30 @@ impl Session {
             self.validate_event(event)?;
             validate(event)?;
         }
+        let mut pending = vec![];
         if proposal.committed {
-            let mut pending = self.save.pending.clone();
+            pending = self.save.pending.clone();
             pending.extend(proposal.events.iter().cloned());
             if byte_len(&pending)? > l.pending_bytes as usize {
                 return Err("pending event byte limit exceeded".into());
             }
-            // The only publication point. No external handler was called.
-            self.save.pending = pending;
-            self.save.checkpoint = proposal.checkpoint;
-            self.save.version = proposal.version;
         }
+        let version = if proposal.committed {
+            proposal.version
+        } else {
+            self.save.version
+        };
         self.machine = Some(candidate);
-        Ok(Outcome {
-            committed: proposal.committed,
-            result: proposal.result,
-            version: self.save.version,
-            events: proposal.events,
-            usage,
+        Ok(PendingCall {
+            checkpoint: proposal.checkpoint,
+            pending,
+            outcome: Outcome {
+                committed: proposal.committed,
+                result: proposal.result,
+                version,
+                events: proposal.events,
+                usage,
+            },
         })
     }
 }

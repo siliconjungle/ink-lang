@@ -228,3 +228,40 @@ fn replay_rechecks_every_observation_and_failed_batches_leave_the_file_intact() 
     std::fs::write(&record, serde_json::to_vec(&trace).unwrap()).unwrap();
     assert!(replay().unwrap_err().contains("diverged at call 1"));
 }
+
+#[test]
+fn asynchronous_review_holds_the_last_save_and_binds_each_decision() {
+    let mut session = Session::new(&archive(), policy()).unwrap();
+    session.invoke("add", &json!([3])).unwrap();
+    let before = session.save().clone();
+    let (ticket, proposal) = session.propose("add", &json!([8])).unwrap();
+    assert_eq!(proposal.result, json!({"value":11}));
+    assert_eq!(session.save(), &before);
+    assert!(session.invoke("clamp", &json!([1])).is_err());
+    assert!(session.propose("add", &json!([2])).is_err());
+    assert!(session.acknowledge(1, 0).is_err());
+    assert!(session.restore(before.clone()).is_err());
+    assert!(session.recover().is_err());
+    assert!(session.accept(ticket + 1).is_err());
+    session.reject(ticket).unwrap();
+    assert_eq!(session.faults(), 1);
+    assert_eq!(session.save(), &before);
+    assert!(session.accept(ticket).is_err());
+    let (next, result) = session.propose("add", &json!([2])).unwrap();
+    assert_eq!(result.result, json!({"value":5}));
+    assert!(session.reject(ticket).is_err());
+    assert_eq!(session.accept(next).unwrap().version, 2);
+    assert_eq!(session.faults(), 0);
+    assert_eq!(session.save().pending.len(), 2);
+    assert!(session.accept(next).is_err());
+    session.acknowledge(1, 0).unwrap();
+    let (last, _) = session.propose("add", &json!([4])).unwrap();
+    session.disable();
+    assert!(session.accept(last).is_err());
+    assert_eq!(session.save().version, 2);
+    session.recover().unwrap();
+    assert_eq!(
+        session.invoke("add", &json!([1])).unwrap().result,
+        json!({"value":6})
+    );
+}
