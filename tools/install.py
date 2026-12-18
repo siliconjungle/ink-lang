@@ -11,6 +11,11 @@ import sys
 import tarfile
 import tempfile
 
+if __package__:
+    from .portable_build import portable_env
+else:
+    from portable_build import portable_env
+
 
 def git(repo, *args):
     return subprocess.check_output(['git', '-C', str(repo), *args])
@@ -139,7 +144,7 @@ def main():
             binary.parent.mkdir(parents=True)
             shutil.copy2(args.binary, binary)
         else:
-            build_env = dict(os.environ, PATH=str(stage / 'bin') + os.pathsep + os.environ.get('PATH', ''))
+            build_env = dict(portable_env(root, native=True), PATH=str(stage / 'bin') + os.pathsep + os.environ.get('PATH', ''))
             subprocess.run([args.cargo, 'install', '--path', str(root), '--locked', '--bin', 'ink', '--root', str(stage)], check=True, env=build_env)
         if not binary.is_file():
             raise ValueError('installation did not produce the Ink executable')

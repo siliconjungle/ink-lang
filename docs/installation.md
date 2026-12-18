@@ -65,6 +65,47 @@ For broad searches, `python3 -m ink_knowledge` also accepts `--index-dir PATH`
 to keep the disposable index outside the canonical store. See the
 [knowledge export guide](../knowledge/docs/subset-exports.md).
 
+## Build paths in packaged artifacts
+
+When building from source, `tools/install.py` uses a portable compiler profile.
+Optional tools resolve relative to the installed binary or an explicit
+`INK_DISTRIBUTION`. A missing installation cannot pick up tools from the
+original checkout. A development `cargo build` retains that fallback.
+An explicit `--binary` is copied unchanged.
+
+The installer and [web SDK builder](web-sandbox.md) use Rust's
+[path remapping](https://doc.rust-lang.org/rustc/command-line-arguments.html#--remap-path-prefix-remap-source-paths-in-output).
+They preserve explicit [Cargo flag precedence](https://doc.rust-lang.org/cargo/reference/config.html#buildrustflags)
+between encoded and plain environment flags. Set required distribution flags
+explicitly in that environment, since they take precedence over Cargo config
+files. On Unix the installer also remaps the C dependency cache with
+[Clang](https://clang.llvm.org/docs/ClangCommandLineReference.html#cmdoption-clang-ffile-prefix-map)
+or [GCC](https://gcc.gnu.org/onlinedocs/gcc/Preprocessor-Options.html#index-fmacro-prefix-map).
+The nested guest builds in its own [Cargo workspace](https://doc.rust-lang.org/cargo/reference/workspaces.html#the-members-and-exclude-fields)
+against the same core sources. This keeps an external package path out of
+the guest's build identity. Run `python3 tests/test_portable_build.py` when
+changing either manifest.
+
+Two clean macOS ARM64 builds with Rust 1.90.0 and separate checkout, Cargo
+cache and target directories matched byte for byte on these artifacts.
+The builds used release optimization level 2, 16 codegen units and no LTO.
+Both generated applications used the same compiler.
+
+| Artifact | Bytes | SHA-256 prefix |
+| --- | ---: | --- |
+| Compiler guest | 7,768,279 | `1f4291da95b6e480` |
+| Web sandbox | 10,649,824 | `6cfcb5e372e37a68` |
+| Data reader | 851,008 | `f3fbd290f6d06afa` |
+| Estuary Wasm with JSON input | 1,000,821 | `4a0e45dbbda34b03` |
+| Estuary Wasm with word input | 1,014,091 | `663533382fefaa1d` |
+| Estuary native executable | 7,518,384 | `26a8e08c8a319edc` |
+
+These are observations for specific builds. Use full independently trusted
+digests when verifying a release. The same Rust release running on Linux ARM64
+produced different Wasm bytes. Inspect native debug files, source maps,
+project sources, logs and user data separately before sharing them. Build
+path remapping leaves authored string literals and explicit diagnostics intact.
+
 ## Build without the proof store
 
 Use a fresh directory and a Git server that supports partial clones. The compiler

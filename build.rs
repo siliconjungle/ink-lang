@@ -2,6 +2,9 @@
 //! The guest workspace has its own lock using a subset of the root lock.
 use std::{env, fs, path::PathBuf, process::Command};
 
+#[path = "runtime/src/toolchain/remap.rs"]
+mod remap;
+
 fn examples() {
     use std::fmt::Write;
     println!("cargo:rerun-if-changed=examples");
@@ -28,16 +31,25 @@ fn examples() {
 fn main() {
     examples();
     println!("cargo:rustc-check-cfg=cfg(ink_bundled_guest)");
+    println!("cargo:rustc-check-cfg=cfg(ink_portable_build)");
+    println!("cargo:rerun-if-env-changed=INK_PORTABLE_BUILD");
+    if env::var_os("INK_PORTABLE_BUILD").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        println!("cargo:rustc-cfg=ink_portable_build");
+    }
+    println!("cargo:rerun-if-env-changed=CARGO_HOME");
     println!("cargo:rerun-if-env-changed=INK_SKIP_SANDBOX_BUILD");
     for path in [
         "build.rs",
+        "runtime/src/toolchain/remap.rs",
         "core/src",
+        "core/Cargo.toml",
         "src/modules.rs",
         "src/modules",
         "src/packages",
         "src/sandbox/protocol.rs",
         "sandbox/guest/src",
         "sandbox/guest/Cargo.toml",
+        "sandbox/guest/core/Cargo.toml",
         "sandbox/guest/Cargo.lock",
         "stdlib",
         "knowledge/libraries",
@@ -60,6 +72,8 @@ fn main() {
     }
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let build = out.join("guest");
+    let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let flags = remap::flags(Some(&root), Some(&out)).expect("remap sandbox compiler paths");
     let status = Command::new(env::var_os("CARGO").unwrap())
         .args([
             "build",
@@ -73,7 +87,8 @@ fn main() {
             "--target-dir",
         ])
         .arg(&build)
-        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        // Keep outer target flags out of the trusted Wasm build.
+        .env("CARGO_ENCODED_RUSTFLAGS", flags.join("\x1f"))
         .env_remove("RUSTFLAGS")
         .env_remove("CARGO_BUILD_TARGET")
         .status()

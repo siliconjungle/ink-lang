@@ -9,6 +9,11 @@ import shutil
 import subprocess
 import tempfile
 
+if __package__:
+    from .portable_build import portable_env
+else:
+    from portable_build import portable_env
+
 REPO = Path(__file__).resolve().parents[1]
 SOURCES = REPO / "sandbox" / "web"
 
@@ -51,7 +56,7 @@ def main():
         command.append("--offline")
     command.extend(["--", "-C", f"link-arg=--max-memory={memory}", "-C",
                     "link-arg=-zstack-size=8388608", "-C", "strip=symbols"])
-    env = os.environ.copy()
+    env = portable_env(REPO, cwd=REPO)
     if args.data_only:
         env["INK_SKIP_SANDBOX_BUILD"] = "1"
     artifacts = subprocess.check_output(command, cwd=REPO, env=env, text=True)

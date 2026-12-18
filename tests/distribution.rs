@@ -12,6 +12,16 @@ fn success(command: &mut Command) -> Vec<u8> {
 }
 
 #[test]
+fn packaged_build_paths_preserve_flags_and_core_sources() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    success(
+        Command::new("python3")
+            .current_dir(root)
+            .arg("tests/test_portable_build.py"),
+    );
+}
+
+#[test]
 fn compiler_and_tools_can_use_independent_proof_exports() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let work = std::env::temp_dir().join(format!(
@@ -455,6 +465,14 @@ fn native_build_defaults_to_typed_rust_and_rejects_other_lowerings() {
         c
     };
     success(command().args(["build", "main.ink", "-o", "program"]));
+    // Inlined code from the generated durable storage library can retain
+    // an absolute project path even when Cargo's cache is already remapped.
+    let program = fs::read(work.join("program")).unwrap();
+    for dir in [work.clone(), work.canonicalize().unwrap()] {
+        let source = dir.join("program.project");
+        let needle = source.to_str().unwrap().as_bytes();
+        assert!(!program.windows(needle.len()).any(|w| w == needle));
+    }
     let plan: Value = serde_json::from_slice(&fs::read(work.join("program.plan.json")).unwrap()).unwrap();
     assert_eq!(plan["lowering"], "rust");
     assert_eq!(plan["artifact_kind"], "executable");

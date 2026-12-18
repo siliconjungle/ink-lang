@@ -17,11 +17,13 @@ pub fn resource(relative: &str) -> LangResult<PathBuf> {
         if let Ok(exe) = env::current_exe() {
             if let Some(prefix) = exe.parent().and_then(|p| p.parent()) {
                 let installed = prefix.join("share/ink");
-                if installed.is_dir() {
+                if installed.is_dir() || cfg!(ink_portable_build) {
                     roots.push(installed);
                 }
             }
         }
+        // An installed binary must never reach back into its build machine.
+        #[cfg(not(ink_portable_build))]
         if roots.is_empty() {
             roots.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
         }
