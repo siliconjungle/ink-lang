@@ -57,6 +57,29 @@ export async function platformChecks(){
   pollPads(pads,[gamepad],log);pollPads(pads,[gamepad],log);pollPads(pads,[],log);
   ok(seen.map(x=>x[0]).join()==='Controller,Axis,PadButton,Controller'&&seen.at(-1)[1].connected===false,'pad changes or ordering');
 
+  // Same isolated transitions as the native gamepad fixture, including half pressure.
+  seen.length=0;
+  const fixture={...gamepad,axes:[0,0,0,0],buttons:Array.from({length:17},()=>({value:0}))};
+  pollPads(pads,[fixture],log);
+  let transitions=0;
+  function sample(name,index,value){
+    if(name==='Axis')fixture.axes[index]=value;
+    else fixture.buttons[index].value=value;
+    pollPads(pads,[fixture],log);
+    pollPads(pads,[fixture],log);
+    const [kind,event]=seen.at(-1);
+    transitions++;
+    ok(seen.length===transitions+1&&kind===name&&event.id===0
+      &&event.index===index&&event.value===value,'controller transition '+transitions);
+  }
+  for(let i=0;i<4;i++)for(const v of [1,0,-1,0])sample('Axis',i,v);
+  for(let i=0;i<17;i++){
+    if(i===6||i===7)sample('PadButton',i,0.5);
+    sample('PadButton',i,1);sample('PadButton',i,0);
+  }
+  ok(transitions===52,'controller layout');
+  pollPads(pads,[],log);
+
   // A 4-sample PCM16 clip, decoded and mixed without opening a physical output.
   const wav=new Uint8Array(52), view=new DataView(wav.buffer);
   for(const [i,text] of [[0,'RIFF'],[8,'WAVEfmt '],[36,'data']])wav.set(new TextEncoder().encode(text),i);
@@ -72,5 +95,5 @@ export async function platformChecks(){
   await new Promise(r=>setTimeout(r,10));
   ok(ended.length===1&&ended[0].join()==='AudioEnded,8','missing or duplicated audio completion');
   await audio.close();
-  return {storage:'recovered',range:'verified',controller:'synthetic',audio:'offline'};
+  return {storage:'recovered',range:'verified',controller:'synthetic',controller_transitions:transitions,audio:'offline'};
 }

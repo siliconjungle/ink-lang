@@ -122,6 +122,16 @@ event. This adds visibility, pointer lock, controller connect, axis and button
 changes, asset residency notifications, audio completion and device availability.
 The application owns elapsed-time clamping, repeat handling and filtering.
 
+A controller slot lasts for its connection. Use axes 0–3 for left X, left Y,
+right X and right Y, with positive Y downward. Standard buttons 0–3 are
+south, east, west and north. Indices 4–7 are the left and right shoulders
+followed by analog triggers. Indices 8–11 are select, start and both stick
+clicks. Indices 12–15 are up, down, left and right. Index 16 is the system
+button where available. A missing reading returns to neutral. The browser
+ignores pads without the standard mapping. The native host favors explicit
+mappings. See the [virtual controller exercise](application-targets.md#virtual-controller-exercise)
+for the fallback and its limits.
+
 A committed model action exposes its outbox in commit and position order.
 The browser adapter dispatches a cancelable `ink-event` on the canvas or invokes
 an injected `onEvent` receiver. Declining delivery holds the pending commands.

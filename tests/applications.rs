@@ -81,6 +81,7 @@ fn commands_events_and_replay_match_the_independent_model() {
         assert_eq!(receipt["timed"], source != FIELD);
         assert!(receipt.get("rust_borrows").is_none());
         assert!(out.join("web/queue.mjs").is_file());
+        assert!(out.join("web/gamepad.mjs").is_file());
         let digest = receipt["assets"][0]["sha256"].as_str().unwrap();
         assert!(out.join("web/assets").join(digest).is_file());
         assert_eq!(receipt["shader_sha256"].as_str().unwrap().len(), 64);
@@ -391,7 +392,11 @@ fn app_maps_are_explicit_and_kept_outside_web_distributions() {
 #[test]
 fn webgpu_queue_waits_for_real_completion() {
     let run = Command::new("node")
-        .args(["--test", "runtime/tests/application-queue.mjs"])
+        .args([
+            "--test",
+            "runtime/tests/application-queue.mjs",
+            "runtime/tests/application-gamepad.mjs",
+        ])
         .output()
         .unwrap();
     assert!(

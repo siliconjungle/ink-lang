@@ -178,6 +178,56 @@ release a button on the same device. No raw values or controller identifiers
 are included. The local run observed one mapped controller and 203 samples
 without movement. It has no claim to manual input validation.
 
+### Virtual controller exercise
+
+Use an isolated headless Linux test environment with one tester, no other
+gamepads, [uinput](https://docs.kernel.org/input/uinput.html) and Python
+`evdev`. The fixture sends gamepad events to the guest OS. Any program
+listening to gamepad input in that session can observe them. Give the
+emitter access to the virtual input interface and the tester access to
+the new event device. Run the generated application as a normal user.
+
+Build a timed model such as Estuary. In one terminal, start the emitter.
+In a second, start the application check as soon as the emitter prints
+`ready`. In automated runs a supervisor can start the check on that line.
+For example, in a clean workspace with the lab permissions already set up,
+use the following commands.
+
+```sh
+manifest=build/borrowed/native/Cargo.toml
+cargo build --locked --release --manifest-path "$manifest" --target-dir build/qa \
+  --bin ink-application --features application-proof
+python3 - <<'PY'
+import subprocess
+import sys
+emitter = subprocess.Popen([sys.executable, "-I", "tools/emit_virtual_gamepad.py"],
+                           stdout=subprocess.PIPE, text=True)
+try:
+    if emitter.stdout.readline().strip() != "ready":
+        raise RuntimeError("virtual controller unavailable")
+    subprocess.run(["build/qa/release/ink-application", "--check-controller-fixture", "8000"],
+                   timeout=15, check=True)
+finally:
+    emitter.wait(timeout=15)
+if emitter.returncode:
+    raise RuntimeError("virtual gamepad failed")
+PY
+```
+
+An Ubuntu ARM64 test through the Linux input driver initially saw 11 of
+17 buttons on a generic pad with no controller database entry. Preserving
+hat events and using paired Z axes as the fallback triggers recovered all
+17. The strict fixture then passed 52 transitions including the signs and
+release of all four axes, D-pad directions, and half and full pressure
+on both triggers. The generated timed model processed 55 steps including
+connection and a focus cycle. Reports contain counts only.
+
+Browser fixtures inject the same standard indices into the sampling API.
+Across 15 Estuary routes all passed 52 transitions and agreed on the final
+state after 600 timed frames per route. This tests adapter behavior. A
+physical controller cycle, actual unplug and platform certification still
+need the corresponding equipment.
+
 ## Coverage and remaining checks
 
 - Chrome 159 and Playwright Firefox 157 with the window compositor passed
