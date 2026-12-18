@@ -93,6 +93,65 @@ A shorter client setting always wins. Long-running hosts must refresh
 regularly, recheck at each load and use their own policy for terminating
 already-running sessions. Withdrawal leaves existing saved data intact.
 
+### Deliver an offline update
+
+Carry `catalog.json` by any means and run
+`ink registry refresh CATALOG --trust TRUST --cache CACHE`. This advances the
+signed checkpoint without fetching or executing any package. Previously
+connected clients see a changed checkpoint on their next admission check.
+Keep one writable, host-owned cache per trust domain. The native cache and
+the supplied web stores remember the last successful observation time.
+Clock rollback below this time blocks new admissions. Protect the clock
+and the checkpoint against rollback independently of the content cache.
+
+`max_offline_age_seconds` is an optional local policy. It can shorten the
+ordinary maximum age for reuse of saved bytes. Zero disables that reuse.
+Use `Client::connect(None, ...)`, `Worker::refresh_offline` or the web
+worker's `refresh()` for cached data. When supplying bytes explicitly, a
+host takes responsibility for choosing a fresh delivery path. A signed
+catalog by itself cannot prove live connectivity. No disconnected recipient
+can learn a withdrawal that has not reached it.
+
+### Replace an authority during normal operation
+
+Prepare the next protected signing key separately. For example, choose
+fresh output names and run these commands on the operator machine and
+then on each recipient.
+
+```sh
+# Operator
+ink registry keygen next.key
+ink registry rotate REGISTRY --root current.key --new-root next.key -o change.json
+# Recipient
+ink registry adopt change.json --trust trust.json --cache CACHE -o next-trust.json
+ink registry list --trust next-trust.json --cache CACHE --offline
+```
+
+Publish the change file alongside the new catalog using your choice of
+transport. Neither key is part of this file. `rotate` writes the transition
+before replacing the directory head under the publisher lock. Use a
+protected output directory outside the served tree until both writes
+succeed. Ordinary mirrors continue to copy signed content only. Provision
+each transition explicitly on mirrors that also verify their own updates.
+
+The next key signs a catalog with exactly one sequence increment and the
+same registry, grants, releases and revocations. The previous authority
+signs the two key identities, sequence, registry and both catalog signatures
+in a separate domain. A recipient reconstructs the predecessor and verifies
+all three signatures. The original cache scope stays fixed, so both cached
+objects and rollback history survive. A policy remembers up to 128 retired
+keys and rejects their reuse. Preserve every local permission and limit.
+Use the returned replacement trust for all future connections. Retire old
+sessions and reauthorize saved state against the new catalog.
+
+If delivery was delayed, supply `--head PATH` to `adopt` with a fresh,
+history-preserving catalog signed by the successor. Each change must be
+verified in order. The final signed head must meet the local age and expiry
+checks. The new checkpoint is persisted before writing replacement trust.
+If interrupted, repeat adoption with the old trust and the same change and
+head into a fresh output file. This procedure assumes the existing authority
+is trustworthy. A compromised key requires independent recovery.
+
 ## Transport contract
 
 | Relative object | Purpose |
@@ -159,10 +218,11 @@ device or a different secret manager.
 
 The protocol borrows signed metadata, freshness and rollback checks from
 [The Update Framework](https://theupdateframework.github.io/specification/latest/).
-It uses a single out-of-band authority key, with no threshold root rotation,
+It starts with a single out-of-band authority key and supports planned
+dual-signature changes. There is no threshold root policy,
 transparency log, global fork detection or recovery from authority compromise.
 It does not implement the complete TUF specification. To replace a compromised
-authority distribute a new pinned policy and a vetted minimum revision over
+authority, distribute a new pinned policy and a vetted minimum revision over
 an independent trusted channel. Authenticate operators before issuing grants.
 Publisher identity here means control of an authorized signing key. It says
 nothing about the person's legal identity, behavior or safety. Public systems

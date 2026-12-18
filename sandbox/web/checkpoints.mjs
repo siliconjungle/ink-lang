@@ -7,6 +7,7 @@ export function memoryCheckpoints() {
     async current(scope) { return seen.get(scope)?.signature ?? null; },
     async commit(scope, previous, next) {
       if ((seen.get(scope)?.signature ?? null) !== previous) return false;
+      if ((next.observed ?? 0) < (seen.get(scope)?.observed ?? 0)) return false;
       seen.set(scope, structuredClone(next));
       return true;
     },
@@ -40,16 +41,18 @@ export function indexedDBCheckpoints(database) {
       const lookup = signatures.get(scope);
       lookup.onsuccess = () => {
         const signature = lookup.result ?? null;
-        if (update) {
-          if (signature !== update.previous) { result = false; return; }
-          signatures.put(update.next.signature, scope);
-          catalogs.put(update.next.catalog, scope);
-          result = true;
-        } else if (readCatalog) {
+        if (update && signature !== update.previous) { result = false; return; }
+        if (update || readCatalog) {
           const blob = catalogs.get(scope);
           blob.onsuccess = () => {
             if ((signature === null) !== (blob.result === undefined)) { tx.abort(); return; }
-            result = signature === null ? null : {signature, catalog:blob.result};
+            // V1 caches contain just the signed bytes.
+            const previous = blob.result instanceof Uint8Array ? {catalog:blob.result} : blob.result;
+            if (!update) { result = signature === null ? null : {...previous,signature}; return; }
+            if ((update.next.observed ?? 0) < (previous?.observed ?? 0)) { result = false; return; }
+            signatures.put(update.next.signature, scope);
+            catalogs.put({catalog:update.next.catalog,observed:update.next.observed}, scope);
+            result = true;
           };
         } else result = signature;
       };

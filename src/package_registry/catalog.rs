@@ -30,8 +30,16 @@ pub struct Trust {
     pub format: u32,
     pub registry: String,
     pub authority: String,
+    /// Oldest first. Keep the original local checkpoint scope after a
+    /// verified authority change. Never source this from a catalog.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired_authorities: Vec<String>,
     pub min_sequence: u64,
     pub max_age_seconds: u64,
+    /// Optional stricter bound on reuse without a supplied signed head.
+    /// Zero requires fresh delivery. It can never extend signed lifetimes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_offline_age_seconds: Option<u64>,
     pub max_archive_bytes: u32,
     /// Local scheduling choice, independent of the signed payload.
     #[serde(default = "single_worker")]
@@ -58,14 +66,27 @@ impl Trust {
             format: FORMAT,
             registry,
             authority,
+            retired_authorities: vec![],
             min_sequence: 1,
             max_age_seconds: 86400,
+            max_offline_age_seconds: None,
             max_archive_bytes: 8 << 20,
             signature_workers: 1,
             allow: vec![],
             blocked_publishers: vec![],
             blocked_archives: vec![],
         }
+    }
+    pub fn offline(&self) -> LangResult<Self> {
+        self.validate()?;
+        let mut offline = self.clone();
+        if let Some(age) = self.max_offline_age_seconds {
+            if age == 0 {
+                return Err("offline reuse disabled by trust policy".into());
+            }
+            offline.max_age_seconds = age.min(self.max_age_seconds);
+        }
+        Ok(offline)
     }
     pub fn validate(&self) -> LangResult<()> {
         if self.format != FORMAT
@@ -74,6 +95,8 @@ impl Trust {
             || self.min_sequence > MAX_SERIAL
             || self.max_age_seconds == 0
             || self.max_age_seconds > MAX_SERIAL
+            || self.max_offline_age_seconds.is_some_and(|n| n > MAX_SERIAL)
+            || self.retired_authorities.len() > 128
             || !(1..=16).contains(&self.signature_workers)
             || self.max_archive_bytes == 0
             || self.max_archive_bytes as usize > MAX_ARCHIVE
@@ -82,6 +105,13 @@ impl Trust {
             return Err("invalid registry trust limits".into());
         }
         key(&self.authority)?;
+        let mut seen = BTreeSet::from([&self.authority]);
+        for past in &self.retired_authorities {
+            key(past)?;
+            if !seen.insert(past) {
+                return Err("authority key reuse".into());
+            }
+        }
         for grant in &self.allow {
             grant.validated_key()?;
         }
@@ -221,7 +251,7 @@ impl Catalog {
                 .fold(Ok(()), |first, next| first.and(next))
         })
     }
-    fn signed(self, signer: &dyn Signer) -> LangResult<SignedCatalog> {
+    pub(super) fn signed(self, signer: &dyn Signer) -> LangResult<SignedCatalog> {
         self.validate(1)?;
         let bytes = self.signing_bytes()?;
         if bytes.len() + 256 > MAX_CATALOG {

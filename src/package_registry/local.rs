@@ -292,6 +292,119 @@ impl Target for Directory {
     }
 }
 
+// Keep the original cache scope through planned key changes. An old
+// client then sees the new signature on its next freshness check, and
+// an offline client can continue using verified content-addressed objects.
+fn scope(trust: &Trust, root: &Path) -> LangResult<Directory> {
+    trust.validate()?;
+    let first = trust
+        .retired_authorities
+        .first()
+        .unwrap_or(&trust.authority);
+    let name = fingerprint(format!("{}\0{}", trust.registry, first).as_bytes());
+    Directory::create(&root.join(name))
+}
+
+fn clock_floor(cache: &Directory, now: u64) -> LangResult<u64> {
+    let Some(b) = read_optional(&cache.0.join("observed.json"), 32)? else {
+        return Ok(0);
+    };
+    let prior: u64 = decode(&b, 32)?;
+    if now < prior {
+        return Err("registry clock moved backwards since last successful admission".into());
+    }
+    Ok(prior)
+}
+fn observe(cache: &Directory, prior: u64, now: u64) -> LangResult<()> {
+    if now > prior {
+        write(
+            &cache.0.join("observed.json"),
+            now.to_string().as_bytes(),
+            true,
+        )?;
+    }
+    Ok(())
+}
+
+impl Directory {
+    /// Serialize publication with ordinary edits. Save a portable transition
+    /// before replacing the public catalog. Distribution is a host choice.
+    pub fn rotate(
+        &self,
+        old: &dyn Signer,
+        new: &dyn Signer,
+        now: u64,
+        ttl: Option<u64>,
+        output: &Path,
+    ) -> LangResult<AuthorityRotation> {
+        let _lock = lock(&self.0)?;
+        let current = SignedCatalog::from_bytes(&self.catalog()?.ok_or("missing signed catalog")?)?;
+        let ttl = ttl.unwrap_or(
+            current
+                .catalog
+                .expires
+                .saturating_sub(current.catalog.issued),
+        );
+        let rotation = AuthorityRotation::issue(&current, old, new, now, ttl)?;
+        let next = rotation.next.to_bytes()?;
+        write(output, &rotation.to_bytes()?, false)?;
+        write(&self.0.join("catalog.json"), &next, true)?;
+        Ok(rotation)
+    }
+}
+
+/// Advance a cache without downloading or executing any package. Commit
+/// under the existing writer lock and invalidate prior live clients.
+pub fn refresh_checkpoint(
+    trust: &Trust,
+    root: &Path,
+    now: u64,
+    bytes: &[u8],
+) -> LangResult<VerifiedCatalog> {
+    let cache = scope(trust, root)?;
+    let _guard = lock(&cache.0)?;
+    let floor = clock_floor(&cache, now)?;
+    let path = cache.0.join("checkpoint.json");
+    let prior = read_optional(&path, MAX_CATALOG)?
+        .as_deref()
+        .map(SignedCatalog::from_bytes)
+        .transpose()?;
+    let checked = SignedCatalog::from_bytes(bytes)?.verify(trust, now, prior.as_ref())?;
+    observe(&cache, floor, now)?;
+    write(&path, &checked.snapshot().to_bytes()?, true)?;
+    Ok(checked)
+}
+
+/// Save the new head before handing out replacement trust. On interruption
+/// a caller can submit the same valid rotation again with its old policy.
+pub fn adopt_rotation(
+    trust: &Trust,
+    root: &Path,
+    now: u64,
+    rotation: &AuthorityRotation,
+    latest: Option<&SignedCatalog>,
+) -> LangResult<Trust> {
+    let cache = scope(trust, root)?;
+    let _guard = lock(&cache.0)?;
+    let floor = clock_floor(&cache, now)?;
+    let path = cache.0.join("checkpoint.json");
+    let prior = read_optional(&path, MAX_CATALOG)?
+        .as_deref()
+        .map(SignedCatalog::from_bytes)
+        .transpose()?;
+    let (policy, checked) = rotation.verify(trust, now, prior.as_ref(), latest)?;
+    if serde_json::to_vec(&policy)
+        .map_err(|e| e.to_string())?
+        .len()
+        > 1 << 20
+    {
+        return Err("rotated trust exceeds host policy size limit".into());
+    }
+    observe(&cache, floor, now)?;
+    write(&path, &checked.snapshot().to_bytes()?, true)?;
+    Ok(policy)
+}
+
 /// Local checkpoints are scoped to the pinned authority and registry ID, never
 /// to the source URL. Switching mirrors therefore retains rollback protection.
 pub struct Client<'a> {
@@ -311,9 +424,13 @@ impl<'a> Client<'a> {
         now: u64,
     ) -> LangResult<Self> {
         let started = std::time::Instant::now();
-        trust.validate()?;
-        let scope = fingerprint(format!("{}\0{}", trust.registry, trust.authority).as_bytes());
-        let cache = Directory::create(&cache.join(scope))?;
+        let cache = scope(trust, cache)?;
+        let offline = if source.is_none() {
+            Some(trust.offline()?)
+        } else {
+            None
+        };
+        let trust = offline.as_ref().unwrap_or(trust);
         let candidate = source
             .map(|s| {
                 s.catalog()?
@@ -321,6 +438,7 @@ impl<'a> Client<'a> {
             })
             .transpose()?;
         let _lock = lock(&cache.0)?;
+        let floor = clock_floor(&cache, now)?;
         let path = cache.0.join("checkpoint.json");
         let saved = read_optional(&path, MAX_CATALOG)?;
         let bytes = candidate
@@ -339,6 +457,7 @@ impl<'a> Client<'a> {
                 .transpose()?
         };
         let catalog = SignedCatalog::from_bytes(bytes)?.verify(trust, now, previous.as_ref())?;
+        observe(&cache, floor, now)?;
         // Commit a newer revocation even if the requested package is rejected.
         let checkpoint_hash = if same {
             fingerprint(bytes)
@@ -375,7 +494,8 @@ impl<'a> Client<'a> {
         Ok(())
     }
     pub(super) fn check_clock(&self, now: u64) -> LangResult<()> {
-        if now < self.catalog.snapshot().catalog.issued
+        if now < self.observed
+            || now < self.catalog.snapshot().catalog.issued
             || now >= self.deadline
             || self
                 .observed

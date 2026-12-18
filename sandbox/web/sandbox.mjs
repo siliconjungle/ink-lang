@@ -38,25 +38,35 @@ function concatenate(parts, length) {
   return payload;
 }
 
-async function workerClient(timeout) {
+async function workerClient(timeout, reserve) {
   const BrowserWorker = globalThis.Worker;
   const Worker = BrowserWorker ?? (await import('node:worker_threads')).Worker;
-  const worker = new Worker(new URL('./worker.mjs', import.meta.url), {type:'module'});
-  let waiting, closed = false;
+  const account = reserve?.();
+  let worker, waiting, termination, closed = false;
+  try { worker = new Worker(new URL('./worker.mjs', import.meta.url), {type:'module'}); }
+  catch (error) { account?.release(); throw error; }
   function close(error = Error('Closed sandbox worker')) {
-    if (closed) return;
+    if (closed) return termination;
     closed = true;
     const pending = waiting;
     waiting = null;
     if (pending) { clearTimeout(pending.timer); pending.reject(error); }
-    void worker.terminate();
+    // Node reports completion asynchronously. Keep its slot reserved until
+    // termination succeeds. A failed termination cannot restore capacity.
+    const end = worker.terminate();
+    if (BrowserWorker) account?.release();
+    else termination = end.then(() => account?.release(), () => {});
+    return termination;
   }
-  function next() {
+  function next(bytes = 0, setup = false) {
     if (closed) throw Error('Closed sandbox worker');
     if (waiting) throw Error('One operation at a time per worker');
+    let charge;
+    try { charge = account?.begin(bytes, timeout, setup); }
+    catch (error) { close(error); throw error; }
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => close(Error('Sandbox worker time limit')), timeout);
-      waiting = {resolve, reject, timer};
+      const timer = setTimeout(() => close(Error('Sandbox worker time limit')), charge?.ms ?? timeout);
+      waiting = {resolve, reject, timer, charge};
     });
   }
   function receive(message) {
@@ -66,6 +76,7 @@ async function workerClient(timeout) {
     waiting = null;
     clearTimeout(task.timer);
     try {
+      task.charge?.finish(message.ready ? 0 : message.out?.byteLength);
       if (message.ready) task.resolve();
       else if (message.kind === 0) task.reject(Error(decoder.decode(message.out)));
       else if (message.kind === 1) task.resolve(decode(message.out));
@@ -76,7 +87,7 @@ async function workerClient(timeout) {
       close(error);
     }
   }
-  const ready = next();
+  const ready = next(0, true);
   if (BrowserWorker) {
     worker.onmessage = event => receive(event.data);
     worker.onerror = event => close(Error(event.message || 'Sandbox worker failed'));
@@ -93,8 +104,11 @@ async function workerClient(timeout) {
       const payload = copyBytes(data, 16 * mib), aux = copyBytes(prior, 24 * mib);
       const command = encode(object);
       if (command.length > 6 * mib) throw Error('Web sandbox request limit');
-      const pending = next();
-      try { worker.postMessage({command, payload, aux}, [payload.buffer, aux.buffer]); }
+      const length = new TextEncoder().encode(command).byteLength;
+      if (length > 6 * mib) throw Error('Web sandbox UTF-8 request limit');
+      const pending = next(length + payload.length + aux.length);
+      const maximum = waiting.charge?.maximum ?? 24 * mib;
+      try { worker.postMessage({command, payload, aux, maximum}, [payload.buffer, aux.buffer]); }
       catch (error) { close(error); }
       return pending;
     },
@@ -105,15 +119,18 @@ async function workerClient(timeout) {
  * Choose local:true for explicit unsigned authoring, or provide both a pinned
  * trust policy and a checkpoint store. No implicit key or download source.
  */
-export async function createSandbox({local = false, trust = null, store, timeoutMs = 30000} = {}) {
+export async function createSandbox(options) { return openSandbox(options); }
+
+async function openSandbox({local = false, trust = null, store, timeoutMs = 30000} = {}, reserve) {
   if (typeof local !== 'boolean' || local === Boolean(trust)) throw Error('Choose local preview or supply a trust policy');
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 300000) throw Error('Invalid worker timeout');
   if (!local && !['load', 'current', 'commit'].every(k => typeof store?.[k] === 'function')) {
     throw Error('A host checkpoint store is required');
   }
   const settings = structuredClone(trust);
-  const scope = settings && JSON.stringify([settings.registry, settings.authority]);
-  const transport = await workerClient(timeoutMs);
+  const scope = settings && JSON.stringify([settings.registry,
+    settings.retired_authorities?.[0] ?? settings.authority]);
+  const transport = await workerClient(timeoutMs, reserve);
   let active, busy = false, info;
   async function exclusive(fn) {
     if (busy) throw Error('A sandbox operation is already pending');
@@ -125,25 +142,62 @@ export async function createSandbox({local = false, trust = null, store, timeout
     if (local) return;
     if (!active) throw Error('Refresh the signed catalog first');
     if (!active.active) throw Error('Package revoked or blocked');
-    if (Math.floor(Date.now()/1000) >= active.expires) throw Error('Signed catalog expired');
+    const now = Math.floor(Date.now()/1000);
+    if (now < active.observed || now >= active.expires || performance.now() >= active.deadline) {
+      active = null;
+      throw Error('Signed catalog expired or clock changed');
+    }
     if (await store.current(scope) !== active.signature) throw Error('Catalog checkpoint changed, refresh before admission');
+  }
+  async function checkpoint() {
+    const previous = await store.load(scope);
+    if (previous !== null && (!previous?.signature || !previous.catalog?.byteLength)) {
+      throw Error('Missing catalog checkpoint data');
+    }
+    if (previous?.observed !== undefined && (!Number.isSafeInteger(previous.observed) ||
+        previous.observed < 0 || previous.observed > Math.floor(Date.now()/1000))) {
+      throw Error('Registry clock moved backwards or invalid checkpoint time');
+    }
+    return previous;
   }
   async function refresh(bytes) {
     if (local) throw Error('Local preview has no registry');
     // On failure require an explicit new refresh. Never silently reuse the
     // older catalog when a network or local persistence operation fails.
     active = null;
-    const previous = await store.load(scope);
-    if (previous !== null && (!previous?.signature || !previous.catalog?.byteLength)) {
-      throw Error('Missing catalog checkpoint data');
-    }
-    const catalog = copyBytes(bytes ?? previous?.catalog, 8 * mib);
-    const checked = await transport.send({op:'catalog', previous_signature:previous?.signature}, catalog, previous?.catalog);
-    if (!await store.commit(scope, previous?.signature ?? null, {catalog, signature:checked.signature})) {
+    const start = performance.now();
+    const supplied = bytes == null ? null : copyBytes(bytes, 8 * mib);
+    const previous = await checkpoint();
+    const catalog = supplied ?? copyBytes(previous?.catalog, 8 * mib);
+    const checked = await transport.send({op:'catalog', previous_signature:previous?.signature,
+      offline:supplied === null}, catalog, previous?.catalog);
+    if (!await store.commit(scope, previous?.signature ?? null,
+        {catalog, signature:checked.signature, observed:checked.observed})) {
       throw Error('Concurrent catalog update');
     }
-    active = Object.freeze(checked);
+    active = Object.freeze({...checked,deadline:start + 1000 * (checked.expires - checked.observed)});
     return active;
+  }
+  async function rotate(bytes, latest) {
+    if (local) throw Error('Local preview has no registry');
+    active = null;
+    const transition = copyBytes(bytes, 8 * mib);
+    const fresh = copyBytes(latest ?? empty, 8 * mib);
+    const previous = await checkpoint();
+    const before = copyBytes(previous?.catalog ?? empty, 8 * mib);
+    const aux = concatenate([before, fresh], before.length + fresh.length);
+    const checked = await transport.send({op:'rotate',previous_signature:previous?.signature,
+      previous_bytes:before.length},transition,aux);
+    const catalog = new TextEncoder().encode(encode(checked.head));
+    if (catalog.length > 8 * mib) throw Error('Rotated catalog too large');
+    if (!await store.commit(scope, previous?.signature ?? null,
+        {catalog,signature:checked.head.signature,observed:checked.observed})) {
+      throw Error('Concurrent catalog update');
+    }
+    // Trust is immutable within a worker. The host must create a new worker
+    // and reauthorize before restoring any prior accepted state.
+    transport.close();
+    return checked.trust;
   }
   async function review(command, validate) {
     if (validate !== undefined && typeof validate !== 'function') throw Error('Expected a validation function');
@@ -210,6 +264,7 @@ export async function createSandbox({local = false, trust = null, store, timeout
   return Object.freeze({
     info:Object.freeze(info),
     refresh: catalog => exclusive(() => refresh(catalog)),
+    rotate: (bytes,latest) => exclusive(() => rotate(bytes,latest)),
     inspect: (bytes, limits) => call({op:'inspect', limits}, bytes),
     open: (bytes, policy, save) => call({op:'open', policy}, bytes, save),
     invoke: (entry, args, validate) => exclusive(() => review({op:'propose', entry, arguments:args},validate)),
@@ -230,4 +285,77 @@ export async function createSandbox({local = false, trust = null, store, timeout
 function cursor(value) {
   if (typeof value !== 'bigint' && !Number.isSafeInteger(value)) throw Error('Expected exact cursor');
   return String(value);
+}
+
+// A hosted Wasm worker is built with --max-memory=536870912. Reserve its
+// entire possible linear memory, independent of the guest's smaller cap.
+// JS heaps, JIT memory, GPU resources and physical RSS are platform-owned.
+const workerMemory = 512 * mib;
+const defaults = Object.freeze({workers:4, memoryBytes:4*workerMemory, starts:256,
+  exchanges:1000000, trafficBytes:1024*mib, activeMs:3600000});
+function quota(input = {}) {
+  if (!input || typeof input !== 'object' || Array.isArray(input) ||
+      Object.keys(input).some(k => !Object.hasOwn(defaults, k))) throw Error('Invalid sandbox quota key');
+  const result = {...defaults, ...input};
+  if (!Object.values(result).every(n => Number.isSafeInteger(n) && n > 0)) throw Error('Invalid sandbox quota');
+  return result;
+}
+function principal(id) {
+  if (!(Number.isSafeInteger(id) && id >= 0)) throw Error('Expected a host principal ID');
+  return id;
+}
+
+// One pool belongs to one host JS realm. Never await between checking and
+// charging a reservation. Other tabs or servers need shared host scheduling.
+export function createSandboxPool(options = {}) {
+  if (!options || typeof options !== 'object' || Array.isArray(options) ||
+      Object.keys(options).some(k => k !== 'total' && k !== 'perPrincipal')) throw Error('Invalid pool options');
+  const total = quota(options.total), initial = quota(options.perPrincipal), users = new Map();
+  function reserve(id) {
+    const user = users.get(id) ?? {...initial};
+    const both = [total,user];
+    if (both.some(q => !q.starts || !q.workers || q.memoryBytes < workerMemory ||
+        !q.exchanges || !q.trafficBytes || !q.activeMs)) throw Error('Sandbox pool capacity or lifetime quota');
+    users.set(id,user);
+    for (const q of both) {
+      q.starts--; q.workers--; q.memoryBytes -= workerMemory;
+    }
+    let released = false;
+    return {
+      release() {
+        if (released) return;
+        released = true;
+        for (const q of both) { q.workers++; q.memoryBytes += workerMemory; }
+      },
+      begin(bytes, timeout, setup) {
+        const ms = Math.min(timeout,total.activeMs,user.activeMs);
+        const spare = Math.min(total.trafficBytes,user.trafficBytes) - bytes;
+        if (released || !ms || spare < 0 || !total.exchanges || !user.exchanges)
+          throw Error('Sandbox pool exchange, traffic or time quota');
+        const maximum = setup ? 0 : Math.min(24*mib,spare);
+        for (const q of both) {
+          q.exchanges--; q.activeMs -= ms; q.trafficBytes -= bytes + maximum;
+        }
+        const start = performance.now();
+        // Only a well-framed reply can return unused time and traffic.
+        return {ms, maximum, finish(size) {
+          const elapsed = performance.now()-start;
+          if (!(elapsed >= 0 && elapsed < ms)) throw Error('Sandbox worker time limit');
+          if (!Number.isSafeInteger(size) || size < 0 || size > maximum) throw Error('Sandbox pool reply limit');
+          for (const q of both) {
+            q.activeMs += ms - Math.ceil(elapsed);
+            q.trafficBytes += maximum - size;
+          }
+        }};
+      },
+    };
+  }
+  return Object.freeze({
+    spawn(id, settings) {
+      return openSandbox(settings, () => reserve(principal(id)));
+    },
+    remaining(id) {
+      return {total:{...total}, principal:{...(users.get(principal(id)) ?? initial)}};
+    },
+  });
 }

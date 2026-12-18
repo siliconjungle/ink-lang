@@ -15,6 +15,9 @@ ink registry publish DIR ARCHIVE --signature ATTESTATION --root KEY [--ttl SECON
 ink registry revoke DIR publisher PUBLIC_KEY --root KEY [--ttl SECONDS]
 ink registry revoke DIR archive SHA256 --root KEY [--ttl SECONDS]
 ink registry renew DIR --root KEY [--ttl SECONDS]
+ink registry rotate DIR --root KEY --new-root SUCCESSOR -o ROTATION [--ttl SECONDS]
+ink registry adopt ROTATION --trust FILE --cache DIR -o NEW_TRUST [--head CATALOG]
+ink registry refresh CATALOG --trust FILE --cache DIR
 ink registry list [SEARCH] ACCESS
 ink registry fetch PACKAGE SEMVER ACCESS [--sha256 DIGEST] -o ARCHIVE
 ink registry vendor PACKAGE SEMVER ACCESS [--sha256 DIGEST] -o FRESH_DIR
@@ -241,6 +244,60 @@ pub fn command(args: &[String]) -> LangResult<()> {
             println!("{HELP}");
             Ok(())
         }
+        ("rotate", [dir, tail @ ..]) => {
+            let f = flags(tail, &["--root", "--new-root", "--ttl", "-o"])?;
+            let current = KeyFile::open(path(&f, "--root")?)?;
+            let next = KeyFile::open(path(&f, "--new-root")?)?;
+            let rotated = Directory::open(Path::new(dir))?.rotate(
+                &current,
+                &next,
+                now()?,
+                lifetime(&f)?,
+                path(&f, "-o")?,
+            )?;
+            show(serde_json::json!({"registry":rotated.next.catalog.registry,
+                "authority":rotated.next.catalog.authority,"sequence":rotated.next.catalog.sequence}))
+        }
+        ("adopt", [file, tail @ ..]) => {
+            let f = flags(tail, &["--trust", "--cache", "--head", "-o"])?;
+            let output = path(&f, "-o")?;
+            if output.try_exists().map_err(|e| e.to_string())? {
+                return Err("choose a fresh file for the rotated trust policy".into());
+            }
+            let trust: Trust = decode(&local::read(path(&f, "--trust")?, 1 << 20)?, 1 << 20)?;
+            let rotation =
+                AuthorityRotation::from_bytes(&local::read(Path::new(file), MAX_CATALOG)?)?;
+            let head = f
+                .get("--head")
+                .map(|p| SignedCatalog::from_bytes(&local::read(Path::new(p), MAX_CATALOG)?))
+                .transpose()?;
+            let policy = adopt_rotation(
+                &trust,
+                path(&f, "--cache")?,
+                now()?,
+                &rotation,
+                head.as_ref(),
+            )?;
+            local::write(
+                output,
+                &serde_json::to_vec(&policy).map_err(|e| e.to_string())?,
+                false,
+            )?;
+            show(policy)
+        }
+        ("refresh", [file, tail @ ..]) => {
+            let f = flags(tail, &["--trust", "--cache"])?;
+            let trust: Trust = decode(&local::read(path(&f, "--trust")?, 1 << 20)?, 1 << 20)?;
+            let bytes = local::read(Path::new(file), MAX_CATALOG)?;
+            let verified = refresh_checkpoint(&trust, path(&f, "--cache")?, now()?, &bytes)?;
+            let c = &verified.snapshot().catalog;
+            show(
+                serde_json::json!({"registry":c.registry,"sequence":c.sequence,
+                "expires":c.expires,"revoked_publishers":c.revoked_publishers.len(),
+                "revoked_archives":c.revoked_archives.len()}),
+            )
+        }
+
         ("keygen", [file]) => {
             println!("{}", KeyFile::generate(Path::new(file))?.public_key());
             Ok(())

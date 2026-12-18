@@ -32,14 +32,15 @@ async function initialize() {
     if (!ptr) throw Error('Web sandbox input limit');
     new Uint8Array(api.memory.buffer, ptr, bytes.byteLength).set(bytes);
   }
-  receive(({command, payload, aux}) => {
+  receive(({command, payload, aux, maximum}) => {
     try {
       copy(0, encoder.encode(command));
       copy(1, payload);
       copy(2, aux);
       const kind = api.ink_dispatch(BigInt(Math.floor(Date.now() / 1000)));
       const ptr = api.ink_response_ptr(), len = api.ink_response_len();
-      if (len > 24 * 1024 * 1024) throw Error('Web sandbox response limit');
+      if (!Number.isSafeInteger(maximum) || maximum < 0 || len > Math.min(maximum, 24 * 1024 * 1024))
+        throw Error('Web sandbox response limit');
       const out = new Uint8Array(api.memory.buffer, ptr, len).slice();
       send({kind, out}, [out.buffer]);
     } catch (error) {

@@ -163,13 +163,26 @@ impl Worker {
         catalog: &[u8],
         previous: Option<(&[u8], &str)>,
     ) -> Result<CatalogStatus> {
+        self.refresh_inner(catalog, previous, false)
+    }
+    /// Reuse the independently protected checkpoint subject to the stricter
+    /// offline age cap. A rejected refresh suspends subsequent admission.
+    pub fn refresh_offline(&mut self, saved: &[u8], signature: &str) -> Result<CatalogStatus> {
+        self.refresh_inner(saved, Some((saved, signature)), true)
+    }
+    fn refresh_inner(
+        &mut self,
+        catalog: &[u8],
+        previous: Option<(&[u8], &str)>,
+        offline: bool,
+    ) -> Result<CatalogStatus> {
         if self.local {
             return Err("a local worker has no catalog".into());
         }
         self.ready = false;
         let (prior, signature) = previous.map_or((&[][..], None), |(b, s)| (b, Some(s)));
         let status: CatalogStatus = self.send(
-            json!({"op":"catalog","previous_signature":signature}),
+            json!({"op":"catalog","previous_signature":signature,"offline":offline}),
             catalog,
             prior,
         )?;

@@ -69,13 +69,25 @@ function fixture() {
     publisher:drawPublisher,native:graphRun};
   const catalog = [...readFileSync(join(registry,'catalog.json'))];
   ink('registry','revoke',registry,'publisher',publisher,...auth);
+  const revoked = [...readFileSync(join(registry,'catalog.json'))];
+  writeFileSync(file('trust-catalog'),Uint8Array.from(revoked));
+  const successor = ink('registry','keygen',file('successor'));
+  ink('registry','rotate',registry,...auth,'--new-root',file('successor'),'-o',file('rotation'));
+  const rotation = [...readFileSync(file('rotation'))];
+  ink('registry','renew',registry,'--root',file('successor'));
+  const head = [...readFileSync(join(registry,'catalog.json'))];
+  ink('registry','refresh',file('trust-catalog'),'--trust',file('trust'),'--cache',file('cache'));
+  ink('registry','adopt',file('rotation'),'--trust',file('trust'),'--cache',file('cache'),
+    '--head',join(registry,'catalog.json'),'-o',file('updated'));
+  const updated=json(file('updated'));
+  assert.equal(updated.authority,successor);
   return {generator,graph,archive:[...readFileSync(archive)],policy:json(policy),calls:json(calls),
-    trust:json(file('trust')),catalog,revoked:[...readFileSync(join(registry,'catalog.json'))],
+    trust:json(file('trust')),catalog,revoked,rotation,head,updated,
     guest:status.guest_sha256,publisher,native,expected:[...readFileSync(file('expected.json'))]};
 }
 
 async function exercise({moduleURL, fixture:f}) {
-  const {createSandbox,memoryCheckpoints,indexedDBCheckpoints} = await import(moduleURL);
+  const {createSandbox,createSandboxPool,memoryCheckpoints,indexedDBCheckpoints} = await import(moduleURL);
   const browser = typeof indexedDB !== 'undefined';
   const store = browser ? indexedDBCheckpoints('ink-checkpoint-test') : memoryCheckpoints();
   const assert = (value,message) => { if (!value) throw Error(message); };
@@ -238,6 +250,62 @@ async function exercise({moduleURL, fixture:f}) {
     await fails(()=>session.invoke('clamp',[1]),/revoked|blocked/);
     assert(sameBytes(await session.save(),save),'revocation discarded the accepted state');
     restore.close();session.close();
+    const requireBytes=await launch({trust:{...f.trust,max_offline_age_seconds:0},store});
+    await fails(()=>requireBytes.refresh(),/offline reuse disabled/);
+    await requireBytes.refresh(revoked);
+    const newerClock=await launch({trust:f.trust,store:{
+      ...store,async load(scope){return {...await store.load(scope),observed:Math.floor(Date.now()/1000)+86400};},
+    }});
+    await fails(()=>newerClock.refresh(),/clock moved backwards/);
+    newerClock.close();
+    const rollover=await launch({trust:f.trust,store});
+    await rollover.refresh();
+    const rotation=Uint8Array.from(f.rotation), latest=Uint8Array.from(f.head);
+    const broken=JSON.parse(new TextDecoder().decode(rotation));
+    broken.authorization=broken.previous_signature;
+    await fails(()=>rollover.rotate(new TextEncoder().encode(JSON.stringify(broken))),/invalid Ed25519 signature/);
+    await fails(()=>rollover.inspect(archive),/Refresh/);
+    const updated=await rollover.rotate(rotation,latest);
+    assert(rollover.closed && stable(updated)===stable(f.updated),'rotation differs from native trust');
+    await fails(()=>requireBytes.inspect(archive),/checkpoint changed/);
+    requireBytes.close();
+    const retry=await launch({trust:f.trust,store});
+    await fails(()=>retry.refresh(),/pinned scope/);
+    assert(stable(await retry.rotate(rotation,latest))===stable(updated),'rotation retry lost checkpoint');
+    const rotated=await launch({trust:updated,store});
+    await rotated.refresh();
+    await fails(()=>rotated.inspect(archive),/revoked/);
+    await fails(()=>rotated.refresh(catalog),/pinned scope/);
+    rotated.close();
+    await fails(()=>createSandboxPool({total:{byte:1}}),/Invalid/);
+    const pool = createSandboxPool({total:{workers:3,memoryBytes:1024*1024*1024,starts:4},
+      perPrincipal:{workers:1,starts:2,exchanges:6}});
+    const spawn = async id => {
+      const w = await pool.spawn(id,{local:true});
+      sessions.push(w);
+      return w;
+    };
+    const [a,b]=await Promise.all([spawn(1),spawn(2)]);
+    await fails(()=>spawn(1),/capacity/);
+    await fails(()=>spawn(3),/capacity/);
+    assert(pool.remaining(1).total.memoryBytes===0,'shared memory overcommit');
+    await a.open(archive,f.policy);
+    const first=await a.save();
+    await a.close();
+    assert(pool.remaining(1).principal.exchanges===2,'returned spent exchanges');
+    const again=await spawn(1);
+    await fails(()=>again.open(archive,f.policy,first),/exchange/);
+    await again.close();
+    assert(again.closed && pool.remaining(1).principal.starts===0,'failed exchange returned a launch');
+    await fails(()=>spawn(1),/capacity/);
+    await b.open(archive,f.policy);
+    assert(sameBytes(first,await b.save()),'peer state isolation');
+    await b.close();
+    const remaining=pool.remaining(1);
+    assert(remaining.total.workers===3 && remaining.total.starts===1 &&
+      remaining.total.memoryBytes===1024*1024*1024 && remaining.total.trafficBytes<1024*1024*1024,'pool accounting');
+    const tight=createSandboxPool({total:{trafficBytes:48}});
+    await fails(()=>tight.spawn(1,{local:true}),/traffic|response limit/);
     const local=await launch({local:true});
     await fails(()=>local.refresh(catalog), /Local preview/);
     await local.open(archive,{...f.policy,limits:{call_fuel:100,disable_after:1}});
@@ -254,6 +322,7 @@ async function exercise({moduleURL, fixture:f}) {
       p50_ms:timings[16],p95_ms:timings[30],rounds:timings.length,
       exact_save:save.length,exact_graph_save:graphSave.length,interface_preview:true,graph_revoke:true,guest:f.guest,revoked:true,rollback:true,limited:true,
       generator_cells:generate.length,generator_p50_ms:generate[6],preserved_authored_cell:true,
+      rotated:true,offline_age:true,clock_rollback:true,shared_quota:true,
       checkpoints:browser?'indexeddb':'memory'};
   } finally {
     for(const s of sessions)s.close();

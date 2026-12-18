@@ -13,7 +13,9 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod catalog;
+mod rotation;
 pub use catalog::{Catalog, Change, Grant, Receipt, SignedCatalog, Trust, VerifiedCatalog};
+pub use rotation::AuthorityRotation;
 #[cfg(not(target_arch = "wasm32"))]
 mod cli;
 #[cfg(not(target_arch = "wasm32"))]
@@ -25,7 +27,9 @@ pub use cli::command;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use cli::{gate, gate_batch};
 #[cfg(not(target_arch = "wasm32"))]
-pub use local::{mirror, Client, Directory, KeyFile, Source, Target};
+pub use local::{
+    adopt_rotation, mirror, refresh_checkpoint, Client, Directory, KeyFile, Source, Target,
+};
 #[cfg(all(not(target_arch = "wasm32"), feature = "registry-http"))]
 pub use transport::Http;
 

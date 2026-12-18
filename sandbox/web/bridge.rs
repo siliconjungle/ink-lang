@@ -1,7 +1,9 @@
 //! Shared browser, Node and desktop worker protocol. The outer Wasm module
 //! and the native child both host the metered interpreter and signed catalog
 //! verifier. No downloaded byte goes to a platform code loader.
-use crate::package_registry::{Receipt, SignedCatalog, Trust, VerifiedCatalog};
+use crate::package_registry::{
+    AuthorityRotation, Receipt, SignedCatalog, Trust, VerifiedCatalog, MAX_CATALOG,
+};
 use crate::sandbox::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -22,6 +24,12 @@ enum Command {
     },
     Catalog {
         previous_signature: Option<String>,
+        #[serde(default)]
+        offline: bool,
+    },
+    Rotate {
+        previous_signature: Option<String>,
+        previous_bytes: usize,
     },
     Inspect {
         limits: Option<Limits>,
@@ -76,6 +84,7 @@ pub(super) struct Host {
     trust: Option<Trust>,
     catalog: Option<VerifiedCatalog>,
     expires: u64,
+    observed: u64,
     digests: Vec<String>,
     session: Option<Session>,
     graph: Option<Composition>,
@@ -134,8 +143,19 @@ impl Host {
         previous: &[u8],
         previous_signature: Option<&str>,
         now: u64,
+        offline: bool,
     ) -> Result<Reply> {
         let trust = self.trust.as_ref().ok_or("local preview has no registry")?;
+        let cached;
+        let trust = if offline {
+            if bytes != previous || previous_signature.is_none() {
+                return Err("offline reuse requires the saved signed checkpoint".into());
+            }
+            cached = trust.offline()?;
+            &cached
+        } else {
+            trust
+        };
         let old = if previous.is_empty() {
             None
         } else {
@@ -165,10 +185,41 @@ impl Host {
             .min(head.issued.saturating_add(trust.max_age_seconds));
         let reply = encoded(
             json!({"sequence":head.sequence,"active":active,"expires":self.expires,
-            "signature":verified.snapshot().signature}),
+            "signature":verified.snapshot().signature,"observed":now}),
         )?;
         self.catalog = Some(verified);
         Ok(reply)
+    }
+    fn rotate(
+        &self,
+        bytes: &[u8],
+        aux: &[u8],
+        len: usize,
+        signature: Option<&str>,
+        now: u64,
+    ) -> Result<Reply> {
+        let trust = self.trust.as_ref().ok_or("local preview has no registry")?;
+        if len > MAX_CATALOG || len > aux.len() || aux.len() - len > MAX_CATALOG {
+            return Err("rotation checkpoint size".into());
+        }
+        let (before, head) = aux.split_at(len);
+        let old = (!before.is_empty())
+            .then(|| SignedCatalog::from_bytes(before))
+            .transpose()?;
+        if old.as_ref().map(|s| s.signature.as_str()) != signature {
+            return Err("inconsistent catalog checkpoint".into());
+        }
+        if let Some(active) = &self.catalog {
+            old.as_ref()
+                .ok_or("missing rotation checkpoint")?
+                .progresses(active.snapshot())?;
+        }
+        let head = (!head.is_empty())
+            .then(|| SignedCatalog::from_bytes(head))
+            .transpose()?;
+        let rotation = AuthorityRotation::from_bytes(bytes)?;
+        let (policy, verified) = rotation.verify(trust, now, old.as_ref(), head.as_ref())?;
+        encoded(json!({"trust":policy,"head":verified.snapshot(),"observed":now}))
     }
     fn session(&mut self) -> Result<&mut Session> {
         self.session
@@ -187,6 +238,19 @@ impl Host {
         if !self.configured && !matches!(command, Command::Configure { .. }) {
             return Err("configure a sandbox worker first".into());
         }
+        if self.trust.is_some() && now < self.observed {
+            self.expires = 0;
+            if !matches!(
+                command,
+                Command::Save
+                    | Command::Reject { .. }
+                    | Command::Status { .. }
+                    | Command::Disable { .. }
+            ) {
+                return Err("registry clock moved backwards".into());
+            }
+        }
+        self.observed = self.observed.max(now);
         match command {
             Command::Configure { local, trust } => {
                 if self.configured || local == trust.is_some() {
@@ -205,12 +269,28 @@ impl Host {
                 self.trust = trust;
                 encoded(json!({"format":1,"local":local,"guest_sha256":guest_digest()}))
             }
-            Command::Catalog { previous_signature } => {
+            Command::Catalog {
+                previous_signature,
+                offline,
+            } => {
                 // Retain the last head for rollback detection, but suspend
                 // admission until a fresh verification has succeeded. This
                 // applies even to callers using the transport directly.
                 self.expires = 0;
-                self.refresh(payload, aux, previous_signature.as_deref(), now)
+                self.refresh(payload, aux, previous_signature.as_deref(), now, offline)
+            }
+            Command::Rotate {
+                previous_signature,
+                previous_bytes,
+            } => {
+                self.expires = 0;
+                self.rotate(
+                    payload,
+                    aux,
+                    previous_bytes,
+                    previous_signature.as_deref(),
+                    now,
+                )
             }
             Command::Inspect { limits } => {
                 let limits = limits.unwrap_or_default();

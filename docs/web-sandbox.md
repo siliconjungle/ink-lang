@@ -70,15 +70,25 @@ host has a pinned policy. `open` always checks the package and grants. Use
 
 * `refresh(bytes)` verifies a [signed catalog](package-registry.md), checks
   history and persists the checkpoint. `refresh()` checks the last locally
-  retained signed bytes under the same freshness rules. A failed update
+  retained signed bytes under the optional shorter `max_offline_age_seconds`
+  policy as well. Zero disables reuse of an offline checkpoint. A failed update
   blocks admission until a successful refresh. Use one signature worker.
-* Use a shared store for all sessions with the same registry ID and authority.
-  The store implements `load(scope)` returning null or `{signature,catalog}`,
+* Use a shared store for all sessions with the same registry ID and original
+  authority. Keep that scope through planned key changes. The store
+  implements `load(scope)` returning null or `{signature,catalog,observed}`,
   `current(scope)` returning the signature or null, and atomic
   `commit(scope,previousSignature,next)` returning a Boolean. The SDK ships
   IndexedDB and an ephemeral `memoryCheckpoints()` for one host lifetime.
   Share the same store object if using the latter. Rollback protection
-  depends on retaining the latest checkpoint and a trustworthy clock.
+  depends on retaining the latest checkpoint and a trustworthy clock. The
+  included stores accept older records and retain the latest successful
+  observation time in seconds on each new write.
+* `await session.rotate(changeBytes, latestHeadBytes)` verifies the
+  [signed transition](package-registry.md#replace-an-authority-during-normal-operation),
+  advances the shared checkpoint and closes this worker. The second argument
+  is optional. Store the returned policy before opening a new session.
+  Reauthorize and restore only the last accepted save. An interrupted write
+  can be retried with the same rotation and head.
 * A shared checkpoint change is checked at admission and after asynchronous
   review. Another writer can still advance after the last check. Coordinate
   publication and delivery in the host for stricter ordering. New revocations
@@ -156,6 +166,40 @@ For local authoring, call `createSandbox({local:true})`, skip `refresh`,
 then inspect and open the source archive with host-owned policy. This
 disables publisher checks for that worker only. All guest limits and grant
 checks remain active. Never fall back to this mode on verification failure.
+
+## Shared worker budgets
+
+```js
+import {createSandboxPool} from './sandbox.mjs';
+const pool = createSandboxPool({
+  total: {workers: 4, memoryBytes: 2 * 1024 ** 3},
+  perPrincipal: {workers: 2, starts: 16, exchanges: 100000},
+});
+const worker = await pool.spawn(7, {trust, store});
+try {
+  await worker.refresh(signedCatalogBytes);
+  // Open, review, save and deliver through the usual trusted host.
+} finally {
+  await worker.close();
+}
+const {total, principal} = pool.remaining(7);
+```
+
+Keep a single pool per host accounting window. Use a host-assigned
+nonnegative safe integer for each user. The total and per-user defaults
+are four concurrent workers, 2 GiB of reserved outer Wasm linear memory,
+256 launches, one million exchanges, 1 GiB of traffic and 3,600,000 active
+milliseconds. A worker reserves its full 512 MiB maximum. Await closure
+before reusing capacity. Lifetime limits survive replacements. Startup,
+including readiness, consumes exchanges and active time. UTF-8 command,
+input and reply bytes count as traffic. Active time rounds up to whole
+milliseconds per exchange. Other users cannot spend the same reservations
+while requests are in flight. Timeout and transport failures forfeit those
+reservations.
+
+This pool coordinates a single host realm. Other tabs, servers and host
+processes need shared scheduling. It does not measure JavaScript heaps,
+physical memory, graphics resources or CPU time outside a worker request.
 
 ## Resource model
 

@@ -83,8 +83,18 @@ function check(prefix,body,id,sig){
   message[0]^=1;
   assert(!verify(null,message,key,signature));
 }
-check('catalog',data.catalog,data.catalog.authority,data.signature);
-for(const {release,signature} of data.catalog.releases)
+if(data.next){
+  const {next,previous_authority,previous_signature,previous_issued,previous_expires}=data;
+  const prior={...next.catalog,authority:previous_authority,sequence:next.catalog.sequence-1,
+    issued:previous_issued,expires:previous_expires};
+  check('catalog',prior,previous_authority,previous_signature);
+  check('authority-rotation',{format:data.format,registry:next.catalog.registry,
+    sequence:next.catalog.sequence,previous_authority,previous_signature,
+    next_authority:next.catalog.authority,next_signature:next.signature},previous_authority,data.authorization);
+}
+const head=data.next??data;
+check('catalog',head.catalog,head.catalog.authority,head.signature);
+for(const {release,signature} of head.catalog.releases)
     check('release',release,release.publisher,signature);
 """
 
@@ -156,8 +166,21 @@ def exercise(ink, base, server):
     server.objects[HEAD] = prior
     call("registry", "verify", copy, *remote, reject="rollback")
     call("sandbox", "inspect", copy, *policy, "--offline", reject="revoked")
+    # Replacing the authority leaves the blocked release blocked, even with
+    # only the cached object and a portable transition at the recipient.
+    old = registry / "catalog.json"
+    call("registry", "refresh", old, *policy)
+    key, transition, new = (base / n for n in ("new-root", "transition", "replacement"))
+    next_authority = call("registry", "keygen", key, raw=True)
+    call("registry", "rotate", registry, *root, "--new-root", key, "-o", transition)
+    run(["node", "-e", VERIFY], input=transition.read_bytes(), check=True)
+    adopted = call("registry", "adopt", transition, *policy, "-o", new)
+    assert adopted["authority"] == next_authority and adopted["retired_authorities"] == [identity]
+    call("registry", "verify", copy, *policy, "--offline", reject="pinned scope")
+    call("registry", "verify", copy, "--trust", new, "--cache", base / "reader-cache",
+         "--offline", reject="revoked")
     print(json.dumps(dict(independent_verification="Node Ed25519", requests=len(server.ops),
-                         content=digest, published_objects=2, revocation=True, rollback=True)))
+                         content=digest, published_objects=2, revocation=True, rollback=True, rotation=True)))
 
 
 if __name__ == "__main__":

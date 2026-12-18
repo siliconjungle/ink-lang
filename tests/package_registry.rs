@@ -524,6 +524,27 @@ fn process_worker_rechecks_trust_during_review_and_rejects_stale_restarts() {
     let catalog = worker.refresh(&initial, None).unwrap();
     assert!(catalog.active);
     assert_eq!(catalog.signature, head.signature);
+    assert!(
+        worker
+            .refresh_offline(&initial, &head.signature)
+            .unwrap()
+            .active
+    );
+    let mut online = f.trust.clone();
+    online.max_offline_age_seconds = Some(0);
+    let mut locked = Worker::spawn(
+        env!("CARGO_BIN_EXE_ink").as_ref(),
+        Mode::Registry(&online),
+        ProcessLimits::default(),
+    )
+    .unwrap();
+    assert!(locked
+        .refresh_offline(&initial, &head.signature)
+        .unwrap_err()
+        .contains("offline reuse disabled"));
+    assert!(locked.open(&f.bytes, &policy, None).is_err());
+    assert!(locked.refresh(&initial, None).unwrap().active);
+    locked.close();
     let opened = worker.open(&f.bytes, &policy, None).unwrap();
     assert_eq!(opened.provenance.unwrap().sequence, catalog.sequence);
     let save = worker.save().unwrap();
@@ -779,4 +800,158 @@ fn vendor_is_explicit_atomic_and_usable_by_the_offline_package_resolver() {
         .vendor(NAME, &VersionReq::STAR, None, &bad)
         .is_err());
     assert!(!bad.exists());
+}
+
+#[test]
+fn rotation_requires_both_keys_exact_history_scope_and_local_limits() {
+    let f = Fixture::new();
+    let head = f.publish();
+    let successor = KeyFile::generate(&f.temp.0.join("next")).unwrap();
+    let other = KeyFile::generate(&f.temp.0.join("other")).unwrap();
+    let rotate =
+        |old: &KeyFile, new: &KeyFile, time| AuthorityRotation::issue(&head, old, new, time, TTL);
+    assert!(rotate(&other, &successor, START).is_err());
+    assert!(rotate(&f.authority, &f.authority, START).is_err());
+    assert!(rotate(&f.authority, &successor, START - 1).is_err());
+    let rotation = rotate(&f.authority, &successor, START + 1).unwrap();
+    assert_eq!(
+        AuthorityRotation::from_bytes(&rotation.to_bytes().unwrap()).unwrap(),
+        rotation
+    );
+    assert!(AuthorityRotation::from_bytes(&vec![b'x'; MAX_CATALOG + 1]).is_err());
+    let mut original = f.trust.clone();
+    original.max_archive_bytes = 76543;
+    original
+        .blocked_archives
+        .push(f.proof.release.sha256.clone());
+    original.max_offline_age_seconds = Some(25);
+    let (policy, verified) = rotation
+        .verify(&original, START + 1, Some(&head), None)
+        .unwrap();
+    assert!(verified.verify_archive(&f.bytes).is_err());
+    assert_eq!(policy.max_archive_bytes, original.max_archive_bytes);
+    assert_eq!(policy.min_sequence, head.catalog.sequence + 1);
+    assert_eq!(policy.max_offline_age_seconds, Some(25));
+    assert_eq!(policy.retired_authorities, vec![f.authority.public_key()]);
+    assert_eq!(policy.authority, successor.public_key());
+    assert!(rotation.verify(&policy, START + 1, None, None).is_err());
+    let back =
+        AuthorityRotation::issue(&rotation.next, &successor, &f.authority, START + 2, TTL).unwrap();
+    assert!(back.verify(&policy, START + 2, None, None).is_err());
+    let mut wrong = original.clone();
+    wrong.registry = "elsewhere".into();
+    assert!(rotation.verify(&wrong, START + 2, None, None).is_err());
+    let mut above = original.clone();
+    above.min_sequence = policy.min_sequence;
+    assert!(rotation.verify(&above, START + 2, None, None).is_err());
+    assert!(rotation.verify(&original, START, None, None).is_err());
+    assert!(rotation
+        .verify(&original, START + 1 + TTL, None, None)
+        .is_err());
+    let newer = head
+        .change(
+            &f.authority,
+            START + 1,
+            TTL,
+            Change::RevokeArchive(f.proof.release.sha256.clone()),
+        )
+        .unwrap();
+    assert!(rotation
+        .verify(&original, START + 1, Some(&newer), None)
+        .is_err());
+    for edit in 0..7 {
+        let mut r = rotation.clone();
+        match edit {
+            0 => r.previous_signature = rotation.authorization.clone(),
+            1 => r.authorization = rotation.previous_signature.clone(),
+            2 => r.next.signature = rotation.authorization.clone(),
+            3 => r.next.catalog.releases.clear(),
+            4 => r.next.catalog.authority = other.public_key(),
+            5 => r.previous_expires += 1,
+            _ => r.next.catalog.sequence += 1,
+        }
+        assert!(r.verify(&original, START + 1, None, None).is_err());
+    }
+    let renewed = rotation
+        .next
+        .change(&successor, START + TTL + 4, TTL, Change::Renew)
+        .unwrap();
+    let (_, fresh) = rotation
+        .verify(&original, START + TTL + 4, Some(&head), Some(&renewed))
+        .unwrap();
+    assert_eq!(fresh.snapshot(), &renewed);
+}
+
+#[test]
+fn rotation_retires_live_and_cached_clients_but_preserves_cached_objects() {
+    let f = Fixture::new();
+    let head = f.publish();
+    let previous = f.connect();
+    let req = VersionReq::parse("*").unwrap();
+    assert_eq!(previous.fetch(NAME, &req, None).unwrap().0, f.bytes);
+    let successor = KeyFile::generate(&f.temp.0.join("next")).unwrap();
+    let output = f.temp.0.join("transition");
+    let cache = f.temp.0.join("cache");
+    let rotation = f
+        .source
+        .rotate(&f.authority, &successor, START + 1, None, &output)
+        .unwrap();
+    assert_eq!(
+        rotation.next.to_bytes().unwrap(),
+        f.source.catalog().unwrap().unwrap()
+    );
+    assert_eq!(
+        AuthorityRotation::from_bytes(&fs::read(&output).unwrap()).unwrap(),
+        rotation
+    );
+    assert!(Client::connect(Some(&f.source), &f.trust, &cache, START + 1).is_err());
+    let adopt = || adopt_rotation(&f.trust, &cache, START + 1, &rotation, None);
+    let trust = adopt().unwrap();
+    assert_eq!(adopt().unwrap(), trust);
+    assert!(previous.verify_archive(&f.bytes).is_err());
+    assert!(Client::connect(None, &f.trust, &cache, START + 1).is_err());
+    assert!(refresh_checkpoint(&f.trust, &cache, START + 1, &head.to_bytes().unwrap()).is_err());
+    let offline = Client::connect(None, &trust, &cache, START + 2).unwrap();
+    assert_eq!(offline.fetch(NAME, &req, None).unwrap().0, f.bytes);
+    let denied = f
+        .source
+        .update(
+            &successor,
+            START + 3,
+            None,
+            Change::RevokePublisher(f.author.public_key()),
+            None,
+        )
+        .unwrap();
+    let refreshed =
+        refresh_checkpoint(&trust, &cache, START + 3, &denied.to_bytes().unwrap()).unwrap();
+    assert!(refreshed.verify_archive(&f.bytes).is_err());
+    assert!(offline.fetch(NAME, &req, None).is_err());
+    assert!(Client::connect(None, &trust, &cache, START + 4)
+        .unwrap()
+        .fetch(NAME, &req, None)
+        .is_err());
+    assert!(adopt_rotation(&f.trust, &cache, START + 5, &rotation, None).is_err());
+    assert!(f
+        .source
+        .update(&f.authority, START + 6, None, Change::Renew, None)
+        .is_err());
+}
+
+#[test]
+fn offline_age_is_independent_and_successful_observations_resist_clock_rewind() {
+    let mut f = Fixture::new();
+    f.publish();
+    let cache = f.temp.0.join("cache");
+    f.trust.max_offline_age_seconds = Some(10);
+    let online = Client::connect(Some(&f.source), &f.trust, &cache, START + 3).unwrap();
+    assert!(online.ensure_fresh(START + 10).is_ok());
+    assert!(Client::connect(None, &f.trust, &cache, START + 2).is_err());
+    let cached = Client::connect(None, &f.trust, &cache, START + 9).unwrap();
+    assert!(cached.ensure_fresh(START + 10).is_err());
+    assert!(Client::connect(None, &f.trust, &cache, START + 10).is_err());
+    assert!(Client::connect(Some(&f.source), &f.trust, &cache, START + 10).is_ok());
+    f.trust.max_offline_age_seconds = Some(0);
+    assert!(Client::connect(None, &f.trust, &cache, START + 11).is_err());
+    assert!(Client::connect(Some(&f.source), &f.trust, &cache, START + 11).is_ok());
 }
