@@ -283,15 +283,13 @@ fn expr(
             Expr::Field(..) | Expr::Neg(..) => 2,
             _ => 1,
         };
-    // Function bodies are checked on entry. Arithmetic operands inherit their
-    // checked numeric context; do not recheck the entire subtree per operation.
-    let ty = match (e, want) {
-        (Expr::Binary(op, _, _), Some(t))
-            if ["+", "-", "*"].contains(&op.as_str()) && crate::check::is_numeric_value(t) =>
-        {
-            t.clone()
-        }
-        _ => crate::check::infer_context(e, types, p, want)?,
+    // Module admission (and closed proof computation) checks the whole tree.
+    // Some(t) is an exact type from that tree's parent, binding, parameter
+    // or constructor. Only unconstrained children need contextual inference.
+    // This affects neither value evaluation nor the per-expression fuel.
+    let ty = match want {
+        Some(t) => t.clone(),
+        None => crate::check::infer(e, types, p)?,
     };
     let frame = Frame {
         env,
@@ -518,7 +516,7 @@ fn evaluate_binding(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> Lan
             let mut tail = b.as_ref();
             while let Expr::Let(n, t, a, b) = tail {
                 charge(fuel, 1)?;
-                crate::check::infer_context(tail, &ts, p, Some(&ty))?;
+                // The binding chain was checked as a unit on entry.
                 let at = crate::check::infer_context(a, &ts, p, t.as_deref())?;
                 let value = expr(a, &local, &ts, p, fuel, Some(&at), depth)?;
                 local = copy_scope(&local, b, Some(n), fuel)?;
@@ -1437,6 +1435,7 @@ fn evaluate_value_builtin(
 /// Evaluate a closed primitive expression with the reference semantics. Used by
 /// generic proof computation; no synthetic function name can intercept it.
 pub(crate) fn closed(e: &Expr, p: &Program, want: &Type, fuel: &mut u64) -> LangResult<Value> {
+    crate::check::infer_as(e, &crate::check::Env::new(), p, want)?;
     expr(
         e,
         &BTreeMap::new(),
@@ -1504,7 +1503,12 @@ fn call_at(
         }
     }
     let types = crate::check::params_env(&f.params)?;
-    crate::check::infer_as(&f.body, &types, p, &f.result)?;
+    // check_impl already checked every function body in the immutable
+    // program against this signature. call_verified is crate-private and
+    // receives only admitted programs. Keep runtime argument validation,
+    // contract ingress, lexical scopes and expression fuel independent.
+    #[cfg(debug_assertions)]
+    debug_assert_eq!(crate::check::infer_as(&f.body, &types, p, &f.result).as_ref(), Ok(&f.result));
     let env: Env = f.params.iter().map(|(n, _)| n.clone()).zip(args).collect();
     if !crate::recursion::recursive(f) {
         return expr(&f.body, &env, &types, p, fuel, Some(&f.result), depth);
