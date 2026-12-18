@@ -120,7 +120,8 @@ impl Context<'_> {
         }
     }
     fn expected(&self, e: &Expr, want: &Type, env: &Env, facts: &mut Facts) -> LangResult<Type> {
-        let ty = self.expected_inner(e, want, env, facts)?;
+        let ty = self.expected_inner(e, want, env, facts)
+            .inspect_err(|error| crate::diagnostics::note(e, error))?;
         if let Some(typing) = self.typing {
             typing.borrow_mut().values.insert(address(e), ty.clone());
         }
@@ -281,7 +282,8 @@ impl Context<'_> {
         None
     }
     fn infer(&self, e: &Expr, env: &Env, facts: &mut Facts) -> LangResult<Type> {
-        let ty = self.infer_inner(e, env, facts)?;
+        let ty = self.infer_inner(e, env, facts)
+            .inspect_err(|error| crate::diagnostics::note(e, error))?;
         if let Some(typing) = self.typing {
             typing.borrow_mut().values.insert(address(e), ty.clone());
         }

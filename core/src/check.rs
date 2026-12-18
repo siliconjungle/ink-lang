@@ -24,7 +24,13 @@ pub fn infer(e: &Expr, env: &Env, p: &Program) -> LangResult<Type> {
 pub fn infer_as(e: &Expr, env: &Env, p: &Program, want: &Type) -> LangResult<Type> {
     let got = infer_context(e, env, p, Some(want))?;
     if &got != want {
-        return Err(format!("expected {want:?}, got {got:?}"));
+        let error = format!("expected {want:?}, got {got:?}");
+        let mut value = e;
+        while let Expr::Let(_, _, _, tail) = value {
+            value = tail;
+        }
+        crate::diagnostics::note(value, &error);
+        return Err(error);
     }
     Ok(got)
 }
@@ -44,7 +50,11 @@ pub fn hint(e: &Expr, env: &Env, p: &Program) -> Option<Type> {
     }
 }
 /// Source typing with an explicit expected context, shared by backends.
+#[inline(always)]
 pub fn infer_context(e: &Expr, env: &Env, p: &Program, want: Option<&Type>) -> LangResult<Type> {
+    infer_inner(e, env, p, want).inspect_err(|error| crate::diagnostics::note(e, error))
+}
+fn infer_inner(e: &Expr, env: &Env, p: &Program, want: Option<&Type>) -> LangResult<Type> {
     if let Some(result) = crate::local_collections::infer(e, env, p, want) {
         return result;
     }
@@ -101,6 +111,7 @@ pub fn infer_context(e: &Expr, env: &Env, p: &Program, want: Option<&Type>) -> L
                 };
                 let ty = infer_context(a, &local, p, t.as_deref())?;
                 if t.as_deref().is_some_and(|t| t != &ty) {
+                    crate::diagnostics::note(a, "let binding type mismatch");
                     return Err("let binding type mismatch".into());
                 }
                 local.insert(n.clone(), ty);

@@ -874,7 +874,7 @@ pub const MAX_DECLARATIONS: usize = 32_768;
 // shares the existing nesting bound enforced by Bounds::step.
 const MAX_EXECUTABLE_STRUCTURE: usize = 2_048_000;
 
-fn validate(p: &Program) -> LangResult<(bool, bool)> {
+pub(crate) fn validate(p: &Program) -> LangResult<(bool, bool)> {
     if !p.rules.is_empty() {
         return Err(
             "executable core excludes inline rewrites; supply an external proof package".into(),
