@@ -10,6 +10,10 @@ export includes the source, packages, plan and checkpoint for the CLI.
 
 ## Generate a region from the command line
 
+Run the [standalone walkthrough](../examples/regions/README.md) to exercise
+isolation, pause, editing, algorithm upgrades and moving windows together.
+The following steps show the individual host commands.
+
 The [start plan](../examples/regions/start.json) requests twelve cells on
 layer 2. The [fill package](../examples/packages/fill/lib.ink) supplies seeded
 values on layer 1. The [mosaic package](../examples/packages/mosaic/lib.ink)

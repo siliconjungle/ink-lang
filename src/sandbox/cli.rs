@@ -3,8 +3,12 @@
 use super::*;
 use serde::de::DeserializeOwned;
 mod compose;
+mod files;
 mod generate;
+mod runner;
+use files::Staged;
 use std::{
+    borrow::Cow,
     fs,
     io::{Read, Write},
     path::Path,
@@ -61,34 +65,6 @@ fn read(path: &str, cap: usize) -> Result<Vec<u8>> {
 fn load<T: DeserializeOwned>(path: &str, cap: usize) -> Result<T> {
     serde_json::from_slice(&read(path, cap)?).map_err(|e| format!("{path}: {e}"))
 }
-fn write(path: &str, v: &impl Serialize) -> Result<()> {
-    write_bounded(path, v, u64::MAX)
-}
-fn write_bounded(path: &str, v: &impl Serialize, limit: u64) -> Result<()> {
-    let path = Path::new(path);
-    let stage = path.with_file_name(format!(
-        ".ink-{}-{}.tmp",
-        std::process::id(),
-        path.file_name()
-            .ok_or("output file name")?
-            .to_string_lossy()
-    ));
-    let mut f = fs::File::create_new(&stage).map_err(|e| e.to_string())?;
-    let result = (|| -> Result<()> {
-        serde_json::to_writer(&mut f, v).map_err(|e| e.to_string())?;
-        f.write_all(b"\n").map_err(|e| e.to_string())?;
-        if f.metadata().map_err(|e| e.to_string())?.len() > limit {
-            return Err("checkpoint exceeds host file limit".into());
-        }
-        f.sync_all()
-            .and_then(|()| fs::rename(&stage, path))
-            .map_err(|e| e.to_string())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&stage);
-    }
-    result
-}
 fn print(v: impl Serialize) -> Result<()> {
     println!(
         "{}",
@@ -96,6 +72,7 @@ fn print(v: impl Serialize) -> Result<()> {
     );
     Ok(())
 }
+
 pub fn command(args: &[String]) -> Result<()> {
     if let [op, flag, file] = args {
         if op == "export-guest" && flag == "-o" {
@@ -111,7 +88,6 @@ pub fn command(args: &[String]) -> Result<()> {
         }
     }
     if args.first().is_some_and(|op| op == "doctor") {
-        use process::{Mode, ProcessLimits, Quota, WorkerPool};
         let memory = match &args[1..] {
             [] => 512,
             [flag, n] if flag == "--memory-mib" => n.parse::<u64>().map_err(|_| "expected MiB")?,
@@ -119,21 +95,34 @@ pub fn command(args: &[String]) -> Result<()> {
         }
         .checked_mul(1 << 20)
         .ok_or("invalid memory ceiling")?;
-        let quota = Quota {
-            workers: 1,
-            starts: 1,
-            memory_bytes: memory,
-            ..Quota::default()
-        };
-        let pool = WorkerPool::new(quota, quota)?;
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let mut worker = pool.spawn(0, &exe, Mode::Local, ProcessLimits::default(), memory)?;
+        let mut worker = runner::restricted(memory)?;
         let heap = worker.heap_usage()?;
         return print(
             serde_json::json!({"profile":worker.isolation(),"memory_bytes":memory,
             "guest_sha256":worker.guest_sha256(),"isolated":true,"rust_heap":heap}),
         );
     }
+    // Reserve the flag before parsing paths or registry options. In particular,
+    // a missing value in "--save --isolated" must not consume the request.
+    let mut stripped;
+    let (args, isolated) = match args.iter().position(|s| s == "--isolated") {
+        Some(i)
+            if args.first().is_some_and(|op| {
+                matches!(
+                    op.as_str(),
+                    "inspect" | "plan" | "compose" | "run" | "replay" | "bench" | "generate"
+                )
+            }) =>
+        {
+            if args[i + 1..].iter().any(|s| s == "--isolated") {
+                return Err("duplicate --isolated".into());
+            }
+            stripped = args.to_vec();
+            stripped.remove(i);
+            (stripped.as_slice(), true)
+        }
+        _ => (args, false),
+    };
     let first = args
         .iter()
         .position(|s| {
@@ -144,16 +133,16 @@ pub fn command(args: &[String]) -> Result<()> {
         })
         .unwrap_or(args.len());
     let (args, access) = args.split_at(first);
-    let usage="ink sandbox status | inspect ARCHIVE | generate PLAN --bind LAYER ARCHIVE POLICY ... | run ARCHIVE POLICY CALLS [--state SAVE] [--record TRACE] | replay ARCHIVE POLICY TRACE | bench ARCHIVE POLICY CALLS [--repeat N] [--trust FILE --cache DIR (--source DIR_OR_URL | --offline)]";
+    let usage="ink sandbox status | inspect ARCHIVE [--isolated] | generate PLAN --bind LAYER ARCHIVE POLICY ... [--isolated] | run ARCHIVE POLICY CALLS [--isolated] [--state SAVE] [--record TRACE] | replay ARCHIVE POLICY TRACE [--isolated] | bench ARCHIVE POLICY CALLS [--isolated] [--repeat N] [--trust FILE --cache DIR (--source DIR_OR_URL | --offline)]";
     let op = args.first().ok_or(usage)?.as_str();
     if op == "compose" {
-        return compose::command(&args[1..], access);
+        return compose::command(&args[1..], access, isolated);
     }
     if op == "generate" {
-        return generate::command(&args[1..], access);
+        return generate::command(&args[1..], access, isolated);
     }
     if op == "plan" && access.is_empty() {
-        return compose::plan(&args[1..]);
+        return compose::plan(&args[1..], isolated);
     }
     if op == "status" && args.len() == 1 && access.is_empty() {
         return print(
@@ -167,9 +156,20 @@ pub fn command(args: &[String]) -> Result<()> {
         let limits = Limits::default();
         let bytes = read(path, limits.archive_bytes as usize)?;
         let provenance = crate::package_registry::gate(access, &bytes)?;
-        let (report, usage) = inspect(&bytes, &limits)?;
-        return print(
+        let (report, usage, profile) = if isolated {
+            let mut worker = runner::restricted(runner::MEMORY)?;
+            let admitted = worker.inspect(&bytes, &limits)?;
+            (admitted.report, admitted.usage, worker.isolation())
+        } else {
+            let (report, usage) = inspect(&bytes, &limits)?;
+            (report, usage, None)
+        };
+        if crate::package_registry::gate(access, &bytes)? != provenance {
+            return Err("catalog changed during inspection".into());
+        }
+        return runner::reply(
             serde_json::json!({"report":report,"provenance":provenance,"usage":usage,"guest_sha256":guest_digest()}),
+            profile,
         );
     }
     if !matches!(op, "run" | "bench" | "replay") || args.len() < 4 {
@@ -191,40 +191,40 @@ pub fn command(args: &[String]) -> Result<()> {
             _ => return Err(usage.into()),
         }
     }
-    if state.is_some() && state == record {
-        return Err("save and recording must be separate files".into());
-    }
+    files::protect(&args[1..], access, state, record)?;
     let provenance = crate::package_registry::gate(access, &bytes)?;
-    let start = Instant::now();
-    let mut session = Session::new(&bytes, policy)?;
-    let startup_us = start.elapsed().as_micros();
-    let mut expected = None;
-    let calls = if op == "replay" {
-        let trace: Recording = load(&args[3], 64 << 20)?;
+    let (calls, expected, resume) = if op == "replay" {
+        let trace: Recording = load(&args[3], files::TRACE_LIMIT)?;
         if trace.format != 1
-            || trace.package_sha256 != session.report.package_sha256
+            || trace.package_sha256 != policy.package_sha256
             || trace.guest_sha256 != guest_digest()
             || trace.policy_sha256 != pin
             || trace.observations.len() != trace.calls.len()
         {
             return Err("recording identity or length mismatch".into());
         }
-        session.restore(trace.initial)?;
-        expected = Some(trace.observations);
-        trace.calls
+        let resume = serde_json::to_vec(&trace.initial).map_err(|e| e.to_string())?;
+        (trace.calls, Some(trace.observations), Some(resume))
     } else {
-        if let Some(path) = state {
-            if Path::new(path).try_exists().map_err(|e| e.to_string())? {
-                session.restore(load(path, 96 << 20)?)?;
-            }
-        }
-        load::<Vec<Call>>(&args[3], 8 << 20)?
+        let resume = files::resume(state, isolated)?;
+        (load::<Vec<Call>>(&args[3], 8 << 20)?, None, resume)
     };
     let repeats = repeat.unwrap_or(if op == "bench" { 11 } else { 1 });
     if calls.is_empty() || repeats == 0 || calls.len().saturating_mul(repeats) > 10_000 {
         return Err("expected 1 to 10,000 total calls".into());
     }
-    let initial = session.save().clone();
+    let package_sha256 = policy.package_sha256.clone();
+    let start = Instant::now();
+    let mut session = runner::Runner::open(&bytes, policy, resume.as_deref(), isolated)?;
+    drop(resume);
+    let startup_us = start.elapsed().as_micros();
+    let profile = session.profile();
+    let initial = if record.is_some() {
+        Some(session.save()?.into_owned())
+    } else {
+        None
+    };
+    let mut last = None;
     let mut observations = Vec::new();
     let mut timings = Vec::new();
     let mut meters = Vec::new();
@@ -233,20 +233,28 @@ pub fn command(args: &[String]) -> Result<()> {
         for (i, call) in calls.iter().enumerate() {
             let now = Instant::now();
             let output = session
-                .invoke(&call.entry, &call.arguments)
+                .invoke(call)
                 .map_err(|e| format!("call {i} ({}): {e}", call.entry))?;
             timings.push(now.elapsed().as_micros());
             meters.push(output.usage);
             if op == "bench" {
                 continue;
             }
+            let checkpoint = session.save()?;
             let seen = Observation {
                 version: output.version,
                 committed: output.committed,
                 result: output.result,
                 events: output.events,
-                save_sha256: digest(session.save())?,
+                save_sha256: digest(checkpoint.as_ref())?,
             };
+            // Keep the final response from the worker. A local session can
+            // borrow its checkpoint again without copying or another request.
+            if i + 1 == calls.len() {
+                if let Cow::Owned(save) = checkpoint {
+                    last = Some(save);
+                }
+            }
             if expected.as_ref().is_some_and(|v| seen != v[i]) {
                 return Err(format!("replay diverged at call {i} ({})", call.entry));
             }
@@ -257,31 +265,58 @@ pub fn command(args: &[String]) -> Result<()> {
             observations.push(seen);
         }
     }
+    let preparation = session.preparation().clone();
+    let final_save = match last {
+        Some(save) => Cow::Owned(save),
+        None => session.save()?,
+    };
+    // No external result is visible yet. A revocation or failed refresh
+    // during compilation, execution or staging cancels publication.
+    let recheck = || -> Result<()> {
+        if crate::package_registry::gate(access, &bytes)? != provenance {
+            return Err("catalog changed during execution, reopen required".into());
+        }
+        Ok(())
+    };
     if op == "bench" {
+        recheck()?;
         let mut sorted = timings.clone();
         sorted.sort_unstable();
-        return print(
-            serde_json::json!({"provenance":provenance,"startup_us":startup_us,"prepare":session.preparation(),
+        return runner::reply(
+            serde_json::json!({"provenance":provenance,"startup_us":startup_us,"prepare":preparation,
             "calls":timings.len(),"median_us":sorted[sorted.len()/2],"p95_us":sorted[(sorted.len()-1)*95/100],
-            "us":timings,"usage":meters,"final_save_sha256":digest(session.save())?}),
+            "us":timings,"usage":meters,"final_save_sha256":digest(final_save.as_ref())?}),
+            profile,
         );
     }
-    let trace = Recording {
-        format: 1,
-        guest_sha256: guest_digest(),
-        package_sha256: session.report.package_sha256.clone(),
-        policy_sha256: pin,
-        initial,
-        calls,
-        observations,
+    let recording = if let Some(file) = record {
+        let trace = Recording {
+            format: 1,
+            guest_sha256: guest_digest(),
+            package_sha256,
+            policy_sha256: pin,
+            initial: initial.ok_or("missing initial checkpoint")?,
+            calls,
+            observations,
+        };
+        let staged = Staged::new(file, &trace, files::TRACE_LIMIT)?;
+        observations = trace.observations;
+        Some(staged)
+    } else {
+        None
     };
-    if let Some(file) = record {
-        write(file, &trace)?;
+    let save = state
+        .map(|p| Staged::new(p, final_save.as_ref(), files::save_limit(isolated)))
+        .transpose()?;
+    recheck()?;
+    if let Some(file) = recording {
+        file.publish()?;
     }
-    if let Some(file) = state {
-        write(file, session.save())?;
+    if let Some(file) = save {
+        file.publish()?;
     }
-    print(
-        serde_json::json!({"provenance":provenance,"replayed":op=="replay","observations":trace.observations,"usage":meters,"pending_events":session.save().pending.len()}),
+    runner::reply(
+        serde_json::json!({"provenance":provenance,"replayed":op=="replay","observations":observations,"usage":meters,"pending_events":final_save.pending.len()}),
+        profile,
     )
 }

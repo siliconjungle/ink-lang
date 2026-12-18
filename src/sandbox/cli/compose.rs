@@ -3,42 +3,86 @@
 use super::*;
 use composition::{Budget, Composition, Member, Plan};
 
-const USAGE: &str = "ink sandbox compose PLAN --bind ID ARCHIVE POLICY ... [--budget LIMITS] [--input JSON [--state SAVE]] [--trust FILE --cache DIR (--source URL_OR_DIR | --offline)]";
-const SAVE_LIMIT: usize = 96 << 20;
+const USAGE: &str = "ink sandbox compose PLAN --bind ID ARCHIVE POLICY ... [--isolated] [--budget LIMITS] [--input JSON [--state SAVE]] [--trust FILE --cache DIR (--source URL_OR_DIR | --offline)]";
 
-pub(super) fn plan(args: &[String]) -> Result<()> {
-    const HELP:&str="ink sandbox plan PLAN --api ID FILE.inki ... [--dependency FILE.inki ...] [--pin NEW_PLAN]";
+pub(super) fn plan(args: &[String], isolated: bool) -> Result<()> {
+    const HELP:&str="ink sandbox plan PLAN --api ID FILE.inki ... [--isolated] [--dependency FILE.inki ...] [--pin NEW_PLAN]";
     let (path, mut flags) = args.split_first().ok_or(HELP)?;
-    let mut plan: Plan = load(path, 1 << 20)?;
+    let plan: Plan = load(path, 1 << 20)?;
     let (mut bindings, mut deps, mut pin) = (BTreeMap::new(), Vec::new(), None);
-    let mut remaining = 32 << 20;
-    let mut api = |path: &str| -> Result<crate::packages::Interface> {
+    let mut remaining = if isolated { 8 << 20 } else { 32 << 20 };
+    let mut api = |path: &str| -> Result<Vec<u8>> {
         let bytes = read(path, remaining.min(16 << 20))?;
         remaining -= bytes.len();
-        serde_json::from_slice(&bytes).map_err(|e| format!("{path}: {e}"))
+        Ok(bytes)
     };
     while !flags.is_empty() {
         match flags {
             [op, id, path, rest @ ..] if op == "--api" && bindings.len() < 32 => {
-                if bindings.insert(id.clone(), api(path)?).is_some() {
+                if bindings.insert(id.clone(), path).is_some() {
                     return Err("duplicate interface binding".into());
                 }
                 flags = rest;
             }
             [op, path, rest @ ..] if op == "--dependency" && deps.len() < 128 => {
-                deps.push(api(path)?);
+                deps.push(path);
                 flags = rest;
             }
             [op, path, rest @ ..] if op == "--pin" && pin.is_none() => {
-                pin = Some(path);
+                pin = Some(path.as_str());
                 flags = rest;
             }
             _ => return Err(HELP.into()),
         }
     }
-    let report = plan.preflight(&bindings, &deps)?;
+    if isolated {
+        // Untrusted public interfaces stay opaque until the worker parses
+        // them. This operation never opens the executable package.
+        let files = bindings
+            .into_iter()
+            .map(|(id, path)| Ok((id, api(path)?)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        let libraries = deps
+            .into_iter()
+            .map(|path| api(path))
+            .collect::<Result<Vec<_>>>()?;
+        let interfaces = files
+            .iter()
+            .map(|(id, v)| (id.clone(), v.as_slice()))
+            .collect();
+        let dependencies = libraries.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let mut worker = runner::restricted(runner::MEMORY)?;
+        let report = worker.plan(&plan, &interfaces, &dependencies)?;
+        save_plan(plan, pin, fingerprint(&report, "interface_sha256")?)?;
+        return runner::reply(report, worker.isolation());
+    }
+    let mut decode = |path: &str| -> Result<crate::packages::Interface> {
+        serde_json::from_slice(&api(path)?).map_err(|e| format!("{path}: {e}"))
+    };
+    let interfaces = bindings
+        .into_iter()
+        .map(|(id, path)| Ok((id, decode(path)?)))
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    let dependencies = deps
+        .into_iter()
+        .map(|path| decode(path))
+        .collect::<Result<Vec<_>>>()?;
+    let report = plan.preflight(&interfaces, &dependencies)?;
+    save_plan(plan, pin, &report.interface_sha256)?;
+    print(report)
+}
+
+fn fingerprint<'a>(report: &'a Value, key: &str) -> Result<&'a str> {
+    report
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| format!("missing worker {key}"))
+}
+
+fn save_plan(mut plan: Plan, pin: Option<&str>, sha: &str) -> Result<()> {
     if let Some(path) = pin {
-        plan.interface_sha256 = Some(report.interface_sha256.clone());
+        plan.interface_sha256 = Some(sha.to_owned());
         let mut bytes = serde_json::to_vec_pretty(&plan).map_err(|e| e.to_string())?;
         bytes.push(b'\n');
         if bytes.len() > 1 << 20 {
@@ -52,13 +96,13 @@ pub(super) fn plan(args: &[String]) -> Result<()> {
             .and_then(|_| f.sync_all())
             .map_err(|e| e.to_string())?;
     }
-    print(report)
+    Ok(())
 }
 
 #[derive(Deserialize)]
 struct Inputs(#[serde(deserialize_with = "crate::packages::unique")] BTreeMap<String, Value>);
 
-pub(super) fn command(args: &[String], access: &[String]) -> Result<()> {
+pub(super) fn command(args: &[String], access: &[String], isolated: bool) -> Result<()> {
     let (path, mut flags) = args.split_first().ok_or(USAGE)?;
     let plan: Plan = load(path, 1 << 20)?;
     let (mut input, mut state, mut limits) = (None, None, None);
@@ -94,23 +138,15 @@ pub(super) fn command(args: &[String], access: &[String]) -> Result<()> {
     {
         return Err(USAGE.into());
     }
-    if let Some(p) = state {
-        // Never replace an input, even through a different spelling or symlink.
-        if Path::new(p).try_exists().map_err(|e| e.to_string())? {
-            let target = fs::canonicalize(p).map_err(|e| e.to_string())?;
-            if args
-                .iter()
-                .chain(access)
-                .filter_map(|s| fs::canonicalize(s).ok())
-                .filter(|s| *s == target)
-                .count()
-                != 1
-            {
-                return Err("state file conflicts with composition inputs".into());
-            }
-        }
+    files::protect(args, access, state, None)?;
+    if isolated && bindings.len() > 4 {
+        return Err("expected one to four worker members".into());
     }
-    let mut bytes_left = budget.archive_bytes;
+    let mut bytes_left = if isolated {
+        budget.archive_bytes.min(16 << 20)
+    } else {
+        budget.archive_bytes
+    };
     let mut loaded = BTreeMap::new();
     for (id, (archive, policy)) in bindings {
         let policy: Policy = load(policy, 2 << 20)?;
@@ -139,36 +175,76 @@ pub(super) fn command(args: &[String], access: &[String]) -> Result<()> {
             )
         })
         .collect();
-    let checkpoint = match state {
-        Some(p) if Path::new(p).try_exists().map_err(|e| e.to_string())? => {
-            Some(load(p, SAVE_LIMIT)?)
-        }
-        _ => None,
-    };
-    let mut graph = if let Some(save) = checkpoint {
-        Composition::resume(plan, members, budget, save)?
-    } else {
-        Composition::link(plan, members, budget)?
-    };
-    let Some(input) = input else {
-        return print(
-            serde_json::json!({"description":graph.description(),"provenance":provenance}),
-        );
-    };
-    let Inputs(values) = load(input, 8 << 20)?;
-    let receipt = graph.invoke_validated(&values, |_| {
-        // Do not publish against stale authorization if the catalog changed
-        // during compilation or evaluation. A fresh command can relink it.
+    let checkpoint = files::resume(state, isolated)?;
+    let recheck = || {
         if verify()? != provenance {
-            return Err("catalog changed while composing, relink required".into());
+            return Err("catalog changed while composing, relink required".to_string());
         }
         Ok(())
-    })?;
-    if let Some(p) = state {
-        write_bounded(p, &graph.checkpoint(), SAVE_LIMIT as u64)?;
+    };
+    enum Graph {
+        Local(Box<Composition>),
+        Child(Box<process::Worker>),
     }
-    print(
-        serde_json::json!({"plan_sha256":graph.description().plan_sha256,
+    let (mut graph, plan_sha256, profile) = if isolated {
+        let mut worker = runner::restricted(runner::MEMORY)?;
+        let info = worker.compose(&plan, members, budget, checkpoint.as_deref())?;
+        let description = &info["description"];
+        let profile = worker.isolation();
+        if input.is_none() {
+            recheck()?;
+            return runner::reply(
+                serde_json::json!({"description":description,"provenance":provenance}),
+                profile,
+            );
+        }
+        let sha = fingerprint(description, "plan_sha256")?.to_owned();
+        (Graph::Child(Box::new(worker)), sha, profile)
+    } else {
+        let local = if let Some(bytes) = &checkpoint {
+            let save = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+            Composition::resume(plan, members, budget, save)?
+        } else {
+            Composition::link(plan, members, budget)?
+        };
+        if input.is_none() {
+            recheck()?;
+            return print(
+                serde_json::json!({"description":local.description(),"provenance":provenance}),
+            );
+        }
+        let sha = local.description().plan_sha256.clone();
+        (Graph::Local(Box::new(local)), sha, None)
+    };
+    drop(checkpoint);
+    let Inputs(values) = load(input.ok_or(USAGE)?, 8 << 20)?;
+    let receipt = match &mut graph {
+        Graph::Local(g) => g.invoke_validated(&values, |_| recheck())?,
+        Graph::Child(w) => {
+            let review = w.step(&values)?;
+            recheck()?;
+            review.accept()?
+        }
+    };
+    if let Some(p) = state {
+        let saved = match &mut graph {
+            Graph::Local(g) => g.checkpoint(),
+            Graph::Child(w) => {
+                let saved: composition::Checkpoint =
+                    serde_json::from_slice(&w.save()?).map_err(|e| e.to_string())?;
+                if saved.format != 1 || saved.plan_sha256 != plan_sha256 {
+                    return Err("worker returned an incompatible composition checkpoint".into());
+                }
+                saved
+            }
+        };
+        let pending = Staged::new(p, &saved, files::save_limit(isolated))?;
+        recheck()?;
+        pending.publish()?;
+    }
+    runner::reply(
+        serde_json::json!({"plan_sha256":plan_sha256,
                              "receipt":receipt,"provenance":provenance}),
+        profile,
     )
 }

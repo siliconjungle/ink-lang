@@ -14,6 +14,12 @@ require different trust assumptions and are outside this path.
 
 ## Try it
 
+To publish two packages, admit them through a signed mirror and withdraw
+one author, run the [two-author example](../examples/composition/README.md).
+For a restricted process add `--isolated` to both `sandbox plan` and
+`sandbox compose`. The [worker limits](desktop-sandbox.md#require-a-worker-from-the-cli)
+apply to interface previews, link-only requests and complete steps.
+
 Build the [restricted host](sandbox.md) and put the built CLI on PATH. Run
 from a distribution checkout. Use a fresh directory for this local example.
 

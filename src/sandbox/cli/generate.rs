@@ -22,11 +22,10 @@ struct Options<'a> {
     save: Option<&'a str>,
 }
 impl<'a> Options<'a> {
-    fn parse(args: &'a [String]) -> Result<Self> {
+    fn parse(args: &'a [String], isolated: bool) -> Result<Self> {
         let (path, mut flags) = args.split_first().ok_or(HELP)?;
         let plan: Plan = load(path, 2 << 20)?;
         let (mut budget, mut workers, mut resume, mut save) = (None, None, None, None);
-        let mut isolated = false;
         let mut bindings = BTreeMap::new();
         while !flags.is_empty() {
             match flags {
@@ -41,10 +40,6 @@ impl<'a> Options<'a> {
                     {
                         return Err("duplicate or excessive generator bindings".into());
                     }
-                    flags = rest;
-                }
-                [op, rest @ ..] if op == "--isolated" && !isolated => {
-                    isolated = true;
                     flags = rest;
                 }
                 [op, file, sha, rest @ ..] if op == "--resume" && resume.is_none() => {
@@ -149,8 +144,8 @@ impl<'a> Options<'a> {
     }
 }
 
-pub(super) fn command(args: &[String], access: &[String]) -> Result<()> {
-    let options = Options::parse(args)?;
+pub(super) fn command(args: &[String], access: &[String], isolated: bool) -> Result<()> {
+    let options = Options::parse(args, isolated)?;
     let packages = options.load_packages()?;
     let verify = || {
         crate::package_registry::gate_batch(

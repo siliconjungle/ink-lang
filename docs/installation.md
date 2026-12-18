@@ -144,6 +144,14 @@ GIT_NO_LAZY_FETCH=1 python3 tools/install.py --profile compiler \
 build/compiler/bin/ink sandbox status
 ~~~
 
+On a host with [native isolation](desktop-sandbox.md), you can now exercise
+[local publication, cold restore and revocation](../examples/composition/README.md)
+without downloading a proof database.
+
+~~~sh
+python3 -B examples/composition/publish.py --ink build/compiler/bin/ink
+~~~
+
 On an Apple Silicon machine the filtered checkout occupied about 156 MiB
 including Git metadata, before Cargo dependencies and build outputs. A full
 developer checkout on the same machine used about 7 GiB. With lazy Git fetches

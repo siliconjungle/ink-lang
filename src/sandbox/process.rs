@@ -23,6 +23,9 @@ pub use channel::ProcessLimits;
 pub use heap::{HeapUsage, WorkerHeap};
 pub use pool::{Quota, WorkerPool};
 
+/// The optional checkpoint occupies the third bounded IPC slot.
+pub(crate) const SAVE_LIMIT: usize = bridge::CAP[2];
+
 /// Bind a worker to a single trust mode for its lifetime.
 pub enum Mode<'a> {
     Local,

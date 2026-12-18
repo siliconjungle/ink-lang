@@ -12,14 +12,18 @@ same compiler guest, policy checks and signed catalog verifier.
 Desktop hosts can use a [restricted pool](desktop-sandbox.md#restricted-worker-pool)
 to require OS restrictions, cap workers, memory reservations, elapsed time,
 exchanges and traffic per user and across users, and recover after child failure.
+For desktop CLI use, [request OS isolation](desktop-sandbox.md#require-a-worker-from-the-cli)
+with `--isolated` on inspect, run, replay, bench, plan, compose and generate.
+No switch grants a package any extra rights.
 Use [package composition](composition.md) for a typed plan involving
 multiple independently authorized sandboxes and one host decision.
 
 For [signed releases](package-registry.md), append
 `--source SOURCE --trust TRUST.json --cache CACHE` to inspect, compose, run,
 replay or bench. The host verifies the same immutable input bytes before starting the
-guest. Explicit `--offline` can replace the source while the cached catalog
-is fresh. A valid signature cannot increase the permissions in a host policy.
+guest and again before returning results. A change of catalog requires a
+fresh invocation. Explicit `--offline` can replace the source while the
+cached catalog is fresh. A valid signature cannot increase the permissions in a host policy.
 
 ## Build and try it
 
@@ -143,7 +147,14 @@ still needs validation on a suitable host.
   an idempotency key and acknowledge only after successful delivery. Retain
   acknowledgements durably. External side effects already performed cannot
   be rolled back. The CLI publishes its state file at the end of a successful
-  batch. A recording and a save are two separate files.
+  batch. Give the CLI exclusive use of a directory under host control.
+  Saves and recordings need separate regular files. A missing save starts
+  a new session. An empty or malformed save is an error. Both files are
+  staged before publication. A failed call, failed replay or revocation
+  leaves both previous files intact. Each replacement is atomic on its
+  own. A crash or disk error between renames can leave just the newer
+  recording. Use the embedding API with a storage transaction for atomic
+  publication across multiple records.
 * Recordings bind the guest, canonical archive, policy, initial state, input,
   results, events and post-call save hashes. Replay fails at the first differing
   observation. Meter readings are diagnostics. They do not determine equality.

@@ -915,13 +915,13 @@ fn run() -> LangResult<()> {
 
     if cmd == "help" || cmd == "--help" {
         println!("{}",verified_language::development::HELP);
-        println!("ink sandbox status | inspect ARCHIVE | run ARCHIVE POLICY CALLS [--state SAVE] [--record TRACE] | replay ARCHIVE POLICY TRACE | bench ARCHIVE POLICY CALLS");
+        println!("ink sandbox status | inspect ARCHIVE [--isolated] | run ARCHIVE POLICY CALLS [--isolated] [--state SAVE] [--record TRACE] | replay ARCHIVE POLICY TRACE [--isolated] | bench ARCHIVE POLICY CALLS [--isolated] [--repeat N]");
         println!("ink sandbox worker --stdio   (private binary protocol for trusted hosts)");
         println!("ink sandbox export-guest -o FILE.wasm   (for trusted release builders)");
         println!("ink sandbox doctor [--memory-mib N]   (check native worker isolation)");
         println!("ink sandbox generate PLAN --bind LAYER ARCHIVE POLICY ... [--workers N] [--isolated] [--budget CELLS] [--resume FILE SHA256] [--save NEW_FILE] [--trust FILE --cache DIR (--source URL_OR_DIR | --offline)]");
-        println!("ink sandbox compose PLAN --bind ID ARCHIVE POLICY ... [--budget LIMITS] [--input JSON [--state SAVE]] [--trust FILE --cache DIR (--source URL_OR_DIR | --offline)]");
-        println!("ink sandbox plan PLAN --api ID FILE.inki ... [--dependency FILE.inki ...] [--pin NEW_PLAN]");
+        println!("ink sandbox compose PLAN --bind ID ARCHIVE POLICY ... [--isolated] [--budget LIMITS] [--input JSON [--state SAVE]] [--trust FILE --cache DIR (--source URL_OR_DIR | --offline)]");
+        println!("ink sandbox plan PLAN --api ID FILE.inki ... [--isolated] [--dependency FILE.inki ...] [--pin NEW_PLAN]");
         println!("ink registry help  (signed catalogs, publishing, revocation, verification and mirroring)");
         println!("ink package lock|check|api|pack|publish DIR [--registry DIR] [-o FILE]\nink package compare OLD.inki NEW.inki\nink module-limits");
         println!("ink compile SOURCE --optimise KNOWLEDGE_DIRECTORY [--snapshot SNAPSHOT.json] --target rust|javascript|rust-wasm|wgpu|webgpu -o OUTPUT\nink compile SOURCE --plan PACKET.json --target TARGET -o OUTPUT\nink build SOURCE --plan PACKET.json --target rust -o DIRECTORY\nink check-plan SOURCE PACKET.json [--core]\nink --version\nink doctor [--python PATH]\nink explain SOURCE [--core] [--selection PACKAGE.json | --optimise SNAPSHOT.json]\nink modules SOURCE");

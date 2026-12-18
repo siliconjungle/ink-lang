@@ -7,6 +7,58 @@ catalog code as the [web worker](web-sandbox.md). Keep one worker alive
 across calls. A stopped child cannot publish another proposal. Its last
 durable checkpoint belongs to the embedding application.
 
+## Require a worker from the CLI
+
+Append `--isolated` to `ink sandbox inspect`, `run`, `replay`, `bench`,
+`plan` or `compose`. Each command starts one restricted child with the
+same profile as `ink sandbox doctor`. All calls in the command share that
+child. The [generation command](generation.md#generate-a-region-from-the-command-line)
+also accepts `--isolated` and manages its own pool. An unsupported platform,
+failed launch, timeout or over-budget request fails the command. The
+direct path used when the option is absent runs the metered Wasm guest in
+the CLI process for source operations.
+
+For a local, trusted authoring fixture run the following from a checkout.
+
+~~~sh
+ink sandbox doctor
+ink package pack examples/packages/counter -o counter.inkpkg
+ink sandbox inspect counter.inkpkg --isolated
+ink sandbox run counter.inkpkg examples/packages/counter/host-policy.json \
+  examples/packages/counter/calls.json --state counter.save \
+  --record counter.trace --isolated
+ink sandbox replay counter.inkpkg examples/packages/counter/host-policy.json \
+  counter.trace --isolated
+~~~
+
+For these six commands the JSON field `isolation` identifies the actual
+worker profile. [Generation](generation.md) uses a pool across layers and
+reports the boolean `isolated`. All seven commands reserve `--isolated` before
+parsing file names. Use `./--isolated` to name a file literally.
+In `bench`, `startup_us` includes launch and admission.
+Each call time includes the proposal and acceptance exchanges. Checkpoint
+serialization at the end is outside those times.
+
+The trusted parent opens the requested files and checks any signed catalog
+against the exact in-memory archives, including their package metadata.
+It passes bytes over private pipes. For `plan`, the child parses the public
+interface files. For executable inputs, compilation and evaluation stay
+in the child. No registry token or storage path is passed as a worker
+capability. With catalog options, authorization is checked again before
+publication. A changed or unavailable catalog can therefore fail a command
+after it has finished computing. Use `--offline` with an unexpired verified
+cache to perform both checks locally. See the
+[two-author example](../examples/composition/README.md) for the full cycle.
+
+The worker has a 512 MiB reservation. Its protocol accepts commands up to
+6 MiB, archive payloads up to 16 MiB and checkpoint inputs up to 24 MiB.
+An interface preview is limited to 8 MiB across all interfaces. One package
+can request at most 96 MiB of guest linear memory and 4 MiB each of state,
+pending events and results. A composition allows up to four stages with
+128 MiB combined linear memory, 16 MiB of transfers, 4 MiB of combined state
+and 4 MiB of combined pending events. Lower host and policy limits apply.
+A direct session can be too large to reopen in a restricted worker.
+
 ## Restricted worker pool
 
 For untrusted desktop content, launch through `WorkerPool::spawn`. First run

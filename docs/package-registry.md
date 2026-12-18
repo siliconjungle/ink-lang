@@ -20,6 +20,9 @@ Run from a distribution checkout with a built `ink` on the path. Use a fresh
 working directory for the keys and cache. Only the two public files in the
 example's mirror need to be served. Never expose the key or cache directories.
 The example generates disposable keys solely to demonstrate both roles.
+Its recipient requires a [restricted desktop worker](desktop-sandbox.md#require-a-worker-from-the-cli).
+For an end-to-end script that also links packages and restores a save, try
+[two authors, one save](../examples/composition/README.md).
 
 ```sh
 work=$(mktemp -d)
@@ -39,11 +42,12 @@ ink registry publish "$work/origin" "$work/counter.inkpkg" --signature "$work/re
 ink registry mirror "$work/mirror" --source "$work/origin" --trust "$work/trust.json" --cache "$work/operator-cache"
 
 # Recipient with a separately provisioned trust.json
+ink sandbox doctor
 ink registry list counter --source "$work/mirror" --trust "$work/trust.json" --cache "$work/cache"
 ink registry fetch sample.counter '=1.0.0' -o "$work/download.inkpkg" --source "$work/mirror" --trust "$work/trust.json" --cache "$work/cache"
-ink sandbox inspect "$work/download.inkpkg" --source "$work/mirror" --trust "$work/trust.json" --cache "$work/cache"
+ink sandbox inspect "$work/download.inkpkg" --isolated --source "$work/mirror" --trust "$work/trust.json" --cache "$work/cache"
 ink sandbox run "$work/download.inkpkg" examples/packages/counter/host-policy.json examples/packages/counter/calls.json \
-  --state "$work/state" --source "$work/mirror" --trust "$work/trust.json" --cache "$work/cache"
+  --state "$work/state" --isolated --source "$work/mirror" --trust "$work/trust.json" --cache "$work/cache"
 
 # Explicit, time-limited offline use
 ink registry verify "$work/download.inkpkg" --trust "$work/trust.json" --cache "$work/cache" --offline
@@ -55,6 +59,15 @@ is also accepted. For example, serve just the mirror directory with
 `python3 -m http.server 8877 --bind 127.0.0.1 --directory "$work/mirror"` and
 set `--source http://127.0.0.1:8877`. Use the same cache across mirrors to
 keep rollback protection. The CLI never silently retries in offline mode.
+
+The host verifies the signed input at admission and again before publishing
+a sandbox command's result. A withdrawal, expiration or change of catalog
+during the command cancels publication. The same applies if a required
+refresh fails. Keep the host's trust and cache directory separate from saves
+and recordings. The [loopback check](../tools/check_package_registry.py)
+can serve a signed revocation between the two reads. Run
+`python3 tools/check_package_registry.py PATH_TO_INK --isolated` with Node
+and a bundled build that includes HTTP support to exercise both modes.
 
 `fetch` selects the highest eligible version matching a semver range. Pin
 `--sha256` for reproducible downloads. A revoked exact pin fails. The
@@ -82,7 +95,7 @@ edits to extracted files.
 ink registry revoke "$work/origin" publisher "$author" --root "$work/operator.key"
 ink registry mirror "$work/mirror" --source "$work/origin" --trust "$work/trust.json" --cache "$work/operator-cache"
 # Expected to fail before sandbox initialization
-ink sandbox inspect "$work/download.inkpkg" --source "$work/mirror" --trust "$work/trust.json" --cache "$work/cache"
+ink sandbox inspect "$work/download.inkpkg" --isolated --source "$work/mirror" --trust "$work/trust.json" --cache "$work/cache"
 ```
 
 To withdraw one release, use `revoke DIR archive SHA256 --root KEY` with the

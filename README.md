@@ -155,7 +155,9 @@ Ink functions to migrate them before accepting the save. In the
 records, compare schema versions and revoke a publisher during review.
 [Package composition](docs/composition.md) checks the types and grants for
 an entire plan, keeps each package in its own sandbox and commits the
-proposed state and events together.
+proposed state and events together. Try [two authors, one save](examples/composition/README.md)
+to publish two signed extensions, run them with `--isolated`, then revoke
+one author and check the saved result.
 [Generation](docs/generation.md#generate-a-region-from-the-command-line)
 runs signed algorithms over bounded regions. Use `ink sandbox generate`
 to combine authored inputs, named streams and constraint search, then

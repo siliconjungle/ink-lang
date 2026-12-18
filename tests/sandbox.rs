@@ -10,6 +10,9 @@ use verified_language::{
 #[path = "../sandbox/release_guest.rs"]
 mod release_build;
 
+#[path = "support/cli_isolation.rs"]
+mod cli_isolation;
+
 fn archive() -> Vec<u8> {
     serde_json::to_vec(&packages::open(Path::new("examples/packages/counter"), None).unwrap())
         .unwrap()

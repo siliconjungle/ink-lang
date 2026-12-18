@@ -4,6 +4,7 @@
 
 ## Start here
 
+- [Publish and run two isolated extensions](../examples/composition/README.md).
 - [Signed package catalogs, mirrors and revocation](package-registry.md).
 - [Trusted applications](applications.md), [device validation and deployment](application-targets.md).
 - [Development tools, language server and source maps](development-tools.md).

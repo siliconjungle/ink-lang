@@ -3,6 +3,7 @@
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import platform
 from pathlib import Path
 import re
 from subprocess import run
@@ -45,7 +46,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.finish_request(200, b"unsigned")
         if self.headers.get("Authorization"):
             return self.finish_request(403)
-        data = self.server.objects.get(self.path)
+        # Serve a real signed transition exactly between admission and commit.
+        # Keep the new head active for the host's final authorization check.
+        if self.path == HEAD and self.server.admit_once is not None:
+            data, self.server.admit_once = self.server.admit_once, None
+        else:
+            data = self.server.objects.get(self.path)
         if data is None:
             return self.finish_request(404)
         return self.finish_request(200, data, {"ETag": tag(data)})
@@ -104,7 +110,7 @@ def exercise(ink, base, server):
         output = run([ink, *map(str, args)], cwd=ROOT, capture_output=True, timeout=90)
         if reject is not None:
             assert output.returncode and reject in output.stderr.decode(), (args[:2], output.stderr[:240])
-            return
+            return output.stdout
         assert output.returncode == 0, (args[:2], output.stderr[:240])
         return output.stdout.decode().strip() if raw else json.loads(output.stdout)
 
@@ -178,8 +184,33 @@ def exercise(ink, base, server):
     call("registry", "vendor", "sample.readings", "^1", *remote, "-o", base / "invalid", reject="data pack")
     if call("sandbox", "status")["available"]:
         call("sandbox", "inspect", received, *remote, reject="data pack")
+    before_revoke = server.objects[HEAD]
     call("registry", "revoke", registry, "publisher", publisher, *root)
     assert call("registry", "mirror", mirror, *access)["active_objects"] == 0
+    checked = []
+    if call("sandbox", "status")["available"]:
+        # Both modes must recheck the same immutable source bytes before
+        # exposing any outputs. An unrestricted runner cannot satisfy --isolated.
+        modes = [()]
+        supported_linux = sys.platform.startswith("linux") and platform.machine() in ("x86_64", "aarch64")
+        if supported_linux or "--isolated" in sys.argv[2:]:
+            modes.append(("--isolated",))
+        for index, mode in enumerate(modes):
+            record, state = base / "old.trace", base / "old.save"
+            args = ("sandbox", "run", copy, ENTRY / "host-policy.json", ENTRY / "calls.json",
+                    "--state", state, "--record", record, *mode)
+            call(*args)
+            before = record.read_bytes(), state.read_bytes()
+            reader = ("--source", mirror, "--trust", trust, "--cache", base / f"late-{index}")
+            server.admit_once = before_revoke
+            count = len(server.ops)
+            leaked = call(*args, *reader, reject="revoked publisher")
+            assert not leaked and not list(base.glob(".ink-*.tmp"))
+            assert server.ops[count:] == [("GET", HEAD), ("GET", HEAD)]
+            assert before == (record.read_bytes(), state.read_bytes())
+            # The denial must also survive a second invocation without network.
+            call("registry", "verify", copy, *reader[2:], "--offline", reject="revoked publisher")
+            checked.append("isolated" if mode else "local")
     call(*read, *remote, reject="revoked")
     call(*read, *policy, "--offline", reject="revoked")
     call("registry", "verify", copy, *remote, reject="revoked")
@@ -201,14 +232,15 @@ def exercise(ink, base, server):
     call("registry", "verify", copy, "--trust", new, "--cache", base / "reader-cache",
          "--offline", reject="revoked")
     print(json.dumps(dict(independent_verification="Node Ed25519", requests=len(server.ops),
-                         content=digest, data=meta["sha256"], published_objects=3, revocation=True, rollback=True, rotation=True)))
+                         content=digest, data=meta["sha256"], published_objects=3, revocation=True, late_revocation=checked,
+                         rollback=True, rotation=True)))
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        raise SystemExit("usage: python3 tools/check_package_registry.py INK_BINARY")
+    if len(sys.argv) < 2 or sys.argv[2:] not in ([], ["--isolated"]):
+        raise SystemExit("usage: python3 tools/check_package_registry.py INK_BINARY [--isolated]")
     with TemporaryDirectory(prefix="ink-http-") as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Handler) as host:
-        host.objects, host.ops, host.conflict = {}, [], False
+        host.objects, host.ops, host.conflict, host.admit_once = {}, [], False, None
         thread = Thread(target=host.serve_forever, daemon=True)
         thread.start()
         try:

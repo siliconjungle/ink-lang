@@ -255,6 +255,28 @@ fn a_moving_window_releases_evictions_only_with_the_complete_new_patch() {
 }
 
 #[test]
+fn generation_never_consumes_the_isolation_request_as_a_path() {
+    let h = Host::new();
+    let plan = fs::canonicalize(START).unwrap();
+    let name = h.file("--isolated");
+    for args in [
+        &["--save", "--isolated"][..],
+        &["--isolated", "--save", "--isolated"][..],
+    ] {
+        let output = h
+            .command(plan.to_str().unwrap())
+            .current_dir(&h.0)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success() && output.stdout.is_empty());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("--isolated"), "{error}");
+        assert!(!std::path::Path::new(&name).exists());
+    }
+}
+
+#[test]
 fn invalid_requests_and_failed_calls_never_release_a_partial_patch_or_overwrite() {
     let h = Host::new();
     for args in [
