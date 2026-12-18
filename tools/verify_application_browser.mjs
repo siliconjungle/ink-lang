@@ -2,6 +2,7 @@
 // trusted local application bundles over a loopback-only HTTP server.
 import assert from 'node:assert/strict';
 import {platformChecks} from './application_platform_checks.mjs';
+import {estuary,estuaryHashes,finalDigest} from './estuary_reference.mjs';
 import {createServer} from 'node:http';
 import {readFile} from 'node:fs/promises';
 import {resolve,join} from 'node:path';
@@ -9,11 +10,12 @@ import {createRequire} from 'node:module';
 const {chromium,firefox,webkit}=createRequire(new URL('../bench/gpu/package.json',import.meta.url))('playwright-core');
 const args=process.argv.slice(2);
 const engine=process.env.INK_APP_BROWSER??'chromium';
+const headless=process.env.INK_APP_HEADED!=='1';
 const engines={chromium,firefox,webkit};
 const apis=process.env.INK_APP_API?[process.env.INK_APP_API]:['webgpu','webgl2'];
 if(!Object.hasOwn(engines,engine)||!apis.every(name=>['webgpu','webgl2'].includes(name)))throw Error('Invalid test browser or API');
 const roots=args.map(p=>resolve(p,'web'));
-if(!roots.length)throw Error('usage: node tools/verify_application_browser.mjs SWATCH_OR_FIELD_BUNDLE ...');
+if(!roots.length)throw Error('usage: node tools/verify_application_browser.mjs APPLICATION_BUNDLE ...');
 const frames=Number(process.env.INK_APP_FRAMES??240);
 if(!Number.isInteger(frames)||frames<10||frames>20000)throw Error('Invalid INK_APP_FRAMES');
 const trace=JSON.parse(await readFile(new URL('../examples/graphics/input.json',import.meta.url)));
@@ -33,8 +35,9 @@ const base='http://127.0.0.1:'+server.address().port;
 let browser;
 try {
   browser=await engines[engine].launch(engine==='chromium'?{executablePath:process.env.INK_CHROME??(process.platform==='darwin'?'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome':undefined),
-    headless:true,chromiumSandbox:true,args:['--enable-gpu',...(process.platform==='darwin'?['--use-angle=metal']:[])]}:{headless:true});
+    headless,chromiumSandbox:true,args:['--enable-gpu',...(process.platform==='darwin'?['--use-angle=metal']:[])]}:{headless});
   const checkpoints=new Map(),histories=new Map();
+  let coastHashes;
   for(const [index,path] of roots.entries()) for(const api of apis){
     const page=await browser.newPage();
     const errors=[];
@@ -42,18 +45,29 @@ try {
     page.on('console',m=>{if(m.type()==='error')errors.push(m.text().slice(0,512));});
     await page.goto(base+'/'+index+'/test');
     const effects=await page.evaluate(platformChecks);
-    const report=await page.evaluate(async({api,trace,frames})=>{
+    const info=JSON.parse(await readFile(join(path,'..','app.json'),'utf8'));
+    const golden=info.id===estuary?(coastHashes??=estuaryHashes()):null;
+    const report=await page.evaluate(async({api,trace,frames,golden})=>{
       const {createApplication}=await import('./application.mjs');
-      const {digest}=await import('./assets.mjs');
+      const {digest,AssetStore}=await import('./assets.mjs');
+      const {AudioHost,BrowserStorage}=await import('./platform.mjs');
       const {default:manifest}=await import('./manifest.mjs');
       const canvas=document.querySelector('canvas');
       const faults=[],events=[];
-      const app=await createApplication(canvas,{api,live:false,onEvent:e=>events.push(e.channel),onFault:e=>faults.push(e)});
+      // Actual browser decoders and storage. Never play a sound during QA.
+      function hosts(){
+        const assets=new AssetStore(),storage=new BrowserStorage();
+        const context=new OfflineAudioContext(2,4800,24000);
+        const audio=new AudioHost(assets,()=>{},context);
+        return {assets,storage,context,audio};
+      }
+      const initial=hosts();
+      const app=await createApplication(canvas,{...initial,api,live:false,onEvent:e=>events.push(e.channel),onFault:e=>faults.push(e)});
       const device=app.device,actual=[],visible=[];
       let hardware;
       if(api==='webgpu'){
-        const info=(await navigator.gpu.requestAdapter()).info;
-        hardware={vendor:info.vendor,architecture:info.architecture,fallback:info.isFallbackAdapter};
+        const info=device.hardware.adapterInfo;
+        hardware=info?{vendor:info.vendor,architecture:info.architecture,fallback:info.isFallbackAdapter}:{fallback:null};
       }else{
         const gl=device.hardware;
         const ext=gl.getExtension('WEBGL_debug_renderer_info');
@@ -80,10 +94,19 @@ try {
                 data[i+2] !== ((word>>>16)&255) || data[i+3]!==255)
                 throw Error('Independent field pixel differs at '+x+','+y+' seed '+seed+' actual '+data.slice(i,i+4)+' expected '+word);
           }
+        } else if(golden){
+          if(await digest(data)!==golden[Math.min(actual.length,3)])throw Error('Estuary image differs at frame '+actual.length);
         } else if(data.some((x,i)=>x!==data[i%4]))throw Error('Unexpected swatch pixel');
         actual.push([...data.slice(0,4)]);visible.push(await digest(rendered));
       }
       for(const input of trace.slice(0,4)){await app.step(input);await verify();}
+      if(golden){
+        const rendered=await initial.context.startRendering();
+        const pcm=rendered.getChannelData(0);
+        if(!pcm.some(x=>Math.abs(x)>0.01)||pcm.slice(-300).some(x=>x!==0))throw Error('Estuary chime mismatch');
+        const {bytes,recovered}=await initial.storage.load('season');
+        if(recovered||bytes.length!==1||bytes[0]!==1)throw Error('Estuary save mismatch');
+      }
       const before=await digest(await app.checkpoint());
       const old=device.hardware;
       let restored;
@@ -107,7 +130,7 @@ try {
       const snapshot=await digest(await app.checkpoint());
       await app.close();
       const other=document.createElement('canvas');document.body.append(other);
-      const test=await createApplication(other,{api,live:false,onFault:e=>faults.push(e)});
+      const test=await createApplication(other,{...hosts(),api,live:false,onFault:e=>faults.push(e)});
       const packet=i=>({...trace[1+i%3],sequence:i});
       for(let i=0;i<32;i++)await test.step(packet(i));
       await test.device.flush();
@@ -124,11 +147,19 @@ try {
       const end=await digest(await test.checkpoint());
       await test.close();
       costs.sort((a,b)=>a-b);
-      return {fixture:manifest.id,api,cpu:manifest.web_cpu,transfer:manifest.web_transfer,hardware,events,faults,actual,visible,snapshot,benchmark:{
-        frames,elapsed_ms,throughput_ms:elapsed_ms/frames,p50_ms:costs[Math.floor(.5*frames)],p95_ms:costs[Math.floor(.95*frames)],final_state:end}};
-    },{api,trace,frames});
+      return {fixture:manifest.id,core:manifest.core_sha256,shader:manifest.shader_sha256,api,cpu:manifest.web_cpu,transfer:manifest.web_transfer,hardware,events,faults,actual,visible,snapshot,benchmark:{
+        frames,elapsed_ms,throughput_ms:elapsed_ms/frames,p50_ms:costs[Math.floor(.5*frames)],p95_ms:costs[Math.floor(.95*frames)],
+        p99_ms:costs[Math.floor(.99*frames)],max_ms:costs.at(-1),final_state:end}};
+    },{api,trace,frames,golden});
+    assert.equal(report.fixture,info.id);
+    assert.equal(report.core,info.core_sha256);
+    assert.equal(report.shader,info.shader_sha256);
     assert.deepEqual(report.faults,[]);
-    if(report.fixture==='org.ink.field')assert.deepEqual(report.events,Array(4).fill('advanced'));
+    if(golden){
+      assert.deepEqual(report.events,Array(4).fill('weather'));
+      assert.deepEqual(report.visible,[...golden,golden[3]]);
+      assert.equal(report.snapshot,finalDigest);
+    }else if(report.fixture==='org.ink.field')assert.deepEqual(report.events,Array(4).fill('advanced'));
     else {
     assert.equal(report.fixture,'org.ink.swatch');
     assert.deepEqual(report.events,['changed','changed','changed']);

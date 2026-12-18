@@ -30,12 +30,23 @@ python3 tools/check_application_budget.py build/f-words --max-p95-ms 8 --max-mea
 
 The replay checks all upload words, events, quit order, snapshots, failed
 delivery and retry. It calculates independent expected pixels for the two
-fixtures and compares each native readback. The browser harness checks
+original fixtures and compares each native readback. Estuary has a separate
+[reference model](../tools/estuary_reference.mjs) for the terrain, water,
+commands and all RGBA pixels. The browser harness checks
 visible canvas pixels, repeats across forced loss, exercises keyboard input,
 synthetic controller events, decoded offline audio, streamed asset corruption
 and IndexedDB recovery. Select a single API via `INK_APP_API=webgl2` or
 `INK_APP_API=webgpu`. For Playwright Firefox or WebKit set `INK_APP_BROWSER` to
 `firefox` or `webkit`. A requested API without an adapter fails the run.
+
+Set `INK_APP_HEADED=1` on a host where WebGPU requires a window compositor.
+Use separate browser profiles and trusted local bundles. When combining
+browser engines, concatenate the JSONL files **by round** and supply one
+`--browser` argument per combined round. The budget tool verifies model,
+shader, fixture identity, final snapshots, timings and sample counts. It
+reports p99 and maximum step time in addition to p50, p95 and elapsed time
+per frame. Add `--max-p99-ms` for a tail-latency gate. `--require-hardware`
+and `--backend Metal|Vulkan|Dx12` restrict the native measurements.
 
 ## Bounded measurements
 
@@ -73,28 +84,128 @@ changed from 0.605 to 0.032 ms. For the four-word Swatch it changed from
 experiments produced matching hashes. The transfer format remains explicit.
 These measurements grant no optimization or placement authority.
 
+## Estuary
+
+The scene is [ordinary Ink](../examples/graphics/estuary.ink). It updates
+4,096 persistent cells from the preceding grid, mixes authored and seeded
+regions and renders two 1024×1024 passes. A changing input drives the season,
+occasional audio and a saved value. The browser check verifies an actual
+offline PCM render and a read from IndexedDB. The native model benchmark
+generates those commands but does not open audio or change a user's save.
+
+```sh
+for mode in baseline borrowed
+do
+  set --
+  if [ "$mode" = borrowed ]; then set -- --rust-borrow cell.old; fi
+  ink build-app examples/graphics/estuary.ink configuration step --frame frame \
+    --target all --web-cpu wasm32 --web-transfer words "$@" -o "build/$mode"
+done
+INK_APP_FRAMES=600 INK_APP_ROUNDS=7 node tools/bench_application_transfers.mjs \
+  build/baseline build/borrowed --borrow
+node tools/compare_application_replays.mjs build/baseline build/borrowed
+```
+
+Seven alternating pairs of fresh processes used 32 warm-up and 600 timed
+steps. The two Wasm builds matched the digest of all measured responses and
+the checkpoint. Both native models matched the same checkpoint. Use the
+independent replay to check the short history of individual commands and
+delivery after rejection.
+
+| Model only, Apple M4 Pro | Baseline median ms | Borrowed median ms | Baseline p95 ms | Borrowed p95 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Rust | 0.757 | 0.034 | 0.937 | 0.038 |
+| Rust-Wasm with words, Node 22.22.1 | 0.816 | 0.067 | 0.945 | 0.151 |
+
+A separate check measured 51 paths across Swatch, Field and Estuary. Each
+scene ran 17 paths, including the native model, native Metal and five
+browser/API combinations for each of JavaScript, Wasm JSON and Wasm words.
+Across 91,800 timed iterations, the slowest median throughput was 2.50 ms,
+the highest median p95 was 5 ms and the highest median p99 was 6 ms.
+All met the 8 ms mean and p95 gates. One Firefox WebGPU Swatch step took
+50 ms. The median of three trials cannot guarantee a hitch-free frame.
+
+| Estuary including drawing, Wasm words on web | Elapsed ms per frame | p95 step ms | p99 step ms |
+| --- | ---: | ---: | ---: |
+| Native Metal | 0.446 | 1.119 | 1.616 |
+| Chrome WebGPU | 0.236 | 0.4 | 0.7 |
+| Chrome WebGL2 | 0.236 | 0.3 | 0.8 |
+| Firefox WebGPU | 1.790 | 4 | 5 |
+| Firefox WebGL2 | 0.370 | 1 | 2 |
+| WebKit WebGL2 | 0.373 | 1 | 2 |
+
+The browser runtime allows at most two outstanding draws. On a slow
+completion it makes one empty submission after 2 ms and still awaits the
+original fence. This addresses a [polling delay observed in Firefox](https://bugzilla.mozilla.org/show_bug.cgi?id=2008103).
+A 120-frame Field diagnostic went from 54.9 to 2.075 ms per frame with the
+same snapshot. The timer stops on completion. Closing a renderer prevents
+late submissions. No extra draw, device reset or early retirement is allowed.
+
+## Native device checks
+
+Run these commands on a trusted native bundle. Replace `metal` with
+`vulkan` on Linux or `dx12` on Windows. The optional window check creates a
+hidden surface. Add `--offline` to require cached, locked dependencies.
+
+```sh
+python3 tools/verify_application_devices.py build/borrowed --backend metal \
+  --window --audio --report build/device.json
+python3 tools/verify_application_devices.py build/borrowed --backend metal \
+  --controller-ms 15000 --require-motion --report build/controller.json
+```
+
+The script enables the generated `application-proof` feature. Ordinary
+builds omit these checks. It requires the requested API and a driver-reported
+integrated or discrete adapter. `--allow-software` opts into software validation.
+The check destroys the device, waits for its loss callback, rejects use of
+the lost device, recreates it and verifies exact pixels and state before
+continuing. Its report records the model, binary, trace and readback hashes.
+A driver classification cannot attest to the physical device. A desktop
+window and a headless device can select different adapters.
+
+`--audio` opens only the output stream, renders two voices, counts callbacks,
+checks a single completion and replaces every sample with digital silence
+before submission. It injects the error signal and reopens a real output.
+On the measured 48 kHz stereo device both sessions mixed 49,152 frames in
+96 callbacks. The p95 intervals were 10.677 and 10.676 ms. The device's
+10.666 ms median scheduled delay is an estimate. Acoustic latency, physical
+hot unplug and audible quality require separate equipment.
+
+`--controller-ms` counts normalized samples, validates mapping and passes
+the events through a timed application. It simulates a focus change. With
+`--require-motion`, start at rest, move and release a stick, then press and
+release a button on the same device. No raw values or controller identifiers
+are included. The local run observed one mapped controller and 203 samples
+without movement. It has no claim to manual input validation.
+
 ## Coverage and remaining checks
 
-- Chrome passed both graphics APIs for the JavaScript and both Wasm bindings.
-  Playwright Firefox 157 and WebKit 27.2 passed the same WebGL2 fixtures.
-  Their isolated sessions returned no WebGPU adapter. Test those paths on
-  equipped devices before relying on them.
-- The native replay, real window surface, forced device recreation, PCM
-  mixer, controller mapping, storage fallback and upload lifetime ran on
-  macOS. Metal compiled both the WGSL path through wgpu and the emitted MSL
-  libraries. The Vulkan check used MoltenVK 1.4.2, which ultimately runs over
-  Metal. Explicit SPIR-V also passed spirv-val with Vulkan 1.1.
-- The native project type-checked for Windows MSVC x86-64 and Linux GNU
-  x86-64 with their Rust targets and Debian ALSA and udev metadata for Linux.
-  Microsoft's [DXC](https://github.com/microsoft/DirectXShaderCompiler/releases/tag/v1.10.2611)
-  compiled all five HLSL entries to DXIL at shader model 6.0. Real Windows
-  [D3D12](https://learn.microsoft.com/en-us/windows/win32/direct3d12/directx-12-getting-started),
-  Linux driver execution, device-specific gamepads, real speaker latency,
-  suspend, storefront packaging and certification remain hardware gates.
+- Chrome 159 and Playwright Firefox 157 with the window compositor passed
+  WebGPU and WebGL2. WebKit 27.2 passed WebGL2. Neither the isolated WebKit
+  session nor the system WebKit view exposed WebGPU on this Mac running
+  macOS 15.7.4. [WebKit's platform note](https://bugs.webkit.org/show_bug.cgi?id=299237#c3)
+  specifies macOS Tahoe or newer for Safari WebGPU.
+- All three samples matched independently computed pixels and each other's
+  per-fixture snapshots on Apple M4 Pro Metal, Vulkan via MoltenVK 1.4.2
+  and Linux Vulkan with Mesa llvmpipe on Ubuntu 24.04 AArch64. The Linux
+  run used a virtual X server and correctly failed the hardware-only gate.
+  Direct Linux GPU testing remains open. The Estuary recovery and redraw took
+  9.677 ms, 19.584 ms and 43.330 ms respectively in individual trials.
+- Windows x86-64 MSVC and Linux x86-64 GNU passed Rust target checks.
+  The three generated native projects also linked as Windows x64 PE files
+  through the [GNU cross target](https://doc.rust-lang.org/rustc/platform-support/windows-gnu.html).
+  Estuary linked both with and without the device checks. Real Windows
+  [D3D12](https://learn.microsoft.com/en-us/windows/win32/direct3d12/directx-12-getting-started)
+  execution, device restoration, suspend and packaging remain separate.
+- Explicit shader outputs passed Metal library compilation and SPIR-V
+  validation for Vulkan 1.1. Microsoft's [DXC](https://github.com/microsoft/DirectXShaderCompiler/releases/tag/v1.10.2611)
+  compiled all eight HLSL entries from the three examples to DXIL at shader
+  model 6.0. These are shader compilation checks. The real device still
+  needs to create each pipeline and repeat the readback and recovery tests.
 - Explicit `--target native` selects the current Cargo host. The desktop
-  adapter assumes a process, a window system, local storage and platform audio.
-  Windows and Linux checks here were cross-target `cargo check` runs, with no
-  claim of a linked executable on either platform.
+  adapter assumes a process, window system, local storage and platform audio.
+  The sample thresholds apply to these workloads. Establish product limits
+  using representative content and the intended hardware.
 
 ## Deployment profiles
 

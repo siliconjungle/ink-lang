@@ -15,9 +15,12 @@ It uses the existing record, payload enum, state, query, change, function, match
 and fold syntax. Importing this library does not add executable core primitives.
 
 The second fixture, `examples/graphics/field.ink`, generates 4,096 words of
-seeded data on each step. It then draws a 512×512 two-pass frame. Both fixtures
-emit typed events. The application host acknowledges delivery before applying
-the returned commands.
+seeded data on each step. It then draws a 512×512 two-pass frame.
+[Estuary](../examples/graphics/estuary.ink) combines an authored station and
+inlet, a seeded coastline, neighbour-dependent water, controller input, PCM
+audio and keyed storage. Click, press a key or press the first gamepad button
+to change the season. Each example emits typed events. The application host
+acknowledges delivery before applying the returned commands.
 
 ```ink
 import "std:application" as app;
@@ -52,6 +55,33 @@ and retains the same command order and checkpoint encoding. Choose
 When both are included, opening the page with `?api=webgl2` or `?api=webgpu`
 selects the corresponding path. Automatic mode requests WebGPU first and
 uses WebGL2 if no adapter is available. WebGPU requires a secure context.
+
+## Borrowing large helper inputs
+
+If a loop invokes a helper on the same input list, a value copy for every call
+can dominate a frame. A trusted build can request a shared read of an immutable
+helper parameter on the native Rust and Rust-Wasm paths.
+
+```sh
+ink build-app examples/graphics/estuary.ink configuration step --frame frame \
+  --target all --web-cpu wasm32 --web-transfer words --rust-borrow cell.old \
+  -o build/estuary
+```
+
+Use a comma-separated list of linked function and parameter names. The
+compiler checks each site using the existing physical plan checker. It rejects
+unknown, duplicate, scalar, recursive and locally owned parameters. A JS-only
+build rejects the flag. With both native Rust and JavaScript enabled the
+selection applies to Rust alone. The public calling convention, owned entry
+point and snapshot encoding stay the same. Calls with computed arguments or
+final owners can still materialize or move the value. The distribution records
+the requested names and exact checked physical plan in `app.json` under
+`rust_borrows`. Omit the flag for the normal owning implementation.
+
+In Estuary each of 4,096 cell updates reads five neighbouring levels from a
+single prior frame. Reusing a reference avoids requesting 4,096 copies of that
+16 KiB input. The [timing and device guide](application-targets.md#estuary)
+repeats the comparison on both targets. Measure each workload independently.
 
 ## Debugging generated code
 

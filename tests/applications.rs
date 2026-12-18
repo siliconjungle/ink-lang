@@ -8,6 +8,7 @@ use std::{
 };
 const SOURCE: &str = "examples/graphics/application.ink";
 const FIELD: &str = "examples/graphics/field.ink";
+const ESTUARY: &str = "examples/graphics/estuary.ink";
 struct Temp(PathBuf);
 impl Temp {
     fn new(label: &str) -> Self {
@@ -71,13 +72,15 @@ fn web(source: &str) -> [&str; 8] {
 #[test]
 fn commands_events_and_replay_match_the_independent_model() {
     let tmp = Temp::new("web");
-    for (source, name) in [(SOURCE, "swatch"), (FIELD, "field")] {
+    for (source, name) in [(SOURCE, "swatch"), (FIELD, "field"), (ESTUARY, "estuary")] {
         let out = tmp.0.join(name);
         success(&web(source), &out);
         let receipt = json(out.join("app.json"));
         assert_eq!(receipt["web_cpu"], "javascript");
         assert_eq!(receipt["web_transfer"], "json");
-        assert_eq!(receipt["timed"], source == SOURCE);
+        assert_eq!(receipt["timed"], source != FIELD);
+        assert!(receipt.get("rust_borrows").is_none());
+        assert!(out.join("web/queue.mjs").is_file());
         let digest = receipt["assets"][0]["sha256"].as_str().unwrap();
         assert!(out.join("web/assets").join(digest).is_file());
         assert_eq!(receipt["shader_sha256"].as_str().unwrap().len(), 64);
@@ -383,4 +386,89 @@ fn app_maps_are_explicit_and_kept_outside_web_distributions() {
                 .any(|n| n == "Field.step"));
         }
     }
+}
+
+#[test]
+fn webgpu_queue_waits_for_real_completion() {
+    let run = Command::new("node")
+        .args(["--test", "runtime/tests/application-queue.mjs"])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[test]
+fn rust_borrow_requests_are_explicit_and_bound_to_a_checked_carrier() {
+    let tmp = Temp::new("borrows");
+    let mut args = web(ESTUARY).to_vec();
+    args.extend(["--rust-borrow", "cell.old"]);
+    reject(
+        &args,
+        &tmp.0.join("wrong-target"),
+        "needs a Rust or Rust-Wasm target",
+    );
+    for (name, error) in [
+        ("cell", "expected --rust-borrow"),
+        ("cell.clock", "no eligible immutable parameter"),
+        ("absent.old", "no eligible immutable parameter"),
+        ("cell.old,cell.old", "duplicate"),
+        ("cell.old,", "empty"),
+    ] {
+        let mut args = web(ESTUARY).to_vec();
+        args.extend(["--web-cpu", "wasm32", "--rust-borrow", name]);
+        reject(&args, &tmp.0.join("invalid"), error);
+    }
+    if std::env::var_os("INK_TEST_WASM").is_none() {
+        return;
+    }
+    let js = tmp.0.join("js");
+    success(&web(ESTUARY), &js);
+    let checked = tmp.0.join("checked");
+    args.extend([
+        "--web-cpu",
+        "wasm32",
+        "--web-transfer",
+        "words",
+        "--source-map",
+    ]);
+    success(&args, &checked);
+    let receipt = json(checked.join("app.json"));
+    let plan = &receipt["rust_borrows"]["plan"];
+    assert_eq!(plan["input_core_sha256"], receipt["core_sha256"]);
+    let expected = verified_language::physical::parameter_read_site("cell", "old").unwrap();
+    assert_eq!(plan["borrow_reads"], serde_json::json!([expected]));
+    let code = fs::read_to_string(checked.join("wasm/src/lib.rs")).unwrap();
+    let implementation = code
+        .lines()
+        .find(|l| l.starts_with("pub fn function_l_evolve("))
+        .unwrap();
+    assert!(implementation.contains("self.ink_borrowed_function_l_cell("));
+    assert!(!implementation.contains("l_old.clone()"));
+    for path in ["debug/wasm/src/lib.rs.map", "debug/web/model.wasm.map"] {
+        let map = json(checked.join(path));
+        assert!(
+            map["names"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|n| n == "Estuary.cell"),
+            "{path}"
+        );
+    }
+    let run = Command::new("node")
+        .arg("tools/compare_application_replays.mjs")
+        .arg(&js)
+        .arg(&checked)
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
 }

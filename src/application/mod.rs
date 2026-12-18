@@ -16,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
-pub const HELP:&str="ink build-app SOURCE CONFIGURATION STEP --frame FUNCTION [--graphics SOURCE | --shader FILE] [--target web|native|all] [--web-cpu javascript|wasm32] [--web-transfer json|words] [--web-graphics both|webgpu|webgl2] [--source-map] [--cargo PATH] -o FRESH_DIRECTORY";
+pub const HELP:&str="ink build-app SOURCE CONFIGURATION STEP --frame FUNCTION [--graphics SOURCE | --shader FILE] [--target web|native|all] [--web-cpu javascript|wasm32] [--web-transfer json|words] [--rust-borrow FUNCTION.PARAMETER,...] [--web-graphics both|webgpu|webgl2] [--source-map] [--cargo PATH] -o FRESH_DIRECTORY";
 struct Request<'a> {
     source: &'a Path,
     config: &'a str,
@@ -27,6 +27,7 @@ struct Request<'a> {
     web: bool,
     native: bool,
     source_map: bool,
+    rust_borrows: BTreeSet<&'a str>,
     cpu: &'a str,
     transfer: &'a str,
     graphics_api: &'a str,
@@ -55,6 +56,7 @@ impl<'a> Request<'a> {
                     | "--target"
                     | "--web-cpu"
                     | "--web-transfer"
+                    | "--rust-borrow"
                     | "--web-graphics"
                     | "--cargo"
                     | "-o"
@@ -78,7 +80,19 @@ impl<'a> Request<'a> {
         {
             return Err(HELP.into());
         }
+        let mut rust_borrows = BTreeSet::new();
+        if let Some(list) = get("--rust-borrow") {
+            if target == "web" && cpu != "wasm32" {
+                return Err("--rust-borrow needs a Rust or Rust-Wasm target".into());
+            }
+            for name in list.split(',') {
+                if name.is_empty() || !rust_borrows.insert(name) {
+                    return Err("empty or duplicate --rust-borrow parameter".into());
+                }
+            }
+        }
         Ok(Self {
+            rust_borrows,
             source: Path::new(source),
             config,
             step,
@@ -361,11 +375,53 @@ fn debug_map(out: &Path, relative: &str) -> LangResult<()> {
     fs::create_dir_all(dest.parent().ok_or("missing debug folder")?).map_err(|e| e.to_string())?;
     fs::rename(path, dest).map_err(|e| e.to_string())
 }
+// Explicit requests only. The core checker binds the loan to this module
+// and the named parameter. No changes to the public calling convention are
+// allowed, including for dynamic calls or cross-target save bytes.
+fn requested_borrows(
+    module: &CheckedModule,
+    names: &BTreeSet<&str>,
+) -> LangResult<Option<crate::planning::CheckedPlan>> {
+    use crate::{physical, planning};
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let carriers = physical::parameter_read_sites(module)?;
+    let mut sites = BTreeSet::new();
+    for name in names {
+        let (function, parameter) = name
+            .rsplit_once('.')
+            .ok_or("expected --rust-borrow FUNCTION.PARAMETER[,FUNCTION.PARAMETER...]")?;
+        let id = physical::parameter_read_site(function, parameter)?;
+        if !carriers.contains(&id) || !sites.insert(id) {
+            return Err(format!("no eligible immutable parameter {name}"));
+        }
+    }
+    let identity = module.identity()?;
+    let step = serde_json::from_value(json!({
+        "schema": 1, "semantics": physical::SEMANTICS,
+        "input_core_sha256": identity, "borrow_reads": sites
+    }))
+    .map_err(|e| e.to_string())?;
+    let packet = planning::Package {
+        schema: 1,
+        semantics: planning::SEMANTICS.into(),
+        input_core_sha256: identity,
+        steps: vec![planning::Step::Physical(step)],
+    };
+    planning::check(module, &packet).map(Some)
+}
+
 pub fn command(args: &[String]) -> LangResult<()> {
     let req = Request::parse(args)?;
     let loaded = modules::load(req.source)?;
     let module = CheckedModule::from_source(loaded.program)?;
     let timed = verify_entries(&module, &loaded.files, &req)?;
+    let plan = requested_borrows(&module, &req.rust_borrows)?;
+    let rust_project = || match &plan {
+        Some(plan) => state_native::project_planned(plan),
+        None => state_native::project_checked(&module, state_native::TableStorage::Ordered),
+    };
     let config: Configuration = serde_json::from_value(
         eval::call_checked(&module, req.config, vec![], &mut 2_000_000)?.json(),
     )
@@ -421,10 +477,14 @@ pub fn command(args: &[String]) -> LangResult<()> {
     } else {
         None
     };
-    let manifest = json!({"schema":1,"id":config.id,"title":config.title,"size":config.size,"render_size":config.render_size,"assets":files.manifest,
+    let mut manifest = json!({"schema":1,"id":config.id,"title":config.title,"size":config.size,"render_size":config.render_size,"assets":files.manifest,
         "step":req.step,"configuration":req.config,"timed":timed,"frame":frame,"frame_entry":req.frame,"native":req.native,
         "web_cpu":req.web.then_some(req.cpu),"web_transfer":req.web.then_some(req.transfer),"web_graphics":req.web.then_some(req.graphics_api),"sources":sources,"core_sha256":module.identity()?,
         "shader_sha256":shader.identity(),"shader_origins":shader.origins});
+    if let Some(plan) = &plan {
+        let physical = plan.physical().ok_or("missing physical borrow plan")?;
+        manifest["rust_borrows"] = json!({"parameters":req.rust_borrows,"plan":physical.plan()});
+    }
     let stage = Staging::start(req.output)?;
     let out = stage.0.as_ref().unwrap();
     let descriptor = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
@@ -481,8 +541,7 @@ pub fn command(args: &[String]) -> LangResult<()> {
             }
         } else {
             let project = out.join("wasm");
-            let mut model =
-                state_native::project_checked(&module, state_native::TableStorage::Ordered)?;
+            let mut model = rust_project()?;
             if req.source_map {
                 model.source = Maps::keep_symbols(&model.source);
             }
@@ -501,8 +560,7 @@ pub fn command(args: &[String]) -> LangResult<()> {
     }
     if req.native {
         let project = out.join("native");
-        let mut model =
-            state_native::project_checked(&module, state_native::TableStorage::Ordered)?;
+        let mut model = rust_project()?;
         model
             .source
             .push_str(&loaded.type_names.rust_exports(module.program()));

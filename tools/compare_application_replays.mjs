@@ -1,6 +1,7 @@
 // Offline fixture assertions, including event-delivery rejection. No browser
 // or graphics driver is required for a model-only replay.
 import assert from 'node:assert/strict';
+import {estuary,estuaryFrames,estuaryImage,finalDigest} from './estuary_reference.mjs';
 import {readFileSync} from 'node:fs';
 import {readFile as file} from 'node:fs/promises';
 import {resolve,join} from 'node:path';
@@ -12,7 +13,8 @@ const inputs=JSON.parse(await file(new URL('../examples/graphics/input.json',imp
 const hash=b=>createHash('sha256').update(b).digest('hex');
 const fixture=JSON.parse(await file(join(first,'app.json'))).id;
 const field=fixture==='org.ink.field';
-if(!field)assert.equal(fixture,'org.ink.swatch');
+const coast=fixture===estuary;
+if(!field&&!coast)assert.equal(fixture,'org.ink.swatch');
 const basename=field?'advanced':'changed';
 const canonical=object=>JSON.parse(JSON.stringify(object,(_,x)=>{
   if(typeof x!=='bigint')return x;
@@ -31,8 +33,8 @@ function expectedStep(i){
   const commands=i===4?[{type:'Quit'}]:[{type:'Upload',value:{name:field?'words':'settings',words:expected}}];
   return {version:String(i+1),events,commands,present:i<4};
 }
-const golden=Array.from({length:5},(_,i)=>expectedStep(i));
-const snapshotHash=field?'7dce5ca66fa9646e677253f3c797ce7a6ab3ac12e527886db2f36eeaae87eb2e':'43337545babae2a0ebc6384200870d09febfb4df285d9885e3c375be77dcd0ad';
+const golden=coast?estuaryFrames():Array.from({length:5},(_,i)=>expectedStep(i));
+const snapshotHash=coast?finalDigest:field?'7dce5ca66fa9646e677253f3c797ce7a6ab3ac12e527886db2f36eeaae87eb2e':'43337545babae2a0ebc6384200870d09febfb4df285d9885e3c375be77dcd0ad';
 let reference;
 for(const dir of [first,...rest]) {
   let data;
@@ -50,7 +52,7 @@ for(const dir of [first,...rest]) {
     assert.equal(dispatched,0);assert.equal(live.version,'1');
     await assert.rejects(live.step(inputs[1]),/Retry/);
     const pending=await live.checkpoint();
-    await live.retry();assert.equal(live.version,'1');assert.equal(tries,2);assert.equal(dispatched,1);
+    await live.retry();assert.equal(live.version,'1');assert.equal(tries,2);assert.equal(dispatched,coast?3:1);
     const resume=await createModel({read,snapshot:pending,onEvent:()=>{++tries;}});
     await resume.retry();assert.equal(tries,3);assert.equal(resume.version,'1');
     assert.deepEqual([...await resume.checkpoint()],[...await live.checkpoint()]);
@@ -70,6 +72,7 @@ for(const dir of [first,...rest]) {
         assert.equal(entry.path,expectedPath);assert.equal(entry.step,step);
         const pixels=await file(join(dir,expectedPath));
         assert.equal(hash(pixels),entry.sha256);
+        if(coast){assert.ok(pixels.equals(estuaryImage(golden[step])),`Estuary pixels at frame ${step}`);continue;}
         assert.equal(pixels.length,field?512*512*4:96*64*4);
         for(let i=0;i<pixels.length;i+=4){
           const x=(i>>>2)%512,y=i>>>11;

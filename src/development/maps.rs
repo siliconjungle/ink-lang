@@ -261,9 +261,15 @@ impl<'a> Maps<'a> {
         let mut output = String::with_capacity(source.len());
         for line in source.split_inclusive('\n') {
             let start = line.trim_start();
-            if ["pub fn function_l_", "fn action_l_", "fn keep_l_"]
-                .iter()
-                .any(|prefix| start.starts_with(prefix))
+            if [
+                "pub fn function_l_",
+                "pub fn ink_borrowed_function_l_",
+                "fn ink_borrowed_function_l_",
+                "fn action_l_",
+                "fn keep_l_",
+            ]
+            .iter()
+            .any(|prefix| start.starts_with(prefix))
             {
                 output.push_str("#[inline(never)]\n");
             }
@@ -413,9 +419,14 @@ fn checked_path(dir: &Path, relative: &str) -> LangResult<PathBuf> {
     Ok(dir.join(path))
 }
 fn rust_name(symbol: &str) -> Option<&str> {
-    ["function_l_", "action_l_", "keep_l_"]
-        .iter()
-        .find_map(|p| symbol.strip_prefix(p))
+    [
+        "function_l_",
+        "ink_borrowed_function_l_",
+        "action_l_",
+        "keep_l_",
+    ]
+    .iter()
+    .find_map(|p| symbol.strip_prefix(p))
 }
 
 #[cfg(test)]
