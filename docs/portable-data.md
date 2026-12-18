@@ -50,6 +50,9 @@ value, 64 MiB per document, 65,536 entries and 256 explicit links per entry.
 
 ## Transfer signed records
 
+[Browser and Node hosts](web-sandbox.md#review-a-signed-transfer) support
+the same link selection and typed conversions with host-managed storage.
+
 The destination chooses the records, schemas, conversion code, quotas and
 application rules. A [data pack](data-packs.md) can come from one signed
 catalog and a converter from another. Neither author can nominate the other.
@@ -96,7 +99,9 @@ let (saved, plan) = session.import_signed(
 )?;
 ```
 
-* `host_grant` pins the converter archive and grants one pure `fn`. All
+* `host_grant` pins the canonical package and grants one pure `fn`. The
+  signed catalog separately authenticates the exact bytes of the archive,
+  including any formatting added by `ink package pack`. All
   reads, writes, event grants and channels must be empty. Admission checks
   all releases before starting a child. Each edge runs in its own restricted
   worker with a matching compiler guest. The host rechecks the output
@@ -157,6 +162,6 @@ includes signed data verification, selection, host review and publication.
 The cold case also admits and starts a fresh restricted converter. Registry
 setup, initial store creation, teardown and independent read-back are outside
 the timer. On one macOS ARM64 release build the 32-record medians were
-163.81 ms fresh and 24.05 ms retained across nine pairs. At 1,024 records,
-five pairs measured 344.45 ms and 205.87 ms. These include filesystem sync
+166.17 ms fresh and 26.99 ms retained across nine pairs. At 1,024 records,
+five pairs measured 343.60 ms and 207.43 ms. These include filesystem sync
 and describe this fixture only. Run transfers off the presentation thread.

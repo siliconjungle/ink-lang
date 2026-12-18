@@ -18,6 +18,7 @@ mod portable;
 // references them and is built with the guest disabled.
 mod abi;
 mod authority;
+mod delivery;
 #[allow(dead_code, unused_imports)]
 #[path = "../../src/sandbox/mod.rs"]
 mod sandbox;
@@ -48,6 +49,11 @@ enum Command {
     ReadData {
         pin: Option<String>,
         document: bool,
+    },
+    Transfer {
+        pin: String,
+        roots: Vec<String>,
+        preflight: bool,
     },
 }
 #[derive(Default)]
@@ -125,6 +131,20 @@ impl Host {
                     previous_signature.as_deref(),
                     now,
                 )
+            }
+            Command::Transfer {
+                pin,
+                roots,
+                preflight,
+            } => {
+                let profile = self.profile.as_ref().ok_or("missing data policy")?;
+                let catalog = self.registry.current(now)?.ok_or("missing catalog")?;
+                let staged = delivery::Import::open(catalog, profile, payload, &pin, &roots, aux)?;
+                if preflight {
+                    staged.preflight(&[], None)
+                } else {
+                    staged.finish(&staged.source.document, &[], None)
+                }
             }
             Command::ReadData { pin, document } => {
                 let profile = self.profile.as_ref().ok_or("missing data policy")?;

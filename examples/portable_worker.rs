@@ -173,10 +173,9 @@ fn main() -> LangResult<()> {
                     && s.items().len() == n + 1
             })
             || p.plan.decisions.get("tag") != Some(&Decision::Preserve)
-            || !p
-                .bindings
-                .get(&(ID.into(), 1))
-                .is_some_and(|r| r.release.publisher == f.publisher && r.release.sha256 == f.pin)
+            || !p.bindings.get(&(ID.into(), 1)).is_some_and(|r| {
+                r.release.publisher == f.publisher && r.release.sha256 == f.transport
+            })
         {
             return Err("transfer differs from the approved result".into());
         }
@@ -232,7 +231,7 @@ fn main() -> LangResult<()> {
             "platform":std::env::consts::OS,"architecture":std::env::consts::ARCH,
             "pairs":pairs,"migrations_per_transfer":n,
             "records":t.expected.entries.len(),
-            "package_sha256": f.pin, "guest_sha256": guest_digest(),
+            "package_sha256": f.pin, "archive_sha256": f.transport, "guest_sha256": guest_digest(),
             "pack_sha256":data_pin,"pack_bytes": t.pack.len(),"signed_data":true,"signed_converter":true,
             "published_sha256":format!("{:x}",Sha256::digest(&accepted)),
             "published_bytes":accepted.len(),

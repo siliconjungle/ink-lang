@@ -28,13 +28,9 @@ impl SignedSelection {
     ) -> LangResult<Self> {
         let authority = client.window();
         let observed = AtomicU64::new(authority.current()?);
-        let mut data = client.load_data(profile, bytes, Some(sha256))?;
-        data.document = data.document.select(roots)?;
-        if data.document.entries.is_empty() {
-            return Err("empty signed selection".into());
-        }
-        data.items
-            .retain(|i| data.document.entries.contains_key(&i.key));
+        let data = client
+            .load_data(profile, bytes, Some(sha256))?
+            .select(roots)?;
         let selected = Self {
             data,
             authority,

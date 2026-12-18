@@ -525,6 +525,11 @@ impl VerifiedCatalog {
             .ok_or("archive digest is absent from the signed catalog")?;
         self.admitted(*i)
     }
+    /// Recover the current provenance of an admitted digest after a refresh.
+    /// Bind the bytes before use. This receipt covers metadata only.
+    pub fn pinned_receipt(&self, digest: &str) -> LangResult<Receipt> {
+        Ok(self.receipt(self.pinned(digest)?))
+    }
     /// Source-only gate used by the compiler, vendor and sandbox paths.
     pub fn verify_archive(&self, bytes: &[u8]) -> LangResult<Receipt> {
         if bytes.starts_with(data::MAGIC) {
@@ -534,11 +539,19 @@ impl VerifiedCatalog {
     }
     /// Check transport provenance only. Use data::Profile::open before consuming data.
     pub fn verify_object(&self, bytes: &[u8]) -> LangResult<Receipt> {
+        self.verify_content(bytes, None)
+    }
+    /// Verify both the registry's signed bytes and the host's independent
+    /// canonical package pin. The receipt always identifies the original file.
+    pub fn verify_package(&self, bytes: &[u8], package_sha256: &str) -> LangResult<Receipt> {
+        self.verify_content(bytes, Some(package_sha256))
+    }
+    fn verify_content(&self, bytes: &[u8], package_pin: Option<&str>) -> LangResult<Receipt> {
         if bytes.is_empty() || bytes.len() > MAX_ARCHIVE {
             return Err("invalid archive size".into());
         }
         let attestation = self.pinned(&fingerprint(bytes))?;
-        attestation.check_bytes(bytes)?;
+        attestation.check_content(bytes, package_pin)?;
         Ok(self.receipt(attestation))
     }
     pub(super) fn receipt(&self, attestation: &Attestation) -> Receipt {

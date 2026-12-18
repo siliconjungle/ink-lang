@@ -130,8 +130,7 @@ export async function channel({local = false, trust = null, store, timeoutMs = 3
     busy = true;
     try { return await fn(); } finally { busy = false; }
   }
-  async function admission() {
-    if (local) return;
+  function clockCheck() {
     if (!active) throw Error('Refresh the signed catalog first');
     if (!active.active) throw Error('Package revoked or blocked');
     const now = Math.floor(Date.now()/1000);
@@ -139,7 +138,91 @@ export async function channel({local = false, trust = null, store, timeoutMs = 3
       active = null;
       throw Error('Signed catalog expired or clock changed');
     }
+  }
+  async function admission() {
+    if (local) return;
+    clockCheck();
     if (await store.current(scope) !== active.signature) throw Error('Catalog checkpoint changed, refresh before admission');
+    // Storage may return after the signed head expired.
+    clockCheck();
+  }
+  function storage(slot) {
+    if (local) throw Error('Transfers require a signed catalog');
+    if (typeof slot !== 'string' || !slot.length || slot.length > 256 || slot.includes('\0')) {
+      throw Error('Invalid document slot');
+    }
+    if (typeof store.loadDocument !== 'function' || typeof store.commitDocument !== 'function') {
+      throw Error('This host has no transactional document store');
+    }
+  }
+  function loadDocument(slot, {backup = false} = {}) {
+    return exclusive(async () => {
+      storage(slot);
+      if (typeof backup !== 'boolean') throw Error('Invalid backup option');
+      // Reading the host's own data remains possible after a revocation.
+      const bytes = await store.loadDocument(scope, slot, backup);
+      if (bytes === null) return null;
+      const copy = copyBytes(bytes, 8*mib);
+      if (!copy.length) throw Error('Empty destination document');
+      return copy;
+    });
+  }
+  // An application always identifies the destination explicitly. A new
+  // document uses null. A missing or truncated prior save is an error.
+  function deliver(bytes, {pin, roots, previous, signal} = {}, approve, preflight, save) {
+    return exclusive(async () => {
+      if (local) throw Error('Transfers require a signed catalog');
+      if (save) storage(save.slot);
+      if (!preflight && typeof approve !== 'function') throw Error('Transfer review required');
+      if (typeof pin !== 'string' || !/^[a-f0-9]{64}$/.test(pin)) throw Error('Expected an exact data pack pin');
+      if (!Array.isArray(roots) || !roots.length || roots.length > 4096 ||
+          roots.some(k => typeof k !== 'string' || !k.length || k.length > 512)) {
+        throw Error('Expected bounded transfer roots');
+      }
+      const selected = Array.from(roots);
+      const input = copyBytes(bytes, 8*mib);
+      const base = previous === null ? empty : copyBytes(previous, 8*mib);
+      if (previous !== null && !base.length) throw Error('Empty destination document');
+      const check = async () => {
+        await admission();
+        if (signal?.aborted || transport.closed) throw Error('Transfer cancelled');
+      };
+      await check();
+      const frame = await transport.send({op:'transfer', pin, roots:selected, preflight}, input, base);
+      if (preflight) {
+        if (frame?.source?.release?.sha256 !== pin) throw Error('Unexpected transfer preflight');
+        await check();
+        return frame;
+      }
+      if (!(frame instanceof Uint8Array)) throw Error('Expected a transfer frame');
+      const split = frame.indexOf(10);
+      if (split < 1 || split+1 >= frame.length) throw Error('Incomplete transfer frame');
+      const head = frame.subarray(0,split), document = frame.subarray(split+1);
+      const preview = decode(head);
+      if (preview.document_bytes !== document.length || preview.source.release.sha256 !== pin) {
+        throw Error('Unexpected transfer receipt');
+      }
+      await check();
+      if (await approve(preview, document.slice()) !== true) throw Error('Host declined transfer');
+      await check();
+      // Host edits to the review copy do not become part of the result.
+      // Prepare the result before committing. Nothing fallible should
+      // turn a successful write into a reported decline.
+      const result = {receipt:decode(head), document:document.slice()};
+      if (save) {
+        const ok = await store.commitDocument(scope, save.slot, {
+          signature:active.signature,
+          previous:previous === null ? null : base,
+          document:document.slice(),
+          guard() {
+            clockCheck();
+            if (signal?.aborted || transport.closed) throw Error('Transfer cancelled');
+          },
+        });
+        if (ok !== true) throw Error('Destination changed before saving');
+      }
+      return result;
+    });
   }
   async function checkpoint() {
     const previous = await store.load(scope);
@@ -200,6 +283,10 @@ export async function channel({local = false, trust = null, store, timeoutMs = 3
   }
   catch (error) { transport.close(); throw error; }
 
-  return {info, transport, exclusive, refresh, rotate, admission};
+  return {info, transport, exclusive, refresh, rotate, admission,
+    loadDocument,
+    transferAndSave:(slot, bytes, options, approve) => deliver(bytes, options, approve, false, {slot}),
+    preflightTransfer:(bytes, options) => deliver(bytes, options, undefined, true),
+    transfer:(bytes, options, approve) => deliver(bytes, options, approve, false)};
 }
 export {copyBytes, concatenate, decode, mib};

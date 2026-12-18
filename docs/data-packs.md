@@ -121,6 +121,11 @@ revoked. Hosts decide how to retire previously activated content.
 
 ## Browser and Node reader
 
+The reader also offers [linked transfer review](web-sandbox.md#review-a-signed-transfer).
+After refreshing, use `reader.preflightTransfer(pack, request)` and
+`reader.transfer(pack, request, approve)` directly. There is no converter
+setup or execution in the data-only profile.
+
 ```sh
 python3 tools/build_web_sandbox.py --data-only build/ink-data
 node tools/verify_data_reader.mjs target/release/ink build/ink-data

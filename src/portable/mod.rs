@@ -24,6 +24,8 @@ pub use selection::SignedSelection;
 mod store;
 #[cfg(not(target_arch = "wasm32"))]
 pub use store::{Opened, Store};
+#[cfg(not(target_arch = "wasm32"))]
+mod converter;
 mod migration;
 pub use migration::{Admission, Decision, Migration, Plan};
 

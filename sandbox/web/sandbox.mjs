@@ -9,7 +9,8 @@ export {memoryCheckpoints, indexedDBCheckpoints} from './checkpoints.mjs';
 export async function createSandbox(options) { return openSandbox(options); }
 
 async function openSandbox(options, reserve) {
-  const {info, transport, exclusive, refresh, rotate, admission} = await channel(options, reserve);
+  const {info, transport, exclusive, refresh, rotate, admission,
+    preflightTransfer, transfer, loadDocument, transferAndSave} = await channel(options, reserve);
   async function review(command, validate) {
     if (validate !== undefined && typeof validate !== 'function') throw Error('Expected a validation function');
     await admission();
@@ -46,7 +47,7 @@ async function openSandbox(options, reserve) {
     for (const api of dependencies) interfaces.push(frame(api));
     return transport.send({op:'plan',plan,interfaces},concatenate(parts,length));
   }
-  function archives(members, field) {
+  function archives(members, slot) {
     if (!Array.isArray(members) || !members.length || members.length > 4) {
       throw Error('Expected one to four web worker members');
     }
@@ -54,23 +55,43 @@ async function openSandbox(options, reserve) {
     // the transport interprets an archive as metadata or executable code.
     const parts = [];
     let length = 0;
-    const bindings = members.map(({id, layer, archive, policy}) => {
+    const bindings = members.map(member => {
+      const {archive, policy} = member;
       const part = copyBytes(archive, 16*mib-length);
       parts.push(part);
       length += part.length;
-      return field ? {layer, bytes:part.length, policy} : {id, bytes:part.length, policy};
+      return {...slot(member), bytes:part.length, policy};
     });
     return {bindings, payload:concatenate(parts,length)};
   }
   async function compose(plan, members, {budget,save}={}) {
     await admission();
-    const {bindings,payload} = archives(members,false);
+    const {bindings,payload} = archives(members,({id}) => ({id}));
     return transport.send({op:'compose', plan, bindings, budget}, payload, save);
   }
   async function openField(plan, members) {
     await admission();
-    const {bindings,payload} = archives(members,true);
+    const {bindings,payload} = archives(members,({layer}) => ({layer}));
     return transport.send({op:'open_field', plan, bindings}, payload);
+  }
+  async function openTransfer(config, releases, members) {
+    if (info.local) throw Error('Transfers require a signed catalog');
+    if (!Array.isArray(releases) || !releases.length || releases.length > 16) {
+      throw Error('Expected one to sixteen host interface sets');
+    }
+    let length = 0;
+    const parts = releases.map(api => {
+      const bytes = copyBytes(api, 8*mib-length);
+      length += bytes.length;
+      return bytes;
+    });
+    const interfaces = parts.map(part => part.length);
+    const {bindings,payload} = archives(members,({type_id, from}) => ({type_id, from}));
+    const command = structuredClone({op:'open_transfer', config, interfaces, bindings});
+    await admission();
+    const reply = await transport.send(command, payload, concatenate(parts,length));
+    await admission();
+    return reply;
   }
   async function generate(plan, {budget=256, resume, sha256}={}) {
     if ((resume === undefined) !== (sha256 === undefined)) {
@@ -101,6 +122,8 @@ async function openSandbox(options, reserve) {
     plan: (plan, bindings, dependencies) => exclusive(() => preview(plan,bindings,dependencies)),
     compose: (plan, members, options) => exclusive(() => compose(plan, members, options)),
     openField: (plan, members) => exclusive(() => openField(plan, members)),
+    openTransfer: (config, releases, members) => exclusive(() => openTransfer(config, releases, members)),
+    preflightTransfer, transfer, loadDocument, transferAndSave,
     generate: (plan, options) => exclusive(() => generate(plan, options)),
     step: (inputs, validate) => exclusive(() => review({op:'step', inputs},validate)),
     pending: member => call({op:'pending',member}),

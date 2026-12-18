@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; script-src 'sha256-__SCRIPT_HASH__' 'wasm-unsafe-eval'; worker-src blob:; style-src 'unsafe-inline'; connect-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'">
+<link rel="icon" href="data:,">
+<title>Signed transfers · Ink</title>
+<style>/*STYLE*/</style>
+</head>
+<body data-state="loading">
+<svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+ <symbol id="restart" viewBox="0 0 24 24"><path d="M4 10a8.5 8.5 0 1 1 1.2 7M4 4v6h6"/></symbol>
+ <symbol id="arr" viewBox="0 0 24 24"><path d="M4 12h15m-6-6 6 6-6 6"/></symbol>
+ <symbol id="down" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></symbol>
+ <symbol id="cross" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+ <symbol id="question" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9 9a3 3 0 1 1 4 3c-1 .4-1 1-1 2m0 3v-.3"/></symbol>
+ <symbol id="braces" viewBox="0 0 24 24"><path d="m7 6-5 6 5 6m10-12 5 6-5 6m-3-15-4 18"/></symbol>
+ <symbol id="check" viewBox="0 0 24 24"><path d="m4 12 5 5 11-11"/></symbol>
+ <symbol id="shield" viewBox="0 0 24 24"><path d="m12 2 8 3v5c0 6-4 9-8 12-4-3-8-6-8-12V5zM8 11l3 3 5-5"/></symbol>
+ <symbol id="db" viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v12c0 4 16 4 16 0V6M4 12c0 4 16 4 16 0"/></symbol>
+</svg>
+<header><div class="bar">
+ <div class="brand"><svg width="32" height="36" viewBox="0 0 36 40" aria-hidden="true"><path fill="#304dec" d="M18 1C14 10 3 16 3 25a15 15 0 0 0 30 0C33 16 22 10 18 1Z"/><path d="M18 14v15c0 7-9 7-9 1m9-10 8 7" fill="none" stroke="white" stroke-width="3" stroke-linecap="round"/></svg>Ink<span>Examples</span></div>
+ <nav><button class="quiet" id="help"><svg><use href="#question"/></svg>How it works</button>
+ <button id="reset"><svg><use href="#restart"/></svg>Reset<span class="wide"> demo</span></button></nav>
+</div></header>
+<main>
+ <div class="intro"><div><h1>Signed transfers</h1>
+ <p>Choose a record to bring across. Its links decide what travels with it.</p></div>
+ <button id="source" class="ink"><svg><use href="#braces"/></svg>View Ink</button></div>
+ <div class="workspace">
+  <section class="left" aria-labelledby="sourceHeading">
+   <div class="head"><h2 id="sourceHeading">Source</h2><div class="pkg">sample.readings <span>1.0.0</span></div></div>
+   <div class="plot">
+    <svg role="img" aria-label="A cycle of 32 linked counters and one tag. A separate counter has no links." id="graph" viewBox="0 0 586 350"></svg>
+    <div class="legend"><span><b></b>Counter</span><span><b></b>Tag</span><span><b></b>Unselected</span></div>
+   </div>
+   <label class="root" for="root"><span>Start with</span><select id="root" disabled></select></label>
+  </section>
+  <section class="right" aria-labelledby="targetHeading">
+   <div class="head"><h2 id="targetHeading">Destination</h2><span class="version" id="revision"><svg><use href="#db"/></svg>Revision 1</span></div>
+   <div class="panel">
+    <div id="settings">
+     <div class="row"><strong>Counter schema</strong><span class="subtle" id="profile">Signed converter</span></div>
+     <div class="switch" role="group" aria-label="Choose a transfer mode">
+      <button id="migrate" aria-pressed="true" disabled>Upgrade to v2</button>
+      <button id="plain" aria-pressed="false" disabled>Keep v1</button>
+     </div>
+     <div class="budget" id="budgetBox">
+      <div class="row"><label for="budget">Conversion budget</label>
+       <div class="number"><button id="less" aria-label="Decrease budget" disabled>−</button><input id="budget" type="number" min="1" max="64" step="1" value="32" aria-label="Maximum conversions" disabled><button id="more" aria-label="Increase budget" disabled>+</button></div></div>
+      <p id="explain">One step per counter. The tag stays unchanged.</p>
+     </div>
+     <div class="plainNote" id="plainNote" hidden>Copy the selected values exactly as signed. The reader runs with no Ink compiler.</div>
+     <div class="tally">
+      <div class="row"><span>Already here</span><strong id="priorCount">1 record</strong></div>
+      <div class="row"><span id="incomingLabel">Incoming</span><strong id="add">—</strong></div>
+      <div class="row total"><span>After transfer</span><strong id="total">—</strong></div>
+     </div>
+     <div id="originalLine">Original save <code id="originalHash"></code></div>
+     <div role="status" aria-live="polite" id="status">Opening the signed catalog…</div>
+     <button id="run" class="primary full" disabled>Review transfer<svg><use href="#arr"/></svg></button>
+    </div>
+    <div id="result" hidden>
+     <div class="stamp" id="stamp"></div>
+     <h3 id="resultTitle" tabindex="-1"></h3><p id="resultText"></p>
+     <div id="signature"><span>Current save · SHA-256</span><code id="saveHash"></code></div>
+     <div class="downloads"><button id="saveDoc"><svg><use href="#down"/></svg>Save file</button><button id="saveProof"><svg><use href="#down"/></svg>Receipt</button></div>
+     <button id="again" class="primary full">New transfer<svg><use href="#arr"/></svg></button>
+    </div>
+   </div>
+  </section>
+ </div>
+ <footer><span><svg><use href="#shield"/></svg>Local demo · Two test publishers · <span id="expiry"></span></span>
+ <button class="link" id="details">Check signatures</button></footer>
+ <noscript>Open this file with JavaScript enabled to run the signed examples.</noscript>
+</main>
+<dialog id="inspect" aria-labelledby="inspectTitle">
+ <div class="dialogHead"><span class="eyebrow">Host review</span><button data-close="inspect" aria-label="Close review"><svg><use href="#cross"/></svg></button></div>
+ <h2 id="inspectTitle">Review transfer</h2>
+ <p id="summary"></p>
+ <label class="pick" for="record">Inspect record <select id="record"></select></label>
+ <div class="diff"><div><h4 id="beforeLabel">Before</h4><pre id="before"></pre></div><svg><use href="#arr"/></svg><div><h4 id="afterLabel">After</h4><pre id="after"></pre></div></div>
+ <p id="linkInfo"></p>
+ <div class="decision"><button class="quiet warn" id="revoke">Revoke data publisher</button>
+ <button id="decline">Decline</button><button id="approve" class="primary">Approve transfer</button></div>
+</dialog>
+<dialog id="info" aria-labelledby="infoTitle">
+ <div class="dialogHead"><span class="eyebrow">Ink · Signed transfers</span><button data-close="info" aria-label="Close"><svg><use href="#cross"/></svg></button></div>
+ <h2 id="infoTitle"></h2>
+ <div id="helpPanel">
+  <p><b>1. Select records.</b> Each counter links to the next. The tag links back to the first counter. Pick any point in that cycle and all 33 records travel. A separate counter travels on its own.</p>
+  <p><b>2. Choose a rule.</b> Upgrade the counters in a metered Ink worker, or keep the original values using the data-only reader. Lower the budget to 31 and the host will stop a 32-step conversion before it runs.</p>
+  <p><b>3. Review and decide.</b> Approve to replace the in-memory save. Decline to discard the preview. Revoke the data publisher to apply a newer signed catalog during review and block publication.</p>
+  <p>This is a closed example. Reset starts an independent trial with its own temporary checkpoint store. Existing downloads stay on disk. Real hosts keep their latest trusted checkpoint across launches.</p>
+ </div>
+ <div id="sourcePanel" hidden><p>The converter receives one value. The host keeps the record’s ID and links, checks the result against schema 2 and decides whether to publish.</p>
+  <pre id="code"></pre><p class="mono">sample.migrations · 1.0.0 · upgrade</p>
+  <button id="saveCode"><svg><use href="#down"/></svg>Download migration.ink</button></div>
+ <div id="trustPanel" hidden>
+  <p id="trustText"></p><dl id="keys"></dl>
+  <p>These disposable demonstration keys authenticate the bundled examples. They give no authority to install other packages. The HTML itself is an unsigned developer build.</p>
+ </div>
+ <div class="tail"><button class="link" id="notices">Download license notices</button><button data-close="info">Done</button></div>
+</dialog>
+<script type="application/octet-stream" id="executable">__EXEC_WASM__</script>
+<script type="application/octet-stream" id="reader">__READ_WASM__</script>
+<script type="application/octet-stream" id="licenses">__LICENSES__</script>
+<script>/*APPLICATION*/</script>
+</body>
+</html>

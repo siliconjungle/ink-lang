@@ -34,13 +34,14 @@ def replace(text, a, b):
     return text.replace(a, b)
 
 
-def read_sdk(sdk):
-    """Read a trusted build once. The manifest detects mix-ups, not origin."""
+def sdk_files(sdk, *, data_only=False):
+    """Check the inventory of a separately trusted worker distribution."""
     manifest = json.loads((sdk / "ink-sandbox.json").read_bytes())
-    if manifest["format"] != 1 or manifest["data_only"] or manifest["entry"] != "sandbox.mjs":
-        raise ValueError("An executable SDK is required")
+    entry = "data.mjs" if data_only else "sandbox.mjs"
+    if manifest["format"] != 1 or manifest["data_only"] != data_only or manifest["entry"] != entry:
+        raise ValueError("Expected the worker profile for " + entry)
     files = {}
-    for name in ("worker.mjs", "channel.mjs", "sandbox.mjs", "identity.mjs", "ink-sandbox.wasm"):
+    for name in ("worker.mjs", "channel.mjs", "checkpoints.mjs", entry, "identity.mjs", "ink-sandbox.wasm"):
         data = (sdk / name).read_bytes()
         if hashlib.sha256(data).hexdigest() != manifest["files"][name]:
             raise ValueError("SDK digest mismatch for " + name)
@@ -48,10 +49,10 @@ def read_sdk(sdk):
     wasm = files["ink-sandbox.wasm"]
     if hashlib.sha256(wasm).hexdigest() != manifest["wasm_sha256"] or len(wasm) != manifest["bytes"]:
         raise ValueError("Runtime digest mismatch")
-    return wasm, *inline_sdk(files, manifest)
+    return files, manifest
 
 
-def inline_sdk(files, manifest):
+def inline_worker(files, manifest):
     # A blob worker has no module-relative files. Inline the existing assets
     # and replace the fetch of this exact runtime with an offline read.
     # The SDK's runtime digest, no-import check and all metering stay active.
@@ -72,12 +73,25 @@ def inline_sdk(files, manifest):
     branch = worker.index("  subtle = self.crypto?.subtle;", browser)
     fallback = worker.index("} else {", branch)
     init = worker.index("async function initialize()", fallback)
-    worker = worker[:browser] + worker[branch:fallback] + worker[init:]
+    return worker[:browser] + worker[branch:fallback] + worker[init:]
+
+
+def inline_channel(files):
     channel = files["channel.mjs"].decode("utf-8").replace("\r\n", "\n")
     channel = replace(channel, "new Worker(new URL('./worker.mjs', import.meta.url), {type:'module'})",
                       "new Worker(workerURL)")
     channel = replace(channel, "export async function channel(", "async function channel(")
-    channel = replace(channel, "export {copyBytes, concatenate, decode, mib};", "")
+    return replace(channel, "export {copyBytes, concatenate, decode, mib};", "")
+
+
+def read_sdk(sdk):
+    files, manifest = sdk_files(sdk)
+    return files["ink-sandbox.wasm"], *inline_sdk(files, manifest)
+
+
+def inline_sdk(files, manifest):
+    worker = inline_worker(files, manifest)
+    channel = inline_channel(files)
     sandbox = files["sandbox.mjs"].decode("utf-8").replace("\r\n", "\n")
     sandbox = replace(sandbox, "import {channel, copyBytes, concatenate, decode, mib} from './channel.mjs';", "")
     sandbox = replace(sandbox, "export {memoryCheckpoints, indexedDBCheckpoints} from './checkpoints.mjs';", "")

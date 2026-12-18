@@ -164,14 +164,24 @@ pub struct Release {
     pub dependencies: Vec<Binding>,
 }
 impl Release {
-    fn describe(bytes: &[u8], publisher: &str) -> LangResult<Self> {
+    fn describe(bytes: &[u8], publisher: &str, package_pin: Option<&str>) -> LangResult<Self> {
         if bytes.starts_with(data::MAGIC) {
+            if package_pin.is_some() {
+                return Err("expected a source archive, found a data pack".into());
+            }
             return data::describe(bytes, publisher);
         }
         let archive: Archive = decode(bytes, MAX_ARCHIVE)?;
         // Structural checks and hash binding only. The restricted compiler is
         // the sole authority over untrusted source semantics.
         archive.validate(ModuleLimits::DEVELOPMENT)?;
+        if let Some(pin) = package_pin {
+            // The signed transport covers the received bytes, including JSON
+            // whitespace. The application pins the canonical package identity.
+            if archive.identity()? != pin {
+                return Err("canonical package differs from host pin".into());
+            }
+        }
         let root = archive.root.pin()?;
         let dependencies = archive
             .lock
@@ -242,7 +252,7 @@ pub struct Attestation {
 }
 impl Attestation {
     pub fn sign(bytes: &[u8], author: &dyn Signer) -> LangResult<Self> {
-        let release = Release::describe(bytes, &author.public_key())?;
+        let release = Release::describe(bytes, &author.public_key(), None)?;
         let signature = author.sign(&release.signing_bytes()?)?;
         let out = Self { release, signature };
         out.authenticate()?;
@@ -266,11 +276,14 @@ impl Attestation {
     }
     /// Byte equality and publisher signature alone grant no catalog admission.
     pub fn check_bytes(&self, bytes: &[u8]) -> LangResult<()> {
+        self.check_content(bytes, None)
+    }
+    fn check_content(&self, bytes: &[u8], package_pin: Option<&str>) -> LangResult<()> {
         self.authenticate()?;
         if self.release.bytes as usize != bytes.len() || fingerprint(bytes) != self.release.sha256 {
             return Err("archive length or SHA-256 mismatch".into());
         }
-        if Release::describe(bytes, &self.release.publisher)? != self.release {
+        if Release::describe(bytes, &self.release.publisher, package_pin)? != self.release {
             return Err("release differs from the package and its lock".into());
         }
         Ok(())

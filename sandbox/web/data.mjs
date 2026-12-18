@@ -4,7 +4,8 @@ import {channel, copyBytes, mib} from './channel.mjs';
 export {memoryCheckpoints, indexedDBCheckpoints} from './checkpoints.mjs';
 
 export async function createDataReader({trust, store, api, policy, timeoutMs} = {}) {
-  const {info, transport, exclusive, refresh, rotate, admission} =
+  const {info, transport, exclusive, refresh, rotate, admission,
+    preflightTransfer, transfer, loadDocument, transferAndSave} =
     await channel({trust, store, timeoutMs}, undefined,
       {api:copyBytes(api, 8*mib), policy:copyBytes(policy, mib)});
   const read = (bytes, pin, document) => exclusive(async () => {
@@ -20,6 +21,7 @@ export async function createDataReader({trust, store, api, policy, timeoutMs} = 
     rotate: (bytes, latest) => exclusive(() => rotate(bytes, latest)),
     read: (bytes, pin) => read(bytes, pin, false),
     document: (bytes, pin) => read(bytes, pin, true),
+    preflightTransfer, transfer, loadDocument, transferAndSave,
     get closed() { return transport.closed; },
     close: () => transport.close(),
   });

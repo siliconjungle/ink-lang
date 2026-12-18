@@ -180,6 +180,144 @@ portable to the CLI using the same compiler guest and package pins.
 The [two-layer example](generation.md#generate-a-region-from-the-command-line)
 covers the limits and trusted storage requirements.
 
+## Review a signed transfer
+
+The [portable data guide](portable-data.md#transfer-signed-records) covers
+native saves. The browser and Node workers use the same checked record codec,
+schema planning and signed package checks. They return candidate bytes. The
+host owns persistence, concurrency and any single-owner transfer rules.
+
+Use [the reader](data-packs.md#browser-and-node-reader) for an installation
+that only needs data. Use an execution worker for a conversion. Both require
+a verified catalog. An unsigned local preview cannot perform a transfer.
+
+```js
+const worker = await createSandbox({trust, store});
+try {
+  await worker.refresh(signedCatalog);
+  const type = 'ink:sample.counter/v1/Count';
+  await worker.openTransfer({
+    data_policy: hostDataPolicy,
+    targets: {[type]: 2}, required: [type],
+    preserve_unknown: true, step_budget: 32,
+  }, [inputInterfaces, nextInterface], [{
+    type_id: type, from: 1, archive: converterBytes,
+    policy: {package_sha256: approvedPackage, entries: {upgrade: {}}},
+  }]);
+
+  const request = {pin: approvedData, roots: ['item-0'], previous: baseBytes};
+  const proposal = await worker.preflightTransfer(pack, request);
+  if (proposal.plan.blocked.length) throw Error(proposal.plan.blocked.join(', '));
+  checkSelectedRecordsAndLinks(proposal.items);
+  const accepted = await worker.transfer(pack, request, (receipt, candidate) =>
+    checkValuesAndLinks(receipt.items, receipt.upgraded, candidate)
+  );
+  await publishIfCurrent(accepted.receipt, accepted.document);
+} finally {
+  await worker.close();
+}
+```
+
+The last three functions in the example are supplied by the application.
+Use a fixed copy of the request and pack through review. The worker verifies
+each call independently. To create a new document use `previous: null`.
+Otherwise supply the current authenticated portable document. Omitting it
+or submitting empty or corrupted bytes fails.
+
+* Each host interface input is UTF-8 bytes for one `.inki` file or an array
+  containing one release and its imports. Supply earlier and later releases
+  separately. `data_policy` is the host's parsed [type policy](data-packs.md).
+  A known input type left out of `targets` may survive as opaque bytes.
+  Set `preserve_unknown` to false to block that case.
+* Each converter receives one decoded old value. Pin its canonical
+  `package_sha256` separately from the signed archive's exact byte digest.
+  The worker checks both and requires an effect-free function with no
+  additional grants. A conversion edge increments the schema version by
+  one. Optional `add_fields` entries are pairs of type ID and old version
+  for checked additive edges such as a new Option field.
+* `preflightTransfer` checks the entire signed pack, the selected link
+  closure, ID collisions, available schemas and the aggregate step count.
+  It reports incompatibilities without calling converters. Missing or invalid
+  input throws. Inspect indirect links and authorize the full closure before
+  asking a converter to see values. The reader uses the same API and returns
+  `plan: null` because it performs no conversions.
+* `transfer` requires a review function that returns or resolves to exactly
+  `true` to accept. It receives detached copies. The returned receipt has
+  `source`, `items`, `converters`, `plan`, `upgraded`, `previous_sha256`,
+  `document_sha256`, `document_bytes`, `records` and a decimal string
+  `revision`. Each converter identifies its schema edge, entry, canonical
+  package pin and signed release. The digest and revision cover the full
+  candidate. Existing destination records never enter a converter.
+* Pass an optional `signal` in the request. Cancellation is checked before
+  dispatch, after computation and after review. Close the worker to interrupt
+  ongoing computation. A declined, cancelled, revoked or stale proposal
+  returns no accepted document. Keep effects out of both callbacks.
+* Recheck the application's authority, pinned head, freshness and previous
+  save digest in the host transaction before storing either the candidate
+  or any side effects. The worker's final checkpoint read cannot lock an
+  external store. One worker uses one trusted catalog. Native Rust hosts can
+  also use independent data and converter registries.
+
+The transfer profile allows 1 to 4 isolated metered converters per worker,
+128 MiB of aggregate linear memory limits, 16 MiB of source archives, 16
+release interface sets totaling 8 MiB and up to 256 migration steps. Each
+request admits at most 4,096 roots and 4,096 selected records. The pack,
+previous document, proposed document and JSON review each have an 8 MiB
+limit. A destination has at most 65,536 records and 262,144 links. The SDK's
+general request, data policy, time and pool limits still apply.
+
+See [the example and cross-platform test](../examples/transfers/README.md)
+for a live approval, a revocation and an exact native comparison.
+
+### Commit a transfer locally
+
+Both worker profiles support an optional transaction. The built-in
+`indexedDBCheckpoints(name)` keeps the document in the same database as
+the catalog. `memoryCheckpoints()` provides the same operations for a
+process-local trial. A host can also keep using `transfer` with its own
+database, signing service or storage API.
+
+~~~js
+// Use an application-owned slot. Make creation an explicit host decision.
+const slot = 'profile-7';
+const previous = await worker.loadDocument(slot);
+if (previous === null && !creatingNewProfile) throw Error('Missing save');
+const request = {pin: approvedData, roots: ['item-0'], previous};
+const preview = await worker.preflightTransfer(pack, request);
+if (preview.plan?.blocked.length) throw Error(preview.plan.blocked.join(', '));
+checkSelectedRecordsAndLinks(preview.items);
+const saved = await worker.transferAndSave(slot, pack, request, review);
+const old = await worker.loadDocument(slot, {backup:true});
+~~~
+
+The review runs outside the transaction. The write checks the current
+catalog signature, clock, cancellation and exact previous bytes. Only one
+concurrent writer can replace those bytes. Rejection, stale state or a
+transaction abort leaves both generations alone. On success the former
+current bytes become the backup. The returned bytes and all later reads are
+copies. No external events are sent by the store. If the app stops before
+receiving the result, read the slot again and check the digest before retrying.
+
+A slot is a host-supplied string of 1 to 256 UTF-16 code units without NUL,
+scoped to the registry and original authority in the chosen database.
+Choose a separate database per application and account. Reads retrieve
+stored bytes even after revocation. Validate them under current host policy
+before use. Treat the backup as recovery input. Recovery must never lower
+the catalog checkpoint. Account for local quotas, origin storage eviction
+and backups independently. Local storage cannot enforce ownership between
+machines or protect against an untrusted host.
+
+The existing three checkpoint operations suffice for ordinary transfers.
+To implement the optional transaction on a custom store, also supply
+`loadDocument(scope, slot, backup)` and `commitDocument(scope, slot, change)`.
+Read returns a byte array or `null` if missing. In one atomic write compare
+`change.signature` and `change.previous` against the current head and slot,
+check the stored clock high-water mark and call `change.guard()` synchronously
+just before replacing the slot with `change.document`. Retain the prior
+generation. Resolve to exactly `true` only after the write commits. Abort
+on any exception and return false on a conflict. Keep host callbacks and
+external effects outside this transaction.
+
 ## Explicit unsigned work
 
 For local authoring, call `createSandbox({local:true})`, skip `refresh`,

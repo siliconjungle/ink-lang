@@ -211,6 +211,24 @@ fn review_rejection_cancellation_stale_writer_and_revocation_cannot_publish() {
 )]
 fn bad_bindings_embedded_sessions_and_incompatible_outputs_fail_closed() {
     let f = Fixture::publish().unwrap();
+    let cli = f.dir().join("cli.inkpkg");
+    assert!(std::process::Command::new(EXE)
+        .args(["package", "pack", "examples/packages/migrate", "-o"])
+        .arg(&cli)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert_eq!(fs::read(cli).unwrap(), f.bytes);
+    assert_ne!(f.pin, f.transport);
+    let signed = f.offline().unwrap();
+    let receipt = signed.verify_package(&f.bytes, &f.pin).unwrap();
+    assert_eq!(receipt.release.sha256, f.transport);
+    assert!(signed.verify_package(&f.bytes, &f.transport).is_err());
+    let compact =
+        serde_json::to_vec(&serde_json::from_slice::<packages::Archive>(&f.bytes).unwrap())
+            .unwrap();
+    assert!(signed.verify_package(&compact, &f.pin).is_err());
     let pool = pool();
     let client = f.offline().unwrap();
     let (mut c, doc) = original();

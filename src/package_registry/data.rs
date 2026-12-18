@@ -106,6 +106,19 @@ pub struct VerifiedData {
     pub document: Document,
     pub items: Vec<Item>,
 }
+impl VerifiedData {
+    /// A trusted host chooses the roots after verifying the entire pack.
+    /// Retain the receipt for the full original data release.
+    pub fn select<'a>(mut self, roots: impl IntoIterator<Item = &'a str>) -> LangResult<Self> {
+        self.document = self.document.select(roots)?;
+        if self.document.entries.is_empty() {
+            return Err("empty signed selection".into());
+        }
+        self.items
+            .retain(|i| self.document.entries.contains_key(&i.key));
+        Ok(self)
+    }
+}
 
 struct Codec {
     definition: Definition,
@@ -117,7 +130,7 @@ pub struct Profile {
     codecs: BTreeMap<String, BTreeMap<u32, Codec>>,
 }
 
-fn charge(v: &Value, left: &mut usize) -> LangResult<()> {
+pub(crate) fn charge(v: &Value, left: &mut usize) -> LangResult<()> {
     *left = left.checked_sub(1).ok_or("data value budget exhausted")?;
     match v {
         Value::Array(a) => a.iter().try_for_each(|v| charge(v, left)),
@@ -126,33 +139,39 @@ fn charge(v: &Value, left: &mut usize) -> LangResult<()> {
     }
 }
 
+/// Validate one host-provided release closure at a time. Each version may
+/// import a different set of dependencies. Never merge their symbol tables.
+pub(crate) fn import_interfaces(schemas: &mut Schemas, api: &[u8]) -> LangResult<()> {
+    let files: Vec<packages::Interface> =
+        if api.iter().find(|c| !c.is_ascii_whitespace()) == Some(&b'[') {
+            decode(api, MAX_CATALOG)?
+        } else {
+            vec![decode(api, MAX_CATALOG)?]
+        };
+    let mut by_name = BTreeMap::new();
+    for file in files {
+        file.validate_metadata()?;
+        if by_name.insert(file.name.clone(), file).is_some() {
+            return Err("duplicate host interface".into());
+        }
+    }
+    for file in by_name.values() {
+        for (name, digest) in &file.imports {
+            if by_name.get(name).map(|api| &api.api_sha256) != Some(digest) {
+                return Err("missing or different host interface".into());
+            }
+        }
+    }
+    schemas.import(&by_name)
+}
+
 impl Profile {
     /// Read an application-provided .inki file or array of .inki files.
     /// Digests detect inconsistency. The host must provision trusted metadata.
     pub fn from_interface(policy: &[u8], api: &[u8]) -> LangResult<Self> {
         let policy = decode(policy, POLICY_LIMIT)?;
-        let files: Vec<packages::Interface> =
-            if api.iter().find(|c| !c.is_ascii_whitespace()) == Some(&b'[') {
-                decode(api, MAX_CATALOG)?
-            } else {
-                vec![decode(api, MAX_CATALOG)?]
-            };
-        let mut by_name = BTreeMap::new();
-        for file in files {
-            file.validate_metadata()?;
-            if by_name.insert(file.name.clone(), file).is_some() {
-                return Err("duplicate host interface".into());
-            }
-        }
-        for file in by_name.values() {
-            for (name, digest) in &file.imports {
-                if by_name.get(name).map(|api| &api.api_sha256) != Some(digest) {
-                    return Err("missing or different host interface".into());
-                }
-            }
-        }
         let mut schemas = Schemas::default();
-        schemas.import(&by_name)?;
+        import_interfaces(&mut schemas, api)?;
         Self::new(policy, &schemas)
     }
 

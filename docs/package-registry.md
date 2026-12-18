@@ -63,6 +63,11 @@ sandbox's independent `package_sha256` policy pin from the inspected
 canonical package. Reformatting JSON can change the former while leaving the
 latter unchanged.
 
+In Rust, `verify_package(bytes, package_sha256)` checks both identities.
+Its receipt refers to the signed file. For exact release selection, use
+`fetch` with the original byte digest. Always recheck permission before
+publication, including on a retained worker.
+
 For authoring with a reviewed dependency, use `ink registry vendor` with the
 same arguments as `fetch` and `-o FRESH_DIRECTORY`. It writes the locked
 closure into the [local resolver layout](packages.md) with a copy of the

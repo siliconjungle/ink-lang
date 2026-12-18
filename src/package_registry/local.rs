@@ -420,7 +420,10 @@ pub(crate) struct AdmissionWindow {
 impl AdmissionWindow {
     /// Keep a concurrent refresh or rotation from overtaking a local commit.
     /// This lock is non-blocking. Never hold it across application callbacks.
-    pub(crate) fn lock_checkpoints(&self, other: Option<&Self>) -> LangResult<(File, Option<File>)> {
+    pub(crate) fn lock_checkpoints(
+        &self,
+        other: Option<&Self>,
+    ) -> LangResult<(File, Option<File>)> {
         let first = lock(&self.cache.0)?;
         let second = other
             .filter(|w| w.cache.0 != self.cache.0)
@@ -553,6 +556,11 @@ impl<'a> Client<'a> {
     }
     pub fn verify_archive(&self, bytes: &[u8]) -> LangResult<Receipt> {
         let receipt = self.catalog.verify_archive(bytes)?;
+        self.ensure_fresh(self.window.observed)?;
+        Ok(receipt)
+    }
+    pub fn verify_package(&self, bytes: &[u8], package_sha256: &str) -> LangResult<Receipt> {
+        let receipt = self.catalog.verify_package(bytes, package_sha256)?;
         self.ensure_fresh(self.window.observed)?;
         Ok(receipt)
     }

@@ -150,7 +150,9 @@ and Node, the [supervised worker](docs/desktop-sandbox.md) for desktop
 processes and [portable data](docs/portable-data.md) for schema upgrades.
 [Signed transfers](docs/portable-data.md#transfer-signed-records) let the
 destination install selected records directly or use separately authorized
-Ink functions to migrate them before accepting the save.
+Ink functions to migrate them before accepting the save. In the
+[offline transfer example](examples/transfers/README.md), select linked
+records, compare schema versions and revoke a publisher during review.
 [Package composition](docs/composition.md) checks the types and grants for
 an entire plan, keeps each package in its own sandbox and commits the
 proposed state and events together.

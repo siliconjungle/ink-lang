@@ -3,14 +3,14 @@
 //! old value reaches a migration function. It cannot select code or links.
 
 use super::{
-    migration, Admission, Catalog, Document, Migration, Opened, Plan, SignedSelection, Store,
+    converter, migration, Admission, Catalog, Document, Migration, Opened, Plan, SignedSelection,
+    Store,
 };
 use crate::{
     package_registry::{AdmissionWindow, Client, Receipt},
     sandbox::{
         guest_digest,
         process::{Mode, ProcessLimits, Worker, WorkerPool},
-        Rights,
     },
 };
 use ink_core::LangResult;
@@ -109,13 +109,7 @@ impl<'a> Workers<'a> {
                 return Err("missing schema or duplicate migration binding".into());
             }
             let policy = &member.policy;
-            policy.limits.validate()?;
-            if policy.entries.len() != 1
-                || !policy.channels.is_empty()
-                || policy.entries.values().any(|v| *v != Rights::default())
-            {
-                return Err("migration requires a single effect-free grant".into());
-            }
+            converter::pure_entry(policy)?;
             if member.archive.len() > bytes.min(policy.limits.archive_bytes as usize) {
                 return Err("migration archive budget exceeded".into());
             }
@@ -123,10 +117,7 @@ impl<'a> Workers<'a> {
             memory = memory
                 .checked_sub(u64::from(policy.limits.memory_bytes))
                 .ok_or("aggregate migration memory limit exceeded")?;
-            let receipt = client.verify_archive(member.archive)?;
-            if receipt.release.sha256 != policy.package_sha256 {
-                return Err("migration archive differs from host pin".into());
-            }
+            let receipt = client.verify_package(member.archive, &policy.package_sha256)?;
             session.receipts.insert(edge.clone(), receipt);
         }
         for (edge, member) in members {
@@ -141,22 +132,9 @@ impl<'a> Workers<'a> {
             if worker.isolation().is_none() || worker.guest_sha256() != guest_digest() {
                 return Err("expected a restricted worker with the same compiler guest".into());
             }
-            let entry = member
-                .policy
-                .entries
-                .keys()
-                .next()
-                .ok_or("missing migration grant")?
-                .clone();
+            let entry = converter::pure_entry(&member.policy)?;
             let report = worker.open(member.archive, &member.policy, None)?.report;
-            if report.package_sha256 != member.policy.package_sha256
-                || !report
-                    .entries
-                    .get(&entry)
-                    .is_some_and(|e| e.kind == "fn" && e.requires == Rights::default())
-            {
-                return Err("expected a checked pure migration function".into());
-            }
+            converter::check_converter(&report, &entry, &member.policy.package_sha256)?;
             session.methods.insert(edge, Bound { worker, entry });
         }
         session.current()?;

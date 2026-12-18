@@ -37,6 +37,7 @@ pub struct Fixture {
     pub publisher: String,
     pub bytes: Vec<u8>,
     pub pin: String,
+    pub transport: String,
 }
 impl Fixture {
     pub fn publish() -> LangResult<Self> {
@@ -68,8 +69,12 @@ impl Fixture {
         )?;
         let archive = packages::open(Path::new("examples/packages/migrate"), None)?;
         let pin = archive.identity()?;
-        let bytes = serde_json::to_vec(&archive).map_err(|e| e.to_string())?;
+        // Match the file emitted by ink package pack. Its formatting has no
+        // bearing on the independent canonical policy pin.
+        let mut bytes = serde_json::to_vec_pretty(&archive).map_err(|e| e.to_string())?;
+        bytes.push(b'\n');
         let signed = Attestation::sign(&bytes, &author)?;
+        let transport = signed.release.sha256.clone();
         origin.update(
             &operator,
             now()?,
@@ -85,10 +90,13 @@ impl Fixture {
         Client::connect(Some(&origin), &trust, &cache, now()?)?.fetch(
             NAME,
             &version,
-            Some(&pin),
+            Some(&transport),
         )?;
-        let (bytes, _) =
-            Client::connect(None, &trust, &cache, now()?)?.fetch(NAME, &version, Some(&pin))?;
+        let (bytes, _) = Client::connect(None, &trust, &cache, now()?)?.fetch(
+            NAME,
+            &version,
+            Some(&transport),
+        )?;
         Ok(Self {
             root,
             operator,
@@ -97,6 +105,7 @@ impl Fixture {
             publisher,
             bytes,
             pin,
+            transport,
         })
     }
     pub fn dir(&self) -> &Path {
@@ -144,7 +153,7 @@ impl Fixture {
         Ok((pin, publisher))
     }
     pub fn revoke(&self) -> LangResult<()> {
-        self.revoke_publisher(&self.publisher, &self.pin)
+        self.revoke_publisher(&self.publisher, &self.transport)
     }
     pub fn revoke_publisher(&self, publisher: &str, pin: &str) -> LangResult<()> {
         self.origin.update(

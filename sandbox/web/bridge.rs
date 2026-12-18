@@ -10,10 +10,16 @@ use std::collections::BTreeMap;
 #[path = "authority.rs"]
 mod authority;
 #[cfg(target_arch = "wasm32")]
+#[path = "delivery.rs"]
+mod delivery;
+#[cfg(target_arch = "wasm32")]
 #[path = "field.rs"]
 mod field;
 #[path = "graph.rs"]
 mod graph;
+#[cfg(target_arch = "wasm32")]
+#[path = "transfer.rs"]
+mod transfer;
 use composition::{Budget, Composition, Plan};
 
 pub(super) const CAP: [usize; 3] = [6 << 20, 16 << 20, 24 << 20];
@@ -60,6 +66,18 @@ enum Command {
         budget: usize,
         sha256: Option<String>,
     },
+    #[cfg(target_arch = "wasm32")]
+    OpenTransfer {
+        config: transfer::Config,
+        interfaces: Vec<usize>,
+        bindings: Vec<transfer::Binding>,
+    },
+    #[cfg(target_arch = "wasm32")]
+    Transfer {
+        pin: String,
+        roots: Vec<String>,
+        preflight: bool,
+    },
     Propose {
         entry: String,
         arguments: Value,
@@ -100,6 +118,8 @@ pub(super) struct Host {
     graph: Option<Composition>,
     #[cfg(target_arch = "wasm32")]
     field: Option<crate::generation::plan::Prepared>,
+    #[cfg(target_arch = "wasm32")]
+    transfer: Option<transfer::Prepared>,
 }
 pub(super) enum Reply {
     Json(Vec<u8>),
@@ -125,6 +145,17 @@ impl Host {
         Ok(())
     }
     fn check_input(&self, now: u64, bytes: &[u8], limits: &Limits) -> Result<Option<Receipt>> {
+        self.check_slot(bytes, limits)?;
+        self.registry
+            .current(now)?
+            .map(|v| v.verify_archive(bytes))
+            .transpose()
+    }
+    fn check_slot(&self, bytes: &[u8], limits: &Limits) -> Result<()> {
+        #[cfg(target_arch = "wasm32")]
+        if self.transfer.is_some() {
+            return Err("close the transfer worker before switching packages".into());
+        }
         #[cfg(target_arch = "wasm32")]
         if self.field.is_some() {
             return Err("close the field worker before switching packages".into());
@@ -136,10 +167,7 @@ impl Host {
         if bytes.len() > limits.archive_bytes as usize {
             return Err("archive exceeds sandbox limit".into());
         }
-        self.registry
-            .current(now)?
-            .map(|v| v.verify_archive(bytes))
-            .transpose()
+        Ok(())
     }
     fn session(&mut self) -> Result<&mut Session> {
         self.session
@@ -208,6 +236,7 @@ impl Host {
                     #[cfg(target_arch = "wasm32")]
                     {
                         self.field = None;
+                        self.transfer = None;
                     }
                     if let Some(session) = &mut self.session {
                         session.disable();
@@ -263,6 +292,18 @@ impl Host {
                 budget,
                 sha256,
             } => self.generate(now, plan, budget, sha256, aux),
+            #[cfg(target_arch = "wasm32")]
+            Command::OpenTransfer {
+                config,
+                interfaces,
+                bindings,
+            } => self.open_transfer(now, config, interfaces, bindings, payload, aux),
+            #[cfg(target_arch = "wasm32")]
+            Command::Transfer {
+                pin,
+                roots,
+                preflight,
+            } => self.transfer(now, pin, roots, payload, aux, preflight),
             Command::Compose {
                 plan,
                 bindings,
