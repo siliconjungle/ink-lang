@@ -150,7 +150,9 @@ proposed state and events together.
 [Generation](docs/generation.md) covers named streams, constraint search and
 incremental recomputation of authored and generated data.
 
-Build with Git and Rust/Cargo:
+For the compiler and sandbox alone, the [small source checkout](docs/installation.md#build-without-the-proof-store)
+skips the proof store, proof archives and historical benchmarks.
+Use the full checkout below for authoring and repository-wide tests.
 
 ```sh
 git clone --recurse-submodules https://github.com/siliconjungle/ink-lang.git

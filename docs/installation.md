@@ -1,7 +1,8 @@
 # Installation and inspection
 
-Build the distribution from a recursive clone. Rust/Cargo and Git are needed to
-build it; the optional planner and proof producer use Python 3.10 or newer.
+The compiler and sandbox can be [built without the proof store](#build-without-the-proof-store).
+For the full authoring distribution, start with a recursive clone. The build
+uses Git, Rust and Cargo. The installer uses Python 3.10 or newer.
 
 ```sh
 git clone --recurse-submodules https://github.com/siliconjungle/ink-lang.git
@@ -63,6 +64,51 @@ fallback. Use ordinary export for older layouts when this bounded walk fails.
 For broad searches, `python3 -m ink_knowledge` also accepts `--index-dir PATH`
 to keep the disposable index outside the canonical store. See the
 [knowledge export guide](../knowledge/docs/subset-exports.md).
+
+## Build without the proof store
+
+Use a fresh directory and a Git server that supports partial clones. The compiler
+embeds standard Ink modules from the pinned knowledge repository. A sparse
+checkout of that repository supplies the modules and their license notices.
+This also omits the distribution's benchmark inputs and historical reports.
+
+~~~sh
+git clone --depth=1 --filter=blob:none --sparse https://github.com/siliconjungle/ink-lang.git ink-compiler
+cd ink-compiler
+git sparse-checkout set --no-cone '/*' '!/reports/' '!/bench/'
+git submodule update --init --depth=1 -- abi native-support planner runtime lowerings
+git submodule init knowledge
+git clone --depth=1 --filter=blob:none --no-checkout "$(git config submodule.knowledge.url)" knowledge
+pin=$(git rev-parse HEAD:knowledge)
+git -C knowledge fetch --depth=1 origin "$pin"
+git -C knowledge sparse-checkout set --no-cone '/LICENSE' '/libraries/LIBM-NOTICE.md' '/libraries/*.ink'
+git -C knowledge checkout --detach "$pin"
+~~~
+
+The knowledge revision comes from the distribution's Git tree. When updating
+the distribution, refresh the submodule pins and repeat the knowledge fetch and
+checkout steps with the new pin. For the full test suite, proof authoring or
+discovery against a local database, use the full checkout above.
+
+To include the restricted guest, install the Wasm standard library and fetch
+the locked Rust dependencies. The subsequent build and packaging can run offline.
+
+~~~sh
+rustup target add wasm32-unknown-unknown
+cargo fetch --locked
+cargo fetch --locked --manifest-path sandbox/guest/Cargo.toml --target wasm32-unknown-unknown
+cargo build --frozen --release --bin ink --features bundled-sandbox
+GIT_NO_LAZY_FETCH=1 python3 tools/install.py --profile compiler \
+    --binary target/release/ink --prefix ./build/compiler
+build/compiler/bin/ink sandbox status
+~~~
+
+On an Apple Silicon machine the filtered checkout occupied about 156 MiB
+including Git metadata, before Cargo dependencies and build outputs. A full
+developer checkout on the same machine used about 7 GiB. With lazy Git fetches
+disabled, the compiler built and installed, verified a supplied proof and replayed
+a sandbox recording. The source checkout and installed CLI contained no proof
+store, library proof archive directory or SQLite discovery index.
 
 ## Full installation
 

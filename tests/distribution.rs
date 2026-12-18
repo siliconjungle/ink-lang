@@ -40,6 +40,8 @@ fn compiler_and_tools_can_use_independent_proof_exports() {
             .arg(&install);
         if profile == "compiler" {
             command
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .env("GIT_ALLOW_PROTOCOL", "file")
                 .env("PIP_NO_INDEX", "1")
                 .env("PIP_FIND_LINKS", work.join("missing"));
         }
@@ -49,6 +51,20 @@ fn compiler_and_tools_can_use_independent_proof_exports() {
             serde_json::from_slice(&fs::read(resources.join("distribution.json")).unwrap())
                 .unwrap();
         assert_eq!(manifest["profile"], profile);
+        assert!(resources.join("LICENSE").is_file());
+        if profile == "compiler" {
+            for name in ["LICENSE", "libraries/LIBM-NOTICE.md"] {
+                assert_eq!(
+                    fs::read(resources.join("licenses/knowledge").join(name)).unwrap(),
+                    success(
+                        Command::new("git")
+                            .current_dir(root.join("knowledge"))
+                            .env("GIT_NO_LAZY_FETCH", "1")
+                            .args(["show", &format!("HEAD:{name}")])
+                    )
+                );
+            }
+        }
         assert!(!resources.join("knowledge/store").exists());
         assert!(!resources.join("knowledge/libraries/proofs").exists());
         assert!(!resources.join("knowledge/index.sqlite").exists());

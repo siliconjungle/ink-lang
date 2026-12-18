@@ -52,6 +52,22 @@ def write_manifest(resources, metadata):
         out.write('\n  }\n}\n')
 
 
+def notice(repo, name, destination):
+    # In a filtered clone even a path-limited Git archive can prefetch unrelated
+    # blobs. Copy only the regular file named by this committed tree entry.
+    entry = git(repo, 'ls-tree', '-z', 'HEAD', '--', ':(literal)' + name)
+    info, _, path = entry.partition(b'\t')
+    fields = info.split()
+    if (path != os.fsencode(name) + b'\0' or len(fields) != 3 or
+            fields[0] not in (b'100644', b'100755') or fields[1] != b'blob'):
+        raise ValueError(f'expected committed notice file: {name}')
+    output = destination / name
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open('xb') as out:
+        subprocess.run(['git', '-C', str(repo), 'cat-file', 'blob', fields[2].decode('ascii')],
+                       stdout=out, check=True)
+
+
 def committed(repo, paths, destination):
     # Stream committed blobs from a fixed revision. A large store must not
     # require an in-memory copy of the archive, even for a full installation.
@@ -128,15 +144,15 @@ def main():
         if not binary.is_file():
             raise ValueError('installation did not produce the Ink executable')
         resources = stage / 'share' / 'ink'
-        committed(root, ['LICENSE'], resources)
+        notice(root, 'LICENSE', resources)
         for package in ['abi', 'native-support', 'runtime', 'lowerings/rust',
                         'lowerings/js', 'lowerings/wasm', 'lowerings/gpu']:
-            committed(root / package, ['LICENSE'], resources / 'licenses' / package)
+            notice(root / package, 'LICENSE', resources / 'licenses' / package)
         if args.profile == 'compiler':
             # Embedded standard modules remain available without a planner,
             # the Python dependencies, a discovery index or any proof corpus.
-            committed(root / 'knowledge', ['LICENSE', 'libraries/LIBM-NOTICE.md'],
-                      resources / 'licenses' / 'knowledge')
+            for name in ['LICENSE', 'libraries/LIBM-NOTICE.md']:
+                notice(root / 'knowledge', name, resources / 'licenses' / 'knowledge')
         else:
             authoring(root, resources, args.profile)
         manifest = dict(schema=1, profile=args.profile,
