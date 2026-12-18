@@ -122,19 +122,28 @@ def authoring(root, resources, profile):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--prefix', type=Path, required=True, help='new, dedicated installation directory')
-    parser.add_argument('--binary', type=Path, help='package an already-built CLI instead of running cargo install')
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument('--binary', type=Path, help='package an already-built CLI instead of running cargo install')
+    source.add_argument('--bundled-sandbox', action='store_true',
+                        help='require a sandbox compiler guest when building (default: auto-detect Wasm support)')
     parser.add_argument('--profile', choices=['compiler', 'tools', 'full'], default='full',
                         help='compiler only, authoring tools with an external proof store, or the full pinned distribution')
     parser.add_argument('--cargo', default=os.environ.get('INK_CARGO', 'cargo'))
     args = parser.parse_args()
-    pinned = any(k in os.environ for k in ("INK_BUILD_GUEST_FILE", "INK_BUILD_GUEST_PIN"))
-    if args.binary and pinned:
+    guest_file = "INK_BUILD_GUEST_FILE" in os.environ
+    guest_pin = "INK_BUILD_GUEST_PIN" in os.environ
+    if args.binary and (guest_file or guest_pin):
         parser.error("guest pins apply at build time. Unset them before copying an existing --binary")
+    if guest_file != guest_pin:
+        parser.error("supply both INK_BUILD_GUEST_FILE and INK_BUILD_GUEST_PIN")
+    require_guest = args.bundled_sandbox or guest_pin
+    if require_guest and "INK_SKIP_SANDBOX_BUILD" in os.environ:
+        parser.error("unset INK_SKIP_SANDBOX_BUILD before requiring a sandbox compiler guest")
     root = Path(__file__).resolve().parents[1]
     packages = {name: git(root / name, 'rev-parse', 'HEAD').decode().strip() for name in ['planner', 'knowledge']}
     for name, revision in packages.items():
-        pinned = git(root, 'ls-tree', 'HEAD', name).decode().split()
-        if len(pinned) < 3 or pinned[2] != revision:
+        entry = git(root, 'ls-tree', 'HEAD', name).decode().split()
+        if len(entry) < 3 or entry[2] != revision:
             parser.error(f'{name} checkout differs from the distribution pin; run git submodule update --init {name}')
     prefix = args.prefix.expanduser().absolute()
     if prefix.exists():
@@ -149,7 +158,7 @@ def main():
         else:
             build_env = dict(portable_env(root, native=True), PATH=str(stage / 'bin') + os.pathsep + os.environ.get('PATH', ''))
             command = [args.cargo, 'install', '--path', str(root), '--locked', '--bin', 'ink', '--root', str(stage)]
-            if pinned:
+            if require_guest:
                 command.extend(['--features', 'bundled-sandbox'])
             subprocess.run(command, check=True, env=build_env)
         if not binary.is_file():

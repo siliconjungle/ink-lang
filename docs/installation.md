@@ -22,8 +22,7 @@ ink doctor
 | `--profile full` (default) | Tools plus the pinned store and library proof archives | Self-contained authoring and research |
 
 The standard library is embedded in the executable. The compiler profile
-skips pip and installs no planner or proof database. For restricted execution
-provide a compiler built with the [bundled guest](sandbox.md). The tools
+skips pip and installs no planner or proof database. The tools
 profile omits `knowledge/store` and `knowledge/libraries/proofs`. It still carries
 producer inputs and examples. Supply any specific library archives a workflow
 requires separately. All profiles can use a trusted prebuilt `--binary`.
@@ -111,7 +110,9 @@ path remapping leaves authored string literals and explicit diagnostics intact.
 Use a fresh directory and a Git server that supports partial clones. The compiler
 embeds standard Ink modules from the pinned knowledge repository. A sparse
 checkout of that repository supplies the modules and their license notices.
-This also omits the distribution's benchmark inputs and historical reports.
+Include its root `.gitignore` so Git can check the working tree offline.
+Git 2.43 can otherwise try to fetch that file during installation.
+This checkout also omits the distribution's benchmark inputs and historical reports.
 
 ~~~sh
 git clone --depth=1 --filter=blob:none --sparse https://github.com/siliconjungle/ink-lang.git ink-compiler
@@ -122,7 +123,7 @@ git submodule init knowledge
 git clone --depth=1 --filter=blob:none --no-checkout "$(git config submodule.knowledge.url)" knowledge
 pin=$(git rev-parse HEAD:knowledge)
 git -C knowledge fetch --depth=1 origin "$pin"
-git -C knowledge sparse-checkout set --no-cone '/LICENSE' '/libraries/LIBM-NOTICE.md' '/libraries/*.ink'
+git -C knowledge sparse-checkout set --no-cone '/.gitignore' '/LICENSE' '/libraries/LIBM-NOTICE.md' '/libraries/*.ink'
 git -C knowledge checkout --detach "$pin"
 ~~~
 
@@ -131,20 +132,40 @@ the distribution, refresh the submodule pins and repeat the knowledge fetch and
 checkout steps with the new pin. For the full test suite, proof authoring or
 discovery against a local database, use the full checkout above.
 
-To include the restricted guest, install the Wasm standard library and fetch
-the locked Rust dependencies. The subsequent build and packaging can run offline.
+### Choose sandbox support
+
+The installation profile selects data files. Choose the compiler guest
+separately. This works with a recursive checkout or the sparse checkout above.
+
+| Building with `tools/install.py` | Result |
+| --- | --- |
+| Default | Build the guest if Rust has the Wasm standard library. Without that target, the CLI can still run trusted local programs and verify supplied proofs. |
+| `--bundled-sandbox` | Require the guest. Installation fails if the build cannot include it. Use this for a host that accepts third-party packages. |
+| Both [trusted guest settings](sandbox.md#share-a-trusted-compiler-across-release-targets) | Require the pinned guest. The build checks its bytes and compiler source identity. |
+| `INK_SKIP_SANDBOX_BUILD=1` | Omit the guest for local development. Unset this variable before requiring or pinning a guest. |
+| `--binary PATH` | Copy an existing executable with its existing capabilities. Build flags and guest pins cannot change it. |
+
+To require the guest, install the Wasm standard library and fetch the locked
+Rust dependencies. The subsequent build and packaging can run offline.
 
 ~~~sh
 rustup target add wasm32-unknown-unknown
 cargo fetch --locked
 cargo fetch --locked --manifest-path sandbox/guest/Cargo.toml --target wasm32-unknown-unknown
-cargo build --frozen --release --bin ink --features bundled-sandbox
-GIT_NO_LAZY_FETCH=1 python3 tools/install.py --profile compiler \
-    --binary target/release/ink --prefix ./build/compiler
+CARGO_NET_OFFLINE=true GIT_NO_LAZY_FETCH=1 python3 tools/install.py \
+    --profile compiler --bundled-sandbox --prefix ./build/compiler
 build/compiler/bin/ink sandbox status
 ~~~
 
-On a host with [native isolation](desktop-sandbox.md), you can now exercise
+Check for `"available": true` in the status output. A compiler without a
+guest refuses sandbox execution. Never fall back to running unknown source
+with the ordinary CLI. Before accepting untrusted input, also run
+`build/compiler/bin/ink sandbox doctor` in the deployed host environment.
+The guest and the [native isolation layer](desktop-sandbox.md) are separate
+requirements. A terminal check cannot establish that an application with
+different process restrictions can start its workers.
+
+On a host with both capabilities, you can exercise
 [local publication, cold restore and revocation](../examples/composition/README.md)
 without downloading a proof database.
 
