@@ -20,7 +20,14 @@ fn series(bindings: usize) -> String {
 
 #[test]
 fn sequential_scope_keeps_wrapping_and_snapshot_parity() {
-    let source = series(MAX_LEADING_BINDINGS);
+    let mut source = series(MAX_LEADING_BINDINGS);
+    // Tail calls take a separate lowering path. Each initializer must read
+    // the previous binding, and only the final value crosses the back edge.
+    source.push_str("fn advance(n:u32,x:u32)->u32{\n");
+    for _ in 0..MAX_LEADING_BINDINGS {
+        source.push_str("let x:u32=x+1;\n");
+    }
+    source.push_str("return choose(n>0,advance(n-1,x),x);}\n");
     let module = CheckedModule::from_source(syntax::parse(&source).unwrap()).unwrap();
     let module = CheckedModule::from_bytes(&module.bytes().unwrap()).unwrap();
     let runtime = Runtime::from_checked(&module).unwrap();
@@ -34,6 +41,19 @@ fn sequential_scope_keeps_wrapping_and_snapshot_parity() {
             eval::Value::U32(n.wrapping_add(MAX_LEADING_BINDINGS as u32))
         );
         steps.push(json!({"pure":"series","args":[n],"expect_gpu":true}));
+        replies.push(json!({"reply":{"value":result.json()},"snapshot":runtime.checkpoint_portable().unwrap()}));
+    }
+    for (rounds, value) in [(0, u32::MAX), (1, 7), (31, u32::MAX - 20)] {
+        let result = eval::call_checked(
+            &module,
+            "advance",
+            vec![eval::Value::U32(rounds), eval::Value::U32(value)],
+            &mut 200_000,
+        )
+        .unwrap();
+        let increment = (rounds + 1) * MAX_LEADING_BINDINGS as u32;
+        assert_eq!(result, eval::Value::U32(value.wrapping_add(increment)));
+        steps.push(json!({"pure":"advance","args":[rounds,value],"cpu_only":true}));
         replies.push(json!({"reply":{"value":result.json()},"snapshot":runtime.checkpoint_portable().unwrap()}));
     }
     parity::conformance_checked("binding-limit-parity", &module, &source, steps, replies);
