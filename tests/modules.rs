@@ -416,7 +416,60 @@ fn large_linked_graphs_keep_a_file_limit() {
     }
     fs::write(&entry, imports).unwrap();
     assert_eq!(
-        modules::load(&entry).err().unwrap(),
+        modules::load_with_limits(&entry, modules::ModuleLimits::RESTRICTED).err().unwrap(),
         "module graph exceeds 128 files"
     );
+    assert_eq!(modules::load(&entry).unwrap().files.len(), 129);
+}
+
+#[test]
+fn trusted_and_restricted_sources_have_independent_limits() {
+    use modules::{load_with_limits, ModuleLimits};
+    let directory = Path::new("build/module-byte-limits");
+    fs::create_dir_all(directory).unwrap();
+    let entry = directory.join("entry.ink");
+    let mut source = String::from("module main;\n");
+    for i in 0..4 {
+        let file = format!("dep{i}.ink");
+        source.push_str(&format!("import \"{file}\" as dep{i};\n"));
+        fs::write(directory.join(file), format!("module dep{i}; //{}", " ".repeat(1_000_001))).unwrap();
+    }
+    fs::write(&entry, &source).unwrap();
+    assert_eq!(modules::load(&entry).unwrap().files.len(), 5);
+    for limits in [
+        ModuleLimits::RESTRICTED,
+        ModuleLimits { total_bytes: 4_000_000, ..ModuleLimits::default() },
+        ModuleLimits { tokens: 4, ..ModuleLimits::default() },
+    ] {
+        assert!(load_with_limits(&entry, limits).err().unwrap().contains("limit"));
+    }
+    // A duplicate import costs one file. The next byte over a closed budget fails.
+    let source = "module main; import \"a.ink\" as one; import \"a.ink\" as two;";
+    fs::write(&entry, source).unwrap();
+    fs::write(directory.join("a.ink"), "module A;").unwrap();
+    let mut exact = ModuleLimits { files:2, total_bytes:source.len()+9, ..ModuleLimits::default() };
+    assert!(load_with_limits(&entry,exact).is_ok());
+    exact.total_bytes -= 1;
+    assert!(load_with_limits(&entry,exact).is_err());
+}
+
+#[test]
+fn a_long_import_chain_uses_a_bounded_iterative_walk() {
+    use modules::{load_from, ModuleLimits, Sources};
+    use std::path::PathBuf;
+    struct Chain;
+    impl Sources for Chain {
+        fn resolve(&self, _: Option<&Path>, name: &Path) -> Result<PathBuf,String> {
+            Ok(name.to_owned())
+        }
+        fn read(&self, path: &Path, _:usize) -> Result<String,String> {
+            let i:usize=path.to_str().unwrap().parse().unwrap();
+            Ok(if i == 2000 { "module done;".into() }
+                else { format!("module file{i}; import \"{}\" as next;", i+1) })
+        }
+    }
+    let loaded = load_from("0",&Chain,ModuleLimits::default()).unwrap();
+    assert_eq!(loaded.files.len(),2001);
+    assert_eq!(loaded.files.last().unwrap().module,"done");
+    assert!(load_from("",&Chain,ModuleLimits::default()).is_err());
 }

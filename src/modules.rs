@@ -7,8 +7,78 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
 };
-const MAX_FILES: usize = 128;
-const MAX_TOTAL: usize = 4_000_000;
+/// Resource policy for a single compilation. Permissions are separate from limits.
+/// Hosts may lower these ceilings; neither a manifest nor imported code can raise them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ModuleLimits {
+    pub files: usize,
+    pub file_bytes: usize,
+    pub total_bytes: usize,
+    pub tokens: usize,
+}
+
+impl ModuleLimits {
+    pub const DEVELOPMENT: Self = Self {
+        files: 8192,
+        file_bytes: 16_000_000,
+        total_bytes: 256_000_000,
+        tokens: 8_000_000,
+    };
+    pub const RESTRICTED: Self = Self {
+        files: 128,
+        file_bytes: 1_000_000,
+        total_bytes: 4_000_000,
+        tokens: 300_000,
+    };
+}
+
+impl Default for ModuleLimits {
+    fn default() -> Self {
+        Self::DEVELOPMENT
+    }
+}
+
+/// The host supplies an immutable source view or its own filesystem resolution.
+/// Standard modules always come from the compiler. A provider never grants
+/// type, effect, termination or optimisation authority.
+pub trait Sources {
+    fn resolve(&self, from: Option<&Path>, import: &Path) -> LangResult<PathBuf>;
+    fn read(&self, path: &Path, limit: usize) -> LangResult<String>;
+    fn identity(&self, _path: &Path, module: &str) -> LangResult<String> {
+        Ok(module.to_owned())
+    }
+    fn allow(&self, _from: &Path, _target: &Path, _name: &str) -> bool {
+        true
+    }
+}
+
+pub struct FileSources;
+impl Sources for FileSources {
+    fn resolve(&self, from: Option<&Path>, import: &Path) -> LangResult<PathBuf> {
+        let path = from
+            .and_then(Path::parent)
+            .unwrap_or(Path::new(""))
+            .join(import);
+        fs::canonicalize(&path).map_err(|e| format!("{}: {e}", path.display()))
+    }
+    fn read(&self, path: &Path, limit: usize) -> LangResult<String> {
+        let mut bytes = vec![];
+        fs::File::open(path)
+            .and_then(|f| {
+                f.take((limit as u64).saturating_add(1))
+                    .read_to_end(&mut bytes)
+            })
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if bytes.len() > limit {
+            return Err(format!(
+                "{}: module source size limit exceeded ({limit} bytes available)",
+                path.display()
+            ));
+        }
+        String::from_utf8(bytes).map_err(|_| format!("{}: source must be UTF-8", path.display()))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SourceFile {
     pub path: PathBuf,
@@ -79,7 +149,7 @@ struct Token {
 }
 // Only dependency headers and qualified names are recognized here; the core parser
 // owns the language grammar. Strings/comments are preserved verbatim.
-fn tokens(s: &str) -> LangResult<Vec<Token>> {
+fn tokens(s: &str, limit: usize) -> LangResult<Vec<Token>> {
     let bytes = s.as_bytes();
     let mut i = 0;
     let mut out = vec![];
@@ -100,6 +170,9 @@ fn tokens(s: &str) -> LangResult<Vec<Token>> {
                 i += 1;
             }
             continue;
+        }
+        if out.len() >= limit {
+            return Err(format!("module token limit exceeded at byte {i}"));
         }
         let start = i;
         if bytes[i] == b'"' {
@@ -163,8 +236,8 @@ struct Node {
     records: BTreeSet<String>,
     has_abstract_records: bool,
 }
-fn header(path: PathBuf, text: String) -> LangResult<Node> {
-    let ts = tokens(&text)?;
+fn header(path: PathBuf, text: String, token_limit: usize) -> LangResult<Node> {
+    let ts = tokens(&text, token_limit.min(MAX_SOURCE_TOKENS))?;
     let mut at = 0;
     if ts.first().map(|t| t.text.as_str()) != Some("module") {
         return Err("expected module declaration".into());
@@ -224,21 +297,43 @@ fn header(path: PathBuf, text: String) -> LangResult<Node> {
             end,
         });
     }
-    let private_states=ts.windows(3).filter(|w|w[0].text=="private" && w[1].text=="state").map(|w|w[2].text.clone())
-        .chain(ts.windows(4).filter(|w| w[0].text=="private" && w[1].text=="trainable" && w[2].text=="state").map(|w|w[3].text.clone())).collect();
+    let private_states = ts
+        .windows(3)
+        .filter(|w| w[0].text == "private" && w[1].text == "state")
+        .map(|w| w[2].text.clone())
+        .chain(
+            ts.windows(4)
+                .filter(|w| {
+                    w[0].text == "private" && w[1].text == "trainable" && w[2].text == "state"
+                })
+                .map(|w| w[3].text.clone()),
+        )
+        .collect();
     let mut exports = BTreeSet::new();
     let mut records = BTreeSet::new();
     let mut depth = 0i32;
     let mut declaration_start = true;
     let mut declarations = BTreeSet::new();
-    let mut has_abstract_records=false;
+    let mut has_abstract_records = false;
     for pair in ts[at..].windows(2) {
-        if depth==0 && declaration_start && pair[0].text=="abstract" {has_abstract_records=true;}
+        if depth == 0 && declaration_start && pair[0].text == "abstract" {
+            has_abstract_records = true;
+        }
         if depth == 0
             && declaration_start
             && [
-                "fn", "record", "enum", "id", "type", "state", "keep", "event", "change", "query",
-                "rule", "implementation",
+                "fn",
+                "record",
+                "enum",
+                "id",
+                "type",
+                "state",
+                "keep",
+                "event",
+                "change",
+                "query",
+                "rule",
+                "implementation",
             ]
             .contains(&pair[0].text.as_str())
         {
@@ -331,7 +426,9 @@ fn expr(
             }
         }
         Expr::Call(n, args) => {
-            if !locals.contains(n) { renamed(n, names); }
+            if !locals.contains(n) {
+                renamed(n, names);
+            }
             for a in args {
                 expr(a, names, locals, aliases)?;
             }
@@ -465,13 +562,17 @@ fn link(
         ty(&mut b.ty, names);
         expr(&mut b.value, names, &BTreeSet::new(), aliases)?;
     }
-    let measures=std::mem::take(&mut p.termination.measures);
-    for (mut name,mut measure) in measures {
-        let f=p.functions.iter().find(|f|f.name==name).ok_or("termination function missing during linking")?;
-        let locals=f.params.iter().map(|(n,_)|n.clone()).collect();
-        renamed(&mut name,names);
-        expr(&mut measure,names,&locals,aliases)?;
-        p.termination.measures.insert(name,measure);
+    let measures = std::mem::take(&mut p.termination.measures);
+    for (mut name, mut measure) in measures {
+        let f = p
+            .functions
+            .iter()
+            .find(|f| f.name == name)
+            .ok_or("termination function missing during linking")?;
+        let locals = f.params.iter().map(|(n, _)| n.clone()).collect();
+        renamed(&mut name, names);
+        expr(&mut measure, names, &locals, aliases)?;
+        p.termination.measures.insert(name, measure);
     }
     for f in &mut p.functions {
         renamed(&mut f.name, names);
@@ -495,123 +596,237 @@ fn link(
         expr(&mut r.to, names, &locals, aliases)?;
     }
     for spec in &mut p.contracts.specifications {
-        renamed(&mut spec.name,names);
-        let mut locals=params(&mut spec.params,names,aliases)?;
-        ty(&mut spec.result,names);
-        for n in spec.reads.iter_mut().chain(&mut spec.writes).chain(&mut spec.emits){renamed(n,names);}
-        for e in &mut spec.requires{expr(e,names,&locals,aliases)?;}
+        renamed(&mut spec.name, names);
+        let mut locals = params(&mut spec.params, names, aliases)?;
+        ty(&mut spec.result, names);
+        for n in spec
+            .reads
+            .iter_mut()
+            .chain(&mut spec.writes)
+            .chain(&mut spec.emits)
+        {
+            renamed(n, names);
+        }
+        for e in &mut spec.requires {
+            expr(e, names, &locals, aliases)?;
+        }
         locals.insert("result".into());
-        for e in &mut spec.ensures{expr(e,names,&locals,aliases)?;}
+        for e in &mut spec.ensures {
+            expr(e, names, &locals, aliases)?;
+        }
     }
     let invariants = std::mem::take(&mut p.contracts.value_invariants);
     for (mut name, mut predicate) in invariants {
         renamed(&mut name, names);
-        expr(&mut predicate, names, &BTreeSet::from(["value".into()]), aliases)?;
+        expr(
+            &mut predicate,
+            names,
+            &BTreeSet::from(["value".into()]),
+            aliases,
+        )?;
         p.contracts.value_invariants.insert(name, predicate);
     }
-    for imp in &mut p.contracts.implementations {renamed(&mut imp.name,names);renamed(&mut imp.specification,names);}
-    for e in &mut p.contracts.invariants{expr(e,names,&BTreeSet::new(),aliases)?;}
-    for n in &mut p.contracts.private_states{renamed(n,names);}
-    for n in p.contracts.learning.trainable.iter_mut().chain(&mut p.contracts.learning.adaptive).chain(&mut p.contracts.learning.learn) { renamed(n,names); }
+    for imp in &mut p.contracts.implementations {
+        renamed(&mut imp.name, names);
+        renamed(&mut imp.specification, names);
+    }
+    for e in &mut p.contracts.invariants {
+        expr(e, names, &BTreeSet::new(), aliases)?;
+    }
+    for n in &mut p.contracts.private_states {
+        renamed(n, names);
+    }
+    for n in p
+        .contracts
+        .learning
+        .trainable
+        .iter_mut()
+        .chain(&mut p.contracts.learning.adaptive)
+        .chain(&mut p.contracts.learning.learn)
+    {
+        renamed(n, names);
+    }
     Ok(p)
 }
-struct Loader {
+/// Embedded modules shared by the loader, API index and editor.
+pub const STANDARD: &[(&str, &str)] = &[
+    ("std:words", include_str!("../stdlib/words.ink")),
+    ("std:lists", include_str!("../stdlib/lists.ink")),
+    ("std:render", include_str!("../stdlib/render.ink")),
+    ("std:application", include_str!("../stdlib/application.ink")),
+    ("std:text", include_str!("../knowledge/libraries/text.ink")),
+    ("std:math", include_str!("../knowledge/libraries/math.ink")),
+    ("std:libm", include_str!("../knowledge/libraries/libm.ink")),
+    ("std:trig", include_str!("../knowledge/libraries/trig.ink")),
+    (
+        "std:power",
+        include_str!("../knowledge/libraries/power.ink"),
+    ),
+    (
+        "std:remainder",
+        include_str!("../knowledge/libraries/remainder.ink"),
+    ),
+    (
+        "std:approximation",
+        include_str!("../knowledge/libraries/approximation.ink"),
+    ),
+    (
+        "std:neural",
+        include_str!("../knowledge/libraries/neural.ink"),
+    ),
+    (
+        "std:learning",
+        include_str!("../knowledge/libraries/learning.ink"),
+    ),
+    (
+        "std:policy_gradient",
+        include_str!("../knowledge/libraries/policy_gradient.ink"),
+    ),
+    (
+        "std:objective",
+        include_str!("../knowledge/libraries/objective.ink"),
+    ),
+    (
+        "std:search",
+        include_str!("../knowledge/libraries/search.ink"),
+    ),
+    (
+        "std:learning_session",
+        include_str!("../knowledge/libraries/learning_session.ink"),
+    ),
+    (
+        "std:autodiff",
+        include_str!("../knowledge/libraries/autodiff.ink"),
+    ),
+    (
+        "std:prepared_text",
+        include_str!("../knowledge/libraries/prepared_text.ink"),
+    ),
+    (
+        "std:prepared_complex_text",
+        include_str!("../knowledge/libraries/prepared_complex_text.ink"),
+    ),
+    (
+        "std:bit_automata",
+        include_str!("../knowledge/libraries/bit_automata.ink"),
+    ),
+    ("std:json", include_str!("../knowledge/libraries/json.ink")),
+    (
+        "std:binary64_decimal",
+        include_str!("../knowledge/libraries/binary64_decimal.ink"),
+    ),
+];
+
+pub fn standard(name: &str) -> Option<&'static str> {
+    STANDARD
+        .iter()
+        .find_map(|(key, text)| (*key == name).then_some(*text))
+}
+
+struct Loader<'a> {
+    sources: &'a dyn Sources,
+    limits: ModuleLimits,
     nodes: Vec<Node>,
+    linked: Vec<BTreeMap<String, String>>,
     indices: BTreeMap<PathBuf, usize>,
     active: BTreeSet<PathBuf>,
     modules: BTreeMap<String, PathBuf>,
+    occupied: Option<BTreeSet<String>>,
     total: usize,
+    token_count: usize,
 }
-impl Loader {
-    fn visit(&mut self, path: PathBuf) -> LangResult<usize> {
-        let path = if path.to_string_lossy().starts_with("std:") {
-            path
-        } else {
-            fs::canonicalize(&path).map_err(|e| format!("{}: {e}", path.display()))?
-        };
-        if self.active.contains(&path) {
-            return Err(format!("import cycle through {}", path.display()));
+impl Loader<'_> {
+    // Maintain depth-first declaration order without using the native stack.
+    fn visit(&mut self, entry: &Path) -> LangResult<()> {
+        if entry.as_os_str().is_empty() {
+            return Err("empty module path".into());
         }
-        if let Some(i) = self.indices.get(&path) {
-            return Ok(*i);
+        enum Visit {
+            Open(Option<usize>, PathBuf),
+            Close(usize),
         }
-        if self.nodes.len() >= MAX_FILES {
-            return Err(format!("module graph exceeds {MAX_FILES} files"));
-        }
-        let text = match path.to_str() {
-            Some("std:words") => include_str!("../stdlib/words.ink").into(),
-            Some("std:lists") => include_str!("../stdlib/lists.ink").into(),
-            Some("std:render") => include_str!("../stdlib/render.ink").into(),
-            Some("std:application") => include_str!("../stdlib/application.ink").into(),
-            Some("std:text") => include_str!("../knowledge/libraries/text.ink").into(),
-            Some("std:math") => include_str!("../knowledge/libraries/math.ink").into(),
-            Some("std:libm") => include_str!("../knowledge/libraries/libm.ink").into(),
-            Some("std:trig") => include_str!("../knowledge/libraries/trig.ink").into(),
-            Some("std:power") => include_str!("../knowledge/libraries/power.ink").into(),
-            Some("std:remainder") => include_str!("../knowledge/libraries/remainder.ink").into(),
-            Some("std:approximation") => include_str!("../knowledge/libraries/approximation.ink").into(),
-            Some("std:neural") => include_str!("../knowledge/libraries/neural.ink").into(),
-            Some("std:learning") => include_str!("../knowledge/libraries/learning.ink").into(),
-            Some("std:policy_gradient") => include_str!("../knowledge/libraries/policy_gradient.ink").into(),
-            Some("std:objective") => include_str!("../knowledge/libraries/objective.ink").into(),
-            Some("std:search") => include_str!("../knowledge/libraries/search.ink").into(),
-            Some("std:learning_session") => include_str!("../knowledge/libraries/learning_session.ink").into(),
-            Some("std:autodiff") => include_str!("../knowledge/libraries/autodiff.ink").into(),
-            Some("std:prepared_text") => include_str!("../knowledge/libraries/prepared_text.ink").into(),
-            Some("std:prepared_complex_text") => include_str!("../knowledge/libraries/prepared_complex_text.ink").into(),
-            Some("std:bit_automata") => include_str!("../knowledge/libraries/bit_automata.ink").into(),
-            Some("std:json") => include_str!("../knowledge/libraries/json.ink").into(),
-            Some("std:binary64_decimal") => include_str!("../knowledge/libraries/binary64_decimal.ink").into(),
-            Some(s) if s.starts_with("std:") => return Err(format!("unknown standard module {s}")),
-            _ => {
-                let mut bytes = vec![];
-                fs::File::open(&path)
-                    .map_err(|e| e.to_string())?
-                    .take(1_000_001)
-                    .read_to_end(&mut bytes)
-                    .map_err(|e| e.to_string())?;
-                String::from_utf8(bytes).map_err(|_| "source must be UTF-8")?
-            }
-        };
-        if text.len() > 1_000_000 || self.total + text.len() > MAX_TOTAL {
-            return Err("module source size limit exceeded".into());
-        }
-        self.total += text.len();
-        let node = header(path.clone(), text).map_err(|e| format!("{}: {e}", path.display()))?;
-        if let Some(prior) = self.modules.insert(node.module.clone(), path.clone()) {
-            return Err(format!(
-                "module {} is declared by both {} and {}",
-                node.module,
-                prior.display(),
-                path.display()
-            ));
-        }
-        let dependencies: Vec<PathBuf> = node
-            .imports
-            .iter()
-            .map(|i| {
-                if i.path.starts_with("std:") {
-                    PathBuf::from(&i.path)
-                } else {
-                    path.parent().unwrap_or(Path::new(".")).join(&i.path)
+        let mut pending = vec![Visit::Open(None, entry.to_path_buf())];
+        while let Some(frame) = pending.pop() {
+            let (parent, import) = match frame {
+                Visit::Open(parent, import) => (parent, import),
+                Visit::Close(index) => {
+                    self.active.remove(&self.nodes[index].path);
+                    continue;
                 }
-            })
-            .collect();
-        let index = self.nodes.len();
-        self.nodes.push(node);
-        self.active.insert(path.clone());
-        let result = (|| {
-            for dependency in dependencies {
-                let i = self.visit(dependency)?;
-                self.nodes[index].deps.push(i);
+            };
+            let from = parent.map(|i: usize| self.nodes[i].path.as_path());
+            let path = if import.to_str().is_some_and(|s| s.starts_with("std:")) {
+                import
+            } else {
+                self.sources.resolve(from, &import)?
+            };
+            if self.active.contains(&path) {
+                return Err(format!("import cycle through {}", path.display()));
             }
-            Ok(index)
-        })();
-        self.active.remove(&path);
-        if result.is_ok() {
-            self.indices.insert(path, index);
+            let index = if let Some(&i) = self.indices.get(&path) {
+                i
+            } else {
+                if self.nodes.len() >= self.limits.files {
+                    return Err(format!("module graph exceeds {} files", self.limits.files));
+                }
+                let available = self
+                    .limits
+                    .file_bytes
+                    .min(self.limits.total_bytes - self.total);
+                let text = match path.to_str() {
+                    Some(n) if n.starts_with("std:") => standard(n)
+                        .ok_or_else(|| format!("unknown standard module {n}"))?
+                        .to_owned(),
+                    _ => self.sources.read(&path, available)?,
+                };
+                if text.len() > available {
+                    return Err(format!(
+                        "{}: module source size limit exceeded ({available} bytes available)",
+                        path.display()
+                    ));
+                }
+                self.total += text.len();
+                let mut node = header(path.clone(), text, self.limits.tokens - self.token_count)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                self.token_count += node.tokens.len();
+                node.module = self.sources.identity(&path, &node.module)?;
+                if let Some(prior) = self.modules.insert(node.module.clone(), path.clone()) {
+                    return Err(format!(
+                        "module {} is declared by both {} and {}",
+                        node.module,
+                        prior.display(),
+                        path.display()
+                    ));
+                }
+                let index = self.nodes.len();
+                self.active.insert(path.clone());
+                self.indices.insert(path, index);
+                pending.push(Visit::Close(index));
+                pending.extend(
+                    node.imports
+                        .iter()
+                        .rev()
+                        .map(|i| Visit::Open(Some(index), PathBuf::from(&i.path))),
+                );
+                self.linked.push(names(&node, index == 0));
+                self.nodes.push(node);
+                index
+            };
+            if let Some(parent) = parent {
+                self.nodes[parent].deps.push(index);
+            }
         }
-        result
+        if self.nodes.iter().any(|n| n.has_abstract_records) {
+            self.occupied = Some(
+                self.nodes
+                    .iter()
+                    .flat_map(|n| n.tokens.iter())
+                    .filter(|t| identifier(&t.text))
+                    .map(|t| t.text.clone())
+                    .collect(),
+            );
+        }
+        Ok(())
     }
     fn program(&self, index: usize) -> LangResult<SurfaceProgram> {
         let node = &self.nodes[index];
@@ -631,70 +846,89 @@ impl Loader {
             .collect();
         let aliases: BTreeSet<String> = node.imports.iter().map(|i| i.alias.clone()).collect();
         let mut imported_records = BTreeSet::new();
-        for (import, dep) in node.imports.iter().zip(&node.deps) {
-            let target = &self.nodes[*dep];
-            let target_names = names(target, *dep == 0);
-            for n in &target.records {
-                imported_records.insert(target_names[n].clone());
-            }
-            for (position, window) in node.tokens.windows(3).enumerate() {
-                let after_spread = position >= 3
-                    && node.tokens[position - 3].text == "{"
-                    && node.tokens[position - 2].text == "."
-                    && node.tokens[position - 1].text == ".";
-                if (position > 0 && node.tokens[position - 1].text == "." && !after_spread)
-                    || window[0].start < import.end
-                    || window[0].text != import.alias
-                    || window[1].text != "."
-                {
-                    continue;
-                }
-                if target.private_states.contains(&window[2].text) {
-                    return Err(format!("private state {} cannot be imported",window[2].text));
-                }
-                let value = target_names.get(&window[2].text).ok_or_else(|| {
-                    format!(
-                        "{}: {} has no declaration {}",
-                        node.path.display(),
-                        import.alias,
-                        window[2].text
-                    )
-                })?;
-                replacements.push((window[0].start, window[2].end, value.clone()));
+        let mut bindings = BTreeMap::new();
+        for (import, &dep) in node.imports.iter().zip(&node.deps) {
+            bindings.insert(import.alias.as_str(), (import.end, dep));
+            for n in &self.nodes[dep].records {
+                imported_records.insert(self.linked[dep][n].clone());
             }
         }
+        // Scan once per source, not once per import.
+        for (position, window) in node.tokens.windows(3).enumerate() {
+            if window[1].text != "." {
+                continue;
+            }
+            let Some(&(end, dep)) = bindings.get(window[0].text.as_str()) else {
+                continue;
+            };
+            let after_spread = position >= 3
+                && node.tokens[position - 3].text == "{"
+                && node.tokens[position - 2].text == "."
+                && node.tokens[position - 1].text == ".";
+            if (position > 0 && node.tokens[position - 1].text == "." && !after_spread)
+                || window[0].start < end
+            {
+                continue;
+            }
+            let target = &self.nodes[dep];
+            let name = &window[2].text;
+            if target.private_states.contains(name) {
+                return Err(format!("private state {name} cannot be imported"));
+            }
+            if !self.sources.allow(&node.path, &target.path, name) {
+                return Err(positioned_diagnostic(
+                    node,
+                    window[2].start,
+                    &format!("private declaration {name} cannot be imported"),
+                ));
+            }
+            let value = self.linked[dep].get(name).ok_or_else(|| {
+                positioned_diagnostic(
+                    node,
+                    window[2].start,
+                    &format!("{} has no declaration {name}", window[0].text),
+                )
+            })?;
+            replacements.push((window[0].start, window[2].end, value.clone()));
+        }
         replacements.sort_by_key(|r| r.0);
-        let mut text = String::new();
+        let mut text = String::with_capacity(node.text.len());
         let mut end = 0;
-        let mut mapping = Vec::new();
+        let mut mapping = Vec::with_capacity(replacements.len());
         for (start, finish, value) in replacements {
             if start < end {
                 return Err("overlapping namespace references".into());
             }
-            mapping.extend(end..start);
+            if text.len() + (start - end) + value.len() > MAX_SOURCE_BYTES {
+                return Err(format!(
+                    "{}: expanded module exceeds parser limit",
+                    node.path.display()
+                ));
+            }
             text.push_str(&node.text[end..start]);
-            mapping.extend(std::iter::repeat_n(start, value.len()));
+            let begin = text.len();
             text.push_str(&value);
+            mapping.push((begin, text.len(), start, finish));
             end = finish;
         }
-        mapping.extend(end..node.text.len());
-        mapping.push(node.text.len());
         text.push_str(&node.text[end..]);
         let mut parsed = parse_surface(&text, imported_records)
             .map_err(|e| source_diagnostic(node, &mapping, e))?;
-        if self.nodes.iter().any(|node|node.has_abstract_records) {
-            let occupied=self.nodes.iter().flat_map(|node|node.tokens.iter())
-                .filter(|token|identifier(&token.text)).map(|token|token.text.clone()).collect();
-            parsed.mark_accesses_avoiding(&occupied)?;
+        if let Some(occupied) = &self.occupied {
+            parsed.mark_accesses_avoiding(occupied)?;
         }
-        let mapping = names(node, index == 0);
+        let mapping = &self.linked[index];
         parsed.program = link(parsed.program, &mapping, &aliases)
             .map_err(|e| format!("{}: {e}", node.path.display()))?;
         for hole in &mut parsed.holes {
             for (_, t) in &mut hole.args {
-                if let Some(t) = t { ty(t, &mapping); }
+                if let Some(t) = t {
+                    ty(t, &mapping);
+                }
             }
-            if let ink_core::holes::Family::Choice(t) = &mut hole.family { ty(t, &mapping); }
+            if let ink_core::holes::Family::Choice(t) = &mut hole.family {
+                ty(t, &mapping);
+            }
         }
         for effect in &mut parsed.effects {
             effect.params.iter_mut().for_each(|(_, t)| ty(t, &mapping));
@@ -703,11 +937,19 @@ impl Loader {
         for task in &mut parsed.tasks {
             task.params.iter_mut().for_each(|(_, t)| ty(t, &mapping));
             ty(&mut task.result, &mapping);
-            task.steps.iter_mut().filter_map(|s| s.ty.as_mut()).for_each(|t| ty(t, &mapping));
+            task.steps
+                .iter_mut()
+                .filter_map(|s| s.ty.as_mut())
+                .for_each(|t| ty(t, &mapping));
         }
-        parsed.abstract_records=parsed.abstract_records.into_iter().map(|(mut name,owner)|{
-            renamed(&mut name,&mapping);(name,owner)
-        }).collect();
+        parsed.abstract_records = parsed
+            .abstract_records
+            .into_iter()
+            .map(|(mut name, owner)| {
+                renamed(&mut name, &mapping);
+                (name, owner)
+            })
+            .collect();
         parsed.aliases = parsed
             .aliases
             .into_iter()
@@ -759,7 +1001,11 @@ impl Loader {
         Ok(parsed)
     }
 }
-fn source_diagnostic(node: &Node, mapping: &[usize], error: String) -> String {
+fn source_diagnostic(
+    node: &Node,
+    mapping: &[(usize, usize, usize, usize)],
+    error: String,
+) -> String {
     let Some((message, position)) = error.rsplit_once(" at byte ") else {
         return format!("{}: {error}", node.path.display());
     };
@@ -767,7 +1013,19 @@ fn source_diagnostic(node: &Node, mapping: &[usize], error: String) -> String {
     let Some(offset) = token
         .parse::<usize>()
         .ok()
-        .and_then(|n| mapping.get(n).copied())
+        .and_then(|n| {
+            let i = mapping.partition_point(|&(begin, ..)| begin <= n);
+            if i == 0 {
+                return Some(n);
+            }
+            let (_, end, original, finish) = mapping[i - 1];
+            if n < end {
+                Some(original)
+            } else {
+                finish.checked_add(n - end)
+            }
+        })
+        .filter(|&n| n <= node.text.len())
     else {
         return format!("{}: {error}", node.path.display());
     };
@@ -802,12 +1060,12 @@ fn function_error_origin<'a>(
             continue;
         }
         for (index, node) in loader.nodes.iter().enumerate() {
-            for (original, linked) in names(node, index == 0) {
-                if linked != function.name {
+            for (original, linked) in &loader.linked[index] {
+                if linked != &function.name {
                     continue;
                 }
                 for pair in node.tokens.windows(2) {
-                    if pair[0].text == "fn" && pair[1].text == original {
+                    if pair[0].text == "fn" && &pair[1].text == original {
                         return Some((node, pair[0].start));
                     }
                 }
@@ -817,45 +1075,74 @@ fn function_error_origin<'a>(
     None
 }
 pub fn load(path: impl AsRef<Path>) -> LangResult<Loaded> {
-    load_impl(path,false)
+    load_with_limits(path, ModuleLimits::default())
 }
 /// Source assembly for exporting unproved termination obligations. This returns
 /// raw Program data, never a CheckedModule or executable admission witness.
-pub fn load_for_termination(path:impl AsRef<Path>)->LangResult<Loaded> {
-    load_impl(path,true)
+pub fn load_for_termination(path: impl AsRef<Path>) -> LangResult<Loaded> {
+    load_impl(path.as_ref(), true, &FileSources, ModuleLimits::default())
 }
-fn load_impl(path:impl AsRef<Path>,authoring:bool)->LangResult<Loaded> {
+pub fn load_with_limits(path: impl AsRef<Path>, limits: ModuleLimits) -> LangResult<Loaded> {
+    load_from(path, &FileSources, limits)
+}
+pub fn load_from(
+    path: impl AsRef<Path>,
+    sources: &dyn Sources,
+    limits: ModuleLimits,
+) -> LangResult<Loaded> {
+    load_impl(path.as_ref(), false, sources, limits)
+}
+fn load_impl(
+    path: &Path,
+    authoring: bool,
+    sources: &dyn Sources,
+    limits: ModuleLimits,
+) -> LangResult<Loaded> {
     let mut loader = Loader {
+        sources,
+        limits,
+        linked: vec![],
+        occupied: None,
+        token_count: 0,
         nodes: vec![],
         indices: BTreeMap::new(),
         active: BTreeSet::new(),
         modules: BTreeMap::new(),
         total: 0,
     };
-    loader.visit(path.as_ref().into())?;
+    loader.visit(path)?;
     let mut surface = loader.program(0)?;
     let program = &mut surface.program;
     if program.module.contains('.') {
         program.module = format!("ink_module_{:x}", Sha256::digest(program.module.as_bytes()));
     }
-    let mut displays = vec![];
     for i in 1..loader.nodes.len() {
         let parsed = loader.program(i)?;
-        if !parsed.holes.is_empty() || !parsed.hole_guards.is_empty() || !parsed.objectives.is_empty() {
+        if !parsed.holes.is_empty()
+            || !parsed.hole_guards.is_empty()
+            || !parsed.objectives.is_empty()
+        {
             return Err(format!(
                 "{}: learn holes, hole guards and objectives are supported in the root module only",
                 loader.nodes[i].path.display()
             ));
         }
         if !parsed.effects.is_empty() || !parsed.tasks.is_empty() {
-            return Err(format!("{}: effects and tasks are supported in the root module only", loader.nodes[i].path.display()));
+            return Err(format!(
+                "{}: effects and tasks are supported in the root module only",
+                loader.nodes[i].path.display()
+            ));
         }
         surface.abstract_records.extend(parsed.abstract_records);
-        for (name,origin) in parsed.access_origins {
-            if surface.access_origins.get(&name).is_some_and(|previous|previous!=&origin) {
+        for (name, origin) in parsed.access_origins {
+            if surface
+                .access_origins
+                .get(&name)
+                .is_some_and(|previous| previous != &origin)
+            {
                 return Err("source origin collision".into());
             }
-            surface.access_origins.insert(name,origin);
+            surface.access_origins.insert(name, origin);
         }
         surface.aliases.extend(parsed.aliases);
         surface.parameters.extend(parsed.parameters);
@@ -867,14 +1154,38 @@ fn load_impl(path:impl AsRef<Path>,authoring:bool)->LangResult<Loaded> {
             .constant_parameters
             .extend(parsed.constant_parameters);
         let p = parsed.program;
-        program.contracts.specifications.extend(p.contracts.specifications);
-        program.contracts.implementations.extend(p.contracts.implementations);
+        program
+            .contracts
+            .specifications
+            .extend(p.contracts.specifications);
+        program
+            .contracts
+            .implementations
+            .extend(p.contracts.implementations);
         program.contracts.invariants.extend(p.contracts.invariants);
-        program.contracts.private_states.extend(p.contracts.private_states);
-        program.contracts.learning.trainable.extend(p.contracts.learning.trainable);
-        program.contracts.learning.adaptive.extend(p.contracts.learning.adaptive);
-        program.contracts.learning.learn.extend(p.contracts.learning.learn);
-        program.contracts.value_invariants.extend(p.contracts.value_invariants);
+        program
+            .contracts
+            .private_states
+            .extend(p.contracts.private_states);
+        program
+            .contracts
+            .learning
+            .trainable
+            .extend(p.contracts.learning.trainable);
+        program
+            .contracts
+            .learning
+            .adaptive
+            .extend(p.contracts.learning.adaptive);
+        program
+            .contracts
+            .learning
+            .learn
+            .extend(p.contracts.learning.learn);
+        program
+            .contracts
+            .value_invariants
+            .extend(p.contracts.value_invariants);
         program.termination.measures.extend(p.termination.measures);
         program.functions.extend(p.functions);
         program.actions.extend(p.actions);
@@ -897,17 +1208,23 @@ fn load_impl(path:impl AsRef<Path>,authoring:bool)->LangResult<Loaded> {
                 return Err(format!("linked event collision {n}"));
             }
         }
-        for (original, linked) in names(&loader.nodes[i], false) {
-            displays.push((linked, format!("{}.{}", loader.nodes[i].module, original)));
-        }
     }
     let program = surface
         .elaborate()
         .map_err(|e| format!("{}: {e}", loader.nodes[0].path.display()))?;
-    (if authoring {check::check_termination_source(&program)} else {check::check(&program)}).map_err(|mut e| {
+    (if authoring {
+        check::check_termination_source(&program)
+    } else {
+        check::check(&program)
+    })
+    .map_err(|mut e| {
         let origin = function_error_origin(&loader, &program, &e);
-        for (linked, display) in &displays {
-            e = e.replace(linked, display);
+        for (node, symbols) in loader.nodes.iter().zip(&loader.linked).skip(1) {
+            for (original, linked) in symbols {
+                if e.contains(linked) {
+                    e = e.replace(linked, &format!("{}.{}", node.module, original));
+                }
+            }
         }
         if let Some((node, offset)) = origin {
             positioned_diagnostic(node, offset, &e)
@@ -915,23 +1232,24 @@ fn load_impl(path:impl AsRef<Path>,authoring:bool)->LangResult<Loaded> {
             format!("{}: {e}", loader.nodes[0].path.display())
         }
     })?;
-    let files = loader
-        .nodes
-        .iter()
-        .map(|n| SourceFile {
-            path: n.path.clone(),
-            module: n.module.clone(),
-            sha256: format!("{:x}", Sha256::digest(n.text.as_bytes())),
-            source: n.text.clone(),
-        })
-        .collect();
     let mut type_names = SourceTypeNames::default();
-    for (i, node) in loader.nodes.iter().enumerate() {
-        for (name, linked) in names(node, i == 0) {
+    let mut files = Vec::with_capacity(loader.nodes.len());
+    for (node, symbols) in loader.nodes.into_iter().zip(loader.linked) {
+        for (name, linked) in symbols {
             if has_nominal_type(&program, &linked) {
                 type_names.insert(&node.module, name, linked);
             }
         }
+        files.push(SourceFile {
+            path: node.path,
+            module: node.module,
+            sha256: format!("{:x}", Sha256::digest(node.text.as_bytes())),
+            source: node.text,
+        });
     }
-    Ok(Loaded { program, files, type_names })
+    Ok(Loaded {
+        program,
+        files,
+        type_names,
+    })
 }

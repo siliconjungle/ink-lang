@@ -32,8 +32,23 @@ exports and cycles have explicit diagnostics. Parser errors include source
 file, original line and column, even after namespace expansion. An identified
 pure-function type error points to that function's original file and declaration
 header, including imported helpers. Other semantic errors retain the linked
-entry file and readable module names. Module loading
-is bounded to 128 files, 1 MB per file and 4 MB total source.
+entry file and readable module names. The loader walks imports iteratively in depth-first order. It indexes
+each namespace once and uses sparse byte offsets for diagnostics.
+
+| Source budget | Development | Restricted |
+| --- | ---: | ---: |
+| Files, including embedded modules | 8,192 | 128 |
+| Original bytes per file | 16,000,000 | 1,000,000 |
+| Original bytes across all files | 256,000,000 | 4,000,000 |
+| Header scanner tokens across all files | 8,000,000 | 300,000 |
+
+The parser separately bounds each expanded source to 32 MB and two million
+tokens. The checked executable has independent [structure and size limits](language-specification-draft.md).
+The host can supply a smaller `modules::ModuleLimits` to `load_with_limits`
+or supply a closed source view to `load_from`. Ordinary filesystem loading is
+for trusted projects. Source ceilings alone do not isolate untrusted inputs.
+Use `python3 tools/bench_modules.py OLD_INK NEW_INK` for fresh-process
+timings and graph digests. Oversized inputs report rejection separately.
 
 Run `ink modules SOURCE` to inspect the resolved dependency graph and content identities. The loader records each dependency's declared module, resolved path and SHA-256.
 It links ordinary existing IR and then runs the same type/effect/dependency
