@@ -550,7 +550,26 @@ impl Elaborator {
             Type::Named(n) if self.callback_types.contains_key(n) => {
                 return Err("function values are restricted to nonescaping pure parameters".into())
             }
-            Type::Named(n) if env.contains_key(n) => env[n].clone(),
+            Type::Named(n) if env.contains_key(n) => {
+                // Substitution may grow the concrete type across deferred generic
+                // bodies even when each template is shallow. Account for the
+                // expanded argument before cloning, hashing or queuing it.
+                let argument = &env[n];
+                let mut pending = vec![(argument, depth)];
+                while let Some((ty, level)) = pending.pop() {
+                    self.step(level)?;
+                    match ty {
+                        Type::List(t) | Type::Option(t) | Type::Vector(t, _) | Type::Buffer(t) =>
+                            pending.push((t, level + 1)),
+                        Type::Map(k, v) | Type::Table(k, v) | Type::Result(k, v) => {
+                            pending.push((k, level + 1));
+                            pending.push((v, level + 1));
+                        }
+                        _ => {}
+                    }
+                }
+                argument.clone()
+            }
             Type::Named(n) if self.applications.contains_key(n) => {
                 let (base, args) = self.applications[n].clone();
                 if base == "Array" {
