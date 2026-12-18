@@ -158,8 +158,10 @@ resume a checkpoint in a browser worker or on another machine.
 [Rust hosts](docs/generation.md#reuse-a-region-from-rust) can keep restricted
 workers alive between edits and review the proposed changes before saving.
 The [offline Mosaic example](examples/regions/mosaic/README.md) lets you
-edit two Ink generators, inspect the affected cells and export a project
-that the CLI can rebuild.
+edit two Ink generators, switch the scoring algorithm, inspect the affected
+cells and export a project that the CLI can rebuild. The [upgrade
+example](docs/generation.md#upgrade-a-generator) keeps the authored inputs
+and compares both releases against the same 625 cases.
 
 For the compiler and sandbox alone, the [small source checkout](docs/installation.md#build-without-the-proof-store)
 skips the proof store, proof archives and historical benchmarks.

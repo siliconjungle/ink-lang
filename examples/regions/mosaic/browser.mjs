@@ -91,16 +91,54 @@ try {
   await click('#viewCode');
   const editor = el('#editor');
   const mosaic = await editor.inputValue();
+  assert.match(mosaic, /fn best\(/);
+  const recipe = el('#recipe');
+  async function load(name, buffer, expected) {
+    await el('#file').setInputFiles({name, mimeType:'text/plain', buffer});
+    await page.waitForFunction(() => !document.getElementById('loadCode').disabled);
+    assert.match(await el('#editMessage').textContent(), expected);
+    assert.deepEqual(await settle(), first);
+  }
+  await load('wrong.txt', Buffer.from('wrong'), /\.ink source/);
+  await load('large.ink', Buffer.alloc(32769, 97), /32 KiB/);
+  await load('partial.ink', Buffer.from([0xc3]), /UTF-8/);
+  assert.equal(await editor.inputValue(), mosaic);
+  // The picker keeps drafts for both versions. A rejected replacement
+  // must not displace the existing algorithm or the visible board.
+  await editor.fill(mosaic+'// draft\n');
+  await recipe.selectOption('2');
+  const ranking=await editor.inputValue();
+  assert.match(ranking,/gen.search/);
+  await recipe.selectOption('1');
+  assert.equal(await editor.inputValue(),mosaic+'// draft\n');
+  await editor.fill(mosaic);
+  await recipe.selectOption('2');
+  await editor.fill(ranking+'broken');
+  assert.deepEqual(await preview(/Mosaic failed/), first);
+  await editor.fill(ranking);
+  assert.deepEqual(await preview(), first);
+  await save('ranked');
+  await click('#viewCode');
+  await recipe.selectOption('1');
+  assert.deepEqual(await preview(), first);
+  await save('restored');
+  await click('#viewCode');
   await editor.fill(mosaic + 'broken');
   assert.deepEqual(await preview(/Mosaic failed/), first);
   await editor.fill(mosaic.replace('return authored;', 'return [Row{key:1,words:[1]}];'));
   assert.deepEqual(await preview(/Pin at/), first);
-  await editor.fill(mosaic.replace('i!=excluded', 'true').replace('words:[v.key]', 'words:[0]'));
+  await editor.fill(mosaic.replace('k!=excluded', 'true').replace('words:[k]', 'words:[0]'));
   assert.deepEqual(await preview(/excluded at/), first);
   await editor.fill(mosaic);
   await page.getByRole('button', {name: 'Fill', exact: true}).click();
   const fill = await editor.inputValue();
-  await editor.fill(fill.replace('[50,30,15,5]', '[5,10,15,70]'));
+  const changed = fill.replace('[50,30,15,5]', '[5,10,15,70]');
+  await load('local.ink', Buffer.from(changed), /Loaded local source/);
+  assert.equal(await editor.inputValue(),changed);
+  page.once('dialog', dialog => dialog.dismiss());
+  await el('#file').setInputFiles({name:'second.ink', mimeType:'text/plain', buffer:Buffer.from(fill)});
+  await page.waitForFunction(() => !document.getElementById('loadCode').disabled);
+  assert.equal(await editor.inputValue(),changed);
   const edited = await preview();
   assert.notDeepEqual(edited.values, first.values);
   assert.equal(edited.values[34], 77);
@@ -110,10 +148,16 @@ try {
   assert.deepEqual(await preview(), first);
   await page.setViewportSize({width: 390, height: 845});
   assert(await page.evaluate(() => document.body.scrollWidth <= innerWidth));
+  await click('#viewCode');
+  assert(await page.evaluate(() => {
+    const dialog = document.getElementById('panel');
+    return dialog.scrollWidth <= dialog.clientWidth && dialog.getBoundingClientRect().width <= innerWidth;
+  }));
+  await click('#close');
   assert.deepEqual(errors, []);
   assert.deepEqual(network, []);
   console.log(JSON.stringify({engine, version: browser.version(), requests: network.length,
-    cells: first.work, pin: pinned.work, denied: 3}));
+    cells: first.work, pin: pinned.work, denied: 4, filesRejected: 3, upgrades: 2}));
 } finally {
   await browser.close();
 }

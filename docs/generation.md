@@ -137,6 +137,52 @@ interactions responsive. A timeout closes the worker. Restore the last
 accepted checkpoint in a fresh worker. The data-only reader has no
 executable field API.
 
+### Upgrade a generator
+
+The two releases of `sample.mosaic` expose the same public records and pure
+`generate` function. [Version 1.0](../examples/packages/mosaic/lib.ink) uses
+`std:generation` to evaluate the rules and build a search report. [Version
+1.1](../examples/packages/mosaic-pick/lib.ink) computes the scores in Ink
+and keeps the best allowed key, breaking ties by the smallest key. Use the
+first when the algorithm needs reasons or rankings. The second illustrates
+how an author can replace the algorithm without changing the host.
+
+1. Compare the two public interfaces with `ink package compare`. Check the
+   new archive, policy and publisher independently. A matching interface
+   says nothing about the new scores, cost or permission to run.
+2. Keep a copy of the accepted plan, authored rows, old archive identity
+   and checkpoint. Bind the new release to layer 2 in a separate session.
+   Old checkpoints, even partially evaluated ones, belong to the old graph.
+   Start a fresh request with the same inputs and seed.
+3. Review the new rows in the host. Commit the new package pins, checkpoint
+   and trusted digest together on acceptance. Preserve the previous state
+   on failure. Recheck admission before running either release again.
+
+The [browser and Node tests](../tools/verify_web_sandbox.mjs) sign both
+versions under one grant. They reject both kinds of old checkpoint and
+compare regenerated rows and a four-cell edit against the original.
+
+~~~sh
+python3 tools/bench_generation.py /path/to/ink --fixture mosaic-pair \
+  --exhaustive --sessions 9 --repeats 10
+~~~
+
+On an M4 Pro with the same release compiler and default grants, these are
+medians from nine sessions of 50 calls per release in alternating order.
+Times exclude startup. Allocation counts requested bytes per invocation.
+
+| Implementation | Time | Wasm fuel | Allocation |
+| --- | ---: | ---: | ---: |
+| Full ranking | 12.378 ms | 24,801,026 | 331,439 B |
+| Best match | 1.980 ms | 4,398,777 | 66,286 B |
+
+Every combination of four colors or no value on each of four ports
+matched an independent calculation. Peak fuel across those 625 cases
+fell from 25,712,205 to 4,503,397. These results describe this particular
+four-color rule. The [moving window test](../examples/regions/mosaic/README.md#check-an-offline-build)
+also checks neighboring cells, eviction and reconstruction across worker
+restarts. Its time includes loading a checkpoint and evaluating both layers.
+
 ### Reproduce the measurements
 
 ~~~sh

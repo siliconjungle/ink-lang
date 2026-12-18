@@ -18,9 +18,10 @@ const sdk = resolve(dir);
 const ink = (...args) => execFileSync(resolve(binary),args,{encoding:'utf8',timeout:90000}).trim();
 const json = path => JSON.parse(readFileSync(path));
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
-function fieldBindings() {
+function fieldBindings(usePick=false) {
+  const name = usePick ? 'mosaic-pick' : 'mosaic';
   return ['--bind','1',file('fill.inkpkg'),'examples/packages/fill/host-policy.json',
-    '--bind','2',file('mosaic.inkpkg'),'examples/packages/mosaic/host-policy.json'];
+    '--bind','2',file(name+'.inkpkg'),'examples/packages/'+name+'/host-policy.json'];
 }
 function fixture() {
   const counter = 'examples/packages/counter';
@@ -77,6 +78,14 @@ function fixture() {
   ink('registry','grant',registry,'sample.mosaic',drawPublisher,...auth);
   ink('registry','sign',pattern,'--key',drawKey,'-o',file('mosaic-proof'));
   ink('registry','publish',registry,pattern,'--signature',file('mosaic-proof'),...auth);
+  const faster = 'examples/packages/mosaic-pick', pick = file('mosaic-pick.inkpkg');
+  ink('package','pack',faster,'-o',pick);
+  ink('package','api',pattern,'-o',file('original.inki'));
+  ink('package','api',pick,'-o',file('faster.inki'));
+  const api = JSON.parse(ink('package','compare',file('original.inki'),file('faster.inki')));
+  assert.deepEqual(api,{compatible:true,breaking:[],added:[]});
+  ink('registry','sign',pick,'--key',drawKey,'-o',file('pick-proof'));
+  ink('registry','publish',registry,pick,'--signature',file('pick-proof'),...auth);
   const start = 'examples/regions/start.json', edit = 'examples/regions/edit.json';
   const access = ['--trust',file('trust'),'--cache',file('field-cache'),'--source',registry];
   const bindings = fieldBindings();
@@ -90,7 +99,14 @@ function fixture() {
     '--save',file('complete'),...access));
   const edited = JSON.parse(ink('sandbox','generate',edit,...bindings,'--resume',file('complete'),
     complete.checkpoint_sha256,'--save',file('edited'),...access));
+  const rebuilt = JSON.parse(ink('sandbox','generate',start,...fieldBindings(true),
+    '--save',file('rebuilt'),...access));
+  assert.deepEqual(rebuilt.output,complete.output);
+  assert.notEqual(rebuilt.graph_sha256,complete.graph_sha256);
+  assert.notEqual(rebuilt.checkpoint_sha256,complete.checkpoint_sha256);
   const field = {start:json(start),edit:json(edit),first,complete,edited,
+    pick:{archive:[...readFileSync(pick)],policy:json(join(faster,'host-policy.json')),
+      sha256:digest(readFileSync(pick)),expected:[...readFileSync(file('rebuilt'))]},
     archive:[...readFileSync(pattern)],policy:json(join(mosaic,'host-policy.json')),
     paused:[...readFileSync(file('paused'))],expected:[...readFileSync(file('complete'))],
     expectedEdit:[...readFileSync(file('edited'))]};
@@ -241,6 +257,26 @@ async function exercise({moduleURL, fixture:f}) {
     assert(sameBytes(delta.checkpoint,f.field.expectedEdit) && delta.receipt.evaluated===4 &&
       stable(delta.receipt.output)===stable(f.field.edited.output),'web field edit');
     const fieldMs = performance.now()-tField;
+    // Compatible public types do not grant access to an older algorithm's
+    // pending or completed state. Rebuild from the host's plan and pins.
+    const upgraded = await launch({trust:f.trust,store,timeoutMs:90000});
+    await upgraded.refresh();
+    const next = await upgraded.openField(f.field.start,[fieldMembers[0],{
+      layer:2,archive:Uint8Array.from(f.field.pick.archive),policy:f.field.pick.policy}]);
+    const release = next.provenance[2].release;
+    assert(release.publisher===f.graph.publisher && release.package.version==='1.1.0' &&
+      release.sha256===f.field.pick.sha256,'unexpected field upgrade');
+    await fails(()=>upgraded.generate(f.field.start,{resume,sha256}),/graph changed/);
+    await fails(()=>upgraded.generate(f.field.start,{resume:done.checkpoint,
+      sha256:f.field.complete.checkpoint_sha256}),/graph changed/);
+    const fresh = await upgraded.generate(f.field.start);
+    assert(sameBytes(fresh.checkpoint,f.field.pick.expected) &&
+      stable(fresh.receipt.output)===stable(done.receipt.output),'rebuilt field differs');
+    const changed = await upgraded.generate(f.field.edit,{resume:fresh.checkpoint,
+      sha256:fresh.receipt.checkpoint_sha256});
+    assert(stable(changed.receipt.output)===stable(delta.receipt.output) &&
+      changed.receipt.evaluated===4,'upgraded edit differs');
+    upgraded.close();
     const graph=await launch({trust:f.trust,store});
     const publicFiles=f.graph.apis.map(({id,api})=>({id,api:Uint8Array.from(api)}));
     const preflight=await graph.plan(f.graph.sourcePlan,publicFiles);
@@ -388,6 +424,7 @@ async function exercise({moduleURL, fixture:f}) {
       exact_save:save.length,exact_graph_save:graphSave.length,interface_preview:true,graph_revoke:true,guest:f.guest,revoked:true,rollback:true,limited:true,
       fieldBytes:[...done.checkpoint],field_ms:fieldMs,field_resume:true,field_revoke:true,
       exact_field_save:done.checkpoint.length,field_edit_cells:delta.receipt.evaluated,
+      field_upgrade:release.package.version,cross_version_denials:2,field_rebuild:true,
       generator_cells:generate.length,generator_p50_ms:generate[6],preserved_authored_cell:true,
       rotated:true,offline_age:true,clock_rollback:true,shared_quota:true,
       checkpoints:browser?'indexeddb':'memory'};

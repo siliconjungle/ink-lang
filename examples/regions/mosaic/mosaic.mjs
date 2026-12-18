@@ -9,10 +9,12 @@ const workerURL = URL.createObjectURL(new Blob([
 const bound = __BINDINGS__;
 const graph = __PLAN__;
 const guest = __COMPILER__;
-let members = bound.map(({layer, archive, policy}) => ({
+const bundled = ({layer, archive, policy}) => ({
   layer, archive:Uint8Array.from(atob(archive), c => c.charCodeAt(0)), policy,
-}));
-let sources=bound.map(v=>v.source);
+});
+let version=1;
+let members = [bound[0],bound[version]].map(bundled);
+let sources = [bound[0].source,bound[version].source];
 const width = 10, height = 7, slice = 12;
 const fieldSize = width * height * 2 + width + height;
 const copy = value => structuredClone(value);
@@ -405,7 +407,7 @@ function clearLinks() {
 }
 function display(title,info,sections=[]) {
   clearLinks();
-  byId('editor').hidden=byId('editActions').hidden=true;
+  byId('recipeTools').hidden=byId('editor').hidden=byId('editActions').hidden=true;
   byId('panelTitle').textContent=title;
   byId('info').textContent=info;
   const bar=byId('tabs'), source=byId('source');
@@ -429,17 +431,22 @@ function display(title,info,sections=[]) {
 }
 const editor=byId('editor'), runCode=byId('runCode'), restoreCode=byId('restoreCode');
 const examples=()=>bound.map(v=>v.source);
-let draft=sources.slice(), selected=1, trial;
+const recipe=byId('recipe'), loadCode=byId('loadCode'), codeFile=byId('file');
+let draft=examples(), chosen=version, selected=1, trial, opening;
+const currentDraft=()=>[draft[0],draft[chosen]];
+const changedDraft=()=>chosen!==version || different(currentDraft(),sources);
 function different(a,b) { return a.some((s,i)=>s!==b[i]); }
 function editMessage(text,bad=false) {
   byId('editMessage').textContent=text;
   byId('editMessage').dataset.bad=bad;
 }
 function syncEditor() {
-  const changed=different(draft,sources);
-  const busy=!!trial;
+  const changed=changedDraft();
+  const busy=!!trial || !!opening;
+  recipe.disabled=loadCode.disabled=busy;
+  for (const tab of byId('tabs').children) tab.disabled=busy;
   runCode.disabled=busy || !changed;
-  restoreCode.disabled=busy || !different(draft,examples());
+  restoreCode.disabled=busy || (chosen===1 && !different(draft,examples()));
   editor.readOnly=busy;
   if (!busy) editMessage(changed?
     'Ctrl or ⌘ + Enter runs this local draft. Successful code changes clear tile undo history.':
@@ -448,28 +455,73 @@ function syncEditor() {
 function showEdit(which) {
   selected=which;
   const plan=which===2;
+  byId('recipeTools').hidden=plan;
+  recipe.hidden=which!==1;
+  recipe.value=String(chosen);
   const bar=byId('tabs');
   for (const item of bar.children) item.setAttribute('aria-pressed',String(Number(item.dataset.index)===which));
   editor.hidden=plan;
   byId('source').hidden=!plan;
   if (plan) byId('source').textContent=JSON.stringify(planFor(last.scene,true),null,2);
   else {
-    editor.value=draft[which];
+    editor.value=draft[which===1?chosen:0];
     editor.setAttribute('aria-label',(which?'Mosaic':'Fill')+' Ink source');
     editor.scrollTop=editor.scrollLeft=0;
   }
   byId('info').textContent=plan?'Read-only request for the last completed board, including authored tiles and exclusions.':
-    which===1?'Change the scores for matching neighbors. The host checks pins and exclusions before it accepts a board.':
+    which===1?(chosen===1?
+      'Best match keeps the winning color. Edit points to change the scores, or switch to Full ranking to inspect the rules.':
+      'Full ranking scores every candidate with std:generation. Each version keeps its own draft. Check & run rebuilds the board.'):
     'Try [5,10,15,70] for the sample weights. This favors pine over indigo. Keep the same public input and output types.';
 }
-editor.oninput=()=>{draft[selected]=editor.value;syncEditor();};
+recipe.onchange=()=>{
+  if (trial || opening) return;
+  chosen=Number(recipe.value);
+  showEdit(1);
+  syncEditor();
+};
+editor.oninput=()=>{draft[selected===1?chosen:0]=editor.value;syncEditor();};
+loadCode.onclick=()=>{codeFile.value='';codeFile.click();};
+codeFile.onchange=async()=>{
+  const file=codeFile.files[0];
+  if (!file || opening || trial || !panel.open || editor.hidden) return;
+  const token=opening={};
+  syncEditor();
+  try {
+    if (!/\.ink$/i.test(file.name) || file.size>32768)
+      throw Error('Choose a single .ink source file of at most 32 KiB.');
+    const text=new TextDecoder('utf-8',{fatal:true}).decode(await file.arrayBuffer());
+    if (opening!==token) return;
+    if (text.includes('\0')) throw Error('Expected plain Ink source.');
+    // A local file can only supply text. Keep the package, plan, grants
+    // and identity fixed. Wait for a separate Check & run before compiling.
+    const i=selected===1?chosen:0;
+    if (draft[i]!==bound[i].source && draft[i]!==text &&
+        !confirm('Replace the current draft with this file?')) {
+      opening=undefined;
+      syncEditor();
+      return;
+    }
+    editor.value=text;
+    draft[i]=editor.value;
+    editor.scrollTop=editor.scrollLeft=0;
+    opening=undefined;
+    syncEditor();
+    editMessage('Loaded local source. Review it here before running. The board is unchanged.');
+  } catch (err) {
+    if (opening!==token) return;
+    opening=undefined;
+    syncEditor();
+    editMessage(err instanceof TypeError?'Expected UTF-8 Ink source.':String(err.message),true);
+  }
+};
 editor.onkeydown=e=>{
   if (e.key==='Enter' && (e.metaKey || e.ctrlKey)) {
     e.preventDefault();
     if (!runCode.disabled) runCode.click();
   }
 };
-restoreCode.onclick=()=>{draft=examples();showEdit(selected);syncEditor();};
+restoreCode.onclick=()=>{draft=examples();chosen=1;showEdit(selected);syncEditor();};
 byId('viewCode').onclick=()=>{
   if (!last || job || active || retry) return;
   display('Edit Ink','');
@@ -490,11 +542,11 @@ const encodeText=text=>new TextEncoder().encode(text);
 const unpack=bytes=>JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));
 const jsonText=value=>JSON.stringify(value,null,2)+'\n';
 const packageNames=['fill','mosaic'];
-async function author(sandbox,i,text) {
+async function author(sandbox,i,text,base) {
   if (encodeText(text).length>32768) throw Error('Keep each source under 32 KiB.');
   // Only replace a source string inside the sample manifest. No supplied
   // script, import URL, policy, identity or declaration can replace the host.
-  const template=unpack(Uint8Array.from(atob(bound[i].archive),c=>c.charCodeAt(0)));
+  const template=unpack(Uint8Array.from(atob(base.archive),c=>c.charCodeAt(0)));
   template.root.sources['lib.ink']=text;
   const archive=encodeText(jsonText(template));
   const {report}=await sandbox.inspect(archive);
@@ -507,9 +559,9 @@ async function author(sandbox,i,text) {
   return {layer:i+1,archive,policy:{package_sha256:report.package_sha256,entries:{generate:{}}}};
 }
 runCode.onclick=async()=>{
-  if (trial || !last || active || job || !different(draft,sources)) return;
+  if (trial || opening || !last || active || job || !changedDraft()) return;
   const attempt={};
-  const next=draft.slice();
+  const next=currentDraft(), nextVersion=chosen;
   const scene=last.scene;
   const plan=planFor(scene,true);
   trial=attempt;
@@ -522,11 +574,13 @@ runCode.onclick=async()=>{
     if (trial!==attempt) return;
     const proposed=[];
     for(const i of [0,1]) {
-      if (next[i]===sources[i]) proposed.push(members[i]);
+      const base=bound[i===1?nextVersion:0];
+      if (next[i]===base.source) proposed.push(bundled(base));
+      else if (next[i]===sources[i] && (i===0 || nextVersion===version)) proposed.push(members[i]);
       else {
         location=i===0?'Fill':'Mosaic';
         editMessage('Checking '+location+'…');
-        proposed.push(await author(candidate,i,next[i]));
+        proposed.push(await author(candidate,i,next[i],base));
         if (trial!==attempt) return;
       }
     }
@@ -552,13 +606,14 @@ runCode.onclick=async()=>{
     members=proposed;
     preparedSeed=scene.seed;
     sources=next;
+    version=nextVersion;
     history.length=0;
     last={scene,...result};
     layer=2;
     paint();
     meter(result.receipt.evaluated,result.receipt.demanded);
     byId('note').textContent='New rules accepted. All 157 cells passed the host checks.';
-    byId('help').querySelector('summary').textContent=different(examples(),sources)?'How the original rules work':'How the rules work';
+    byId('help').querySelector('summary').textContent=different([bound[0].source,bound[version].source],sources)?'How the original rules work':'How the rules work';
     syncControls();
     panel.close();
   } catch(err) {
@@ -586,6 +641,8 @@ runCode.onclick=async()=>{
   }
 };
 function closePanel() {
+  opening=undefined;
+  codeFile.value='';
   trial?.worker?.close();
   trial=undefined;
   clearLinks();

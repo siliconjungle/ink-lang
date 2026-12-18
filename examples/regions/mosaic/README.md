@@ -20,8 +20,8 @@ python3 examples/regions/mosaic/build.py build/Mosaic.html \
 
 The [CLI and SDK must contain the same compiler guest](../../../docs/installation.md).
 To bind both builds to a previously verified release image, supply the same
-build inputs to both as described there. The builder packages the two
-checked-in examples and compares them with their pinned host policies. It
+build inputs to both as described there. The builder packages Fill and both
+versions of Mosaic and checks each against its pinned host policy. It
 embeds the executable SDK as a dedicated worker and hashes the inline module
 for the page's content security policy. The worker checks the Wasm digest and
 imports before accepting a request. The page requires no server or network.
@@ -47,11 +47,20 @@ inputs with `python3 examples/regions/mosaic/build.py OUTPUT.html --kit DIRECTOR
    `[5,10,15,70]`. Choose **Check & run** to favor pine. Try removing the
    authored return in **Mosaic**. A rule that overwrites the sunburst fails
    the host check. Restore the example to return to the original code.
-5. Choose **Export** and **Project .zip**. The archive contains the last
+5. In **Mosaic**, switch between **Best match · 1.1** and **Full ranking ·
+   1.0**. Both examples pick the same tiles. The first keeps only the
+   winner. The second uses the standard constraint search. Each has its
+   own draft. **Open .ink** reads a local UTF-8 source file of up to 32 KiB
+   into the selected draft. Review it before choosing **Check & run**.
+   A successful code change rebuilds the field from the current seed, pins
+   and exclusions and clears tile undo history.
+6. Choose **Export** and **Project .zip**. The archive contains the last
    accepted sources, manifests, locks, two local packages, policies, a full
    plan, the field checkpoint and a receipt. The included README shows how
    to rebuild the field with the CLI. An edit receipt and a fresh receipt
    can differ in work counts and change flags. Both yield the same field.
+   To keep two releases, export each separately. The archive includes the
+   running version and omits unaccepted drafts.
 
 ## Trust boundary
 
@@ -82,7 +91,21 @@ python3 examples/regions/mosaic/verify.py build/Mosaic.html \
 ~~~
 
 The test keeps networking offline, rejects source and output errors, checks
-cancel and resume, and exports three projects. It repacks the sources and
+cancel and resume, and exports five projects. It repacks the sources and
 regenerates the field bytes using two workers per stage. Run it only on the
 locally built, trusted example. Browser-created unsigned projects are test
 inputs here. Community releases require independent admission.
+
+Exercise a larger region without a browser using Node with the same SDK.
+Each invocation goes 128 columns out and back. For the default sources the
+`outputs` hashes agree and the version-bound `history` hashes differ.
+
+~~~sh
+node examples/regions/mosaic/walk.mjs target/release/ink build/worker pick 128 --isolated
+node examples/regions/mosaic/walk.mjs target/release/ink build/worker ranking 128 --isolated
+~~~
+
+The script compares each patch against a separate calculation, including
+evictions, pauses, an interrupted worker and signed coordinate limits. With
+`--isolated` it also compares six checkpoints with independent native builds.
+See [upgrading generators](../../../docs/generation.md#upgrade-a-generator).

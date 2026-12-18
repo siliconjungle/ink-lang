@@ -94,7 +94,7 @@ def pack_examples(ink, root, dest):
 
     (dest / "status.json").write_bytes(run("sandbox", "status"))
     run("sandbox", "export-guest", "-o", dest / "guest.wasm")
-    for name in ("fill", "mosaic"):
+    for name in ("fill", "mosaic", "mosaic-pick"):
         archive = dest / (name + ".inkpkg")
         run("package", "pack", root / "examples/packages" / name, "-o", archive)
         (dest / (name + ".inspect.json")).write_bytes(run("sandbox", "inspect", archive))
@@ -106,7 +106,7 @@ def read_examples(root, fixtures):
         raise ValueError("The CLI needs its bundled sandbox")
     compiler = status["guest_sha256"]
     bound = []
-    for layer, name in enumerate(("fill", "mosaic"), 1):
+    for layer, name, version in [(1, "fill", "1.0.0"), (2, "mosaic-pick", "1.1.0"), (2, "mosaic", "1.0.0")]:
         folder = root / "examples/packages" / name
         archive = (fixtures / (name + ".inkpkg")).read_bytes()
         checked = json.loads((fixtures / (name + ".inspect.json")).read_bytes())
@@ -117,6 +117,8 @@ def read_examples(root, fixtures):
             raise ValueError("Source differs from packaged generator")
         canonical = json.dumps(source, separators=(",", ":"), ensure_ascii=False).encode()
         if (checked["guest_sha256"] != compiler
+                or source["root"]["manifest"]["version"] != version
+                or checked["report"]["name"] != ("sample.fill" if layer == 1 else "sample.mosaic")
                 or checked["report"]["package_sha256"] != policy["package_sha256"]
                 or hashlib.sha256(canonical).hexdigest() != policy["package_sha256"]
                 or policy["entries"] != {"generate": {}}):

@@ -36,6 +36,9 @@ def palette(tool, archive, grant, output):
         raise SystemExit("palette output differs from the independent calculation")
     return dict(cases=len(calls), peak_fuel=max(u["fuel"] for u in report["usage"]),
                 peak_allocated=max(u["allocated"] for u in report["usage"]),
+                results_sha256=hashlib.sha256(json.dumps(
+                    expected, sort_keys=True, separators=(",", ":")
+                ).encode()).hexdigest(),
                 observations_sha256=hashlib.sha256(json.dumps(
                     report["observations"], sort_keys=True, separators=(",", ":")
                 ).encode()).hexdigest())
@@ -47,47 +50,68 @@ def main():
     p.add_argument("--sessions", type=int, default=5)
     p.add_argument("--repeats", type=int, default=25)
     p.add_argument("--call-fuel", type=int, help="host grant for comparing older compilers")
-    p.add_argument("--fixture", choices=["fill", "mosaic"], default="fill")
+    p.add_argument("--fixture", choices=["fill", "mosaic", "mosaic-pick", "mosaic-pair"], default="fill")
     p.add_argument("--exhaustive", action="store_true", help="also check all 625 mosaic cases")
     args = p.parse_args()
     if min(args.sessions, args.repeats) < 1:
         p.error("expected positive sessions and repeats")
     tools = [tool.resolve() for tool in args.compiler]
-    if args.exhaustive and args.fixture != "mosaic":
-        p.error("exhaustive checks require --fixture mosaic")
-    fixture = Path(__file__).resolve().parents[1] / "examples/packages" / args.fixture
-    policy = json.loads((fixture / "host-policy.json").read_text())
-    if args.call_fuel:
-        policy["limits"] = {"call_fuel": args.call_fuel}
-    samples = {tool: [] for tool in tools}
-    oracles = {}
-    outputs = []
+    if args.exhaustive and args.fixture == "fill":
+        p.error("exhaustive checks require a Mosaic fixture")
+    base = Path(__file__).resolve().parents[1] / "examples/packages"
+    names = ["mosaic", "mosaic-pick"] if args.fixture == "mosaic-pair" else [args.fixture]
+    cases = [(tool, name) for name in names for tool in tools]
+    samples = {case: [] for case in cases}
+    oracles, archives, params = {}, {}, {}
     with tempfile.TemporaryDirectory() as work:
-        archive = Path(work) / "example.inkpkg"
-        grant = Path(work) / "policy.json"
-        grant.write_text(json.dumps(policy))
-        run(tools[0], "package", "pack", fixture, "-o", archive)
-        params = [archive, grant, fixture / "calls.json"]
-        for tool in tools:
-            outputs.append(run(tool, "sandbox", "run", *params)["observations"])
-        if any(item != outputs[0] for item in outputs):
-            raise SystemExit("different generated outputs")
+        for name in names:
+            policy = json.loads((base / name / "host-policy.json").read_text())
+            if args.call_fuel:
+                policy["limits"] = {"call_fuel": args.call_fuel}
+            archive = Path(work) / (name + ".inkpkg")
+            grant = Path(work) / (name + ".json")
+            grant.write_text(json.dumps(policy))
+            archives[name] = run(tools[0], "package", "pack", base / name, "-o", archive)
+            calls = base / ("mosaic" if name == "mosaic-pick" else name) / "calls.json"
+            params[name] = [archive, grant, calls]
+        outputs = {}
+        for tool, name in cases:
+            archive, grant, calls = params[name]
+            rows = run(tool, "sandbox", "run", archive, grant, calls)["observations"]
+            if rows != outputs.setdefault(name, rows):
+                raise SystemExit("different compiler observations for " + name)
+            if args.exhaustive:
+                oracles[tool, name] = palette(tool, archive, grant, Path(work) / "palette.json")
         if args.exhaustive:
-            for tool in tools:
-                oracles[tool] = palette(tool, archive, grant, Path(work)/"palette.json")
-            if len({r["observations_sha256"] for r in oracles.values()}) != 1:
-                raise SystemExit("palette observations differ")
+            for name in names:
+                if len({oracles[t, name]["observations_sha256"] for t in tools}) != 1:
+                    raise SystemExit("palette observations differ between builds for " + name)
+            if len({r["results_sha256"] for r in oracles.values()}) != 1:
+                raise SystemExit("palette results differ between algorithms")
+        if len(names) == 2:
+            # Each pure implementation has its own unchanged save. The
+            # incoming ports, returned values and effects must match.
+            proposals = []
+            for name in names:
+                saves = {r["save_sha256"] for r in outputs[name]}
+                if len(saves) != 1:
+                    raise SystemExit("expected a constant save per version")
+                proposals.append([{k: v for k, v in row.items() if k != "save_sha256"}
+                                  for row in outputs[name]])
+            if proposals[0] != proposals[1] or outputs[names[0]] == outputs[names[1]]:
+                raise SystemExit("expected matching proposals and distinct package saves")
+            if len({r["api_sha256"] for r in archives.values()}) != 1:
+                raise SystemExit("example API changed")
         for i in range(args.sessions):
-            for tool in tools[::1 if i % 2 == 0 else -1]:
-                result = run(tool, "sandbox", "bench", *params, "--repeat", str(args.repeats))
-                samples[tool].append(result)
-    for tool, runs in samples.items():
+            for tool, name in cases[::1 if i % 2 == 0 else -1]:
+                result = run(tool, "sandbox", "bench", *params[name], "--repeat", str(args.repeats))
+                samples[tool, name].append(result)
+    for (tool, name), runs in samples.items():
         usage = [u for r in runs for u in r["usage"]]
         print(json.dumps(dict(
             compiler=tool.name, compiler_sha256=hashlib.sha256(tool.read_bytes()).hexdigest(),
-            guest_sha256=run(tool, "sandbox", "status")["guest_sha256"],
-            fixture=args.fixture, oracle=oracles.get(tool), call_fuel=args.call_fuel,
-            sessions=len(runs), calls=len(usage), result=outputs[0],
+            fixture=name, package=archives[name], oracle=oracles.get((tool, name)), call_fuel=args.call_fuel,
+            calls=len(usage), result=outputs[name],
             session_medians_us=[median(r["us"]) for r in runs],
             median_us=median(median(r["us"]) for r in runs),
             session_p95_us=[r["p95_us"] for r in runs],

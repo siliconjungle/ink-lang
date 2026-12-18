@@ -176,6 +176,45 @@ fn incremental_edits_resume_in_another_process_and_match_fresh_generation() {
 }
 
 #[test]
+fn compatible_algorithms_regenerate_the_same_rows_without_sharing_checkpoints() {
+    let h = Host::new();
+    let old = h.run(START, &[], "complete");
+    let pause = h.run(START, &["--budget", "17"], "pause");
+    let before = h.run(
+        EDIT,
+        &[
+            "--resume",
+            &h.file("complete"),
+            old["checkpoint_sha256"].as_str().unwrap(),
+        ],
+        "before",
+    );
+    fs::rename(h.file("mosaic"), h.file("ranked")).unwrap();
+    fs::rename(h.file("mosaic.json"), h.file("ranked.json")).unwrap();
+    h.pack("mosaic-pick", "mosaic");
+
+    for (name, receipt) in [("complete", &old), ("pause", &pause)] {
+        let hash = receipt["checkpoint_sha256"].as_str().unwrap();
+        h.denied(START, &["--resume", &h.file(name), hash], "graph changed");
+        assert_eq!(digest(&h.file(name)), hash);
+    }
+    let fresh = h.run(START, &[], "fresh");
+    assert_ne!(fresh["graph_sha256"], old["graph_sha256"]);
+    assert_eq!(fresh["output"], old["output"]);
+    let after = h.run(
+        EDIT,
+        &[
+            "--resume",
+            &h.file("fresh"),
+            fresh["checkpoint_sha256"].as_str().unwrap(),
+        ],
+        "after",
+    );
+    assert_eq!(after["evaluated"], 4);
+    assert_eq!(after["output"], before["output"]);
+}
+
+#[test]
 fn a_moving_window_releases_evictions_only_with_the_complete_new_patch() {
     let h = Host::new();
     let mut p = load(START);

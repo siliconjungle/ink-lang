@@ -73,7 +73,9 @@ def main():
             report = json.loads(output)
             report["isolated"] = args.isolated
             projects = [replay(args.ink.resolve(), Path(tmp) / name, args.isolated)
-                        for name in ("start", "moved", "edited")]
+                        for name in ("start", "moved", "ranked", "restored", "edited")]
+            require(projects[0]["field"] != projects[2]["field"], "Different algorithms shared a checkpoint")
+            require(projects[0]["zip"] == projects[3]["zip"], "Restoring 1.1 changed the initial project")
             require(prior is None or projects == prior, "Browser archives differ")
             prior = projects
             print(json.dumps({**report, "projects": projects}), flush=True)

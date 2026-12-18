@@ -103,7 +103,17 @@
 </main>
 <dialog id="panel" aria-labelledby="panelTitle">
   <div class="row"><h2 id="panelTitle">Ink source</h2><button id="close" aria-label="Close"><svg><use href="#cross"/></svg></button></div>
-  <div id="tabs" class="switch"></div>
+  <div class="sourceBar">
+    <div id="tabs" class="switch"></div>
+    <div id="recipeTools" hidden>
+      <select id="recipe" aria-label="Mosaic algorithm">
+        <option value="1">Best match · 1.1</option>
+        <option value="2">Full ranking · 1.0</option>
+      </select>
+      <input id="file" type="file" accept=".ink" hidden>
+      <button id="loadCode" type="button">Open .ink</button>
+    </div>
+  </div>
   <p id="info"></p>
   <pre id="source" tabindex="0"></pre>
   <textarea id="editor" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Ink source" maxlength="32768" hidden></textarea>
