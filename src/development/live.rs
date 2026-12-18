@@ -4,6 +4,9 @@ use crate::modules::{FileSources, Incremental, ModuleLimits, Reuse, Sources};
 use crate::{core::CheckedModule, eval, stateful::Runtime};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+#[path = "debug.rs"]
+mod debug;
+pub(super) use debug::command as debug_command;
 
 #[derive(Default)]
 pub struct Overlays {
@@ -67,6 +70,7 @@ struct Revision {
     loaded: modules::Loaded,
     module: Arc<CheckedModule>,
     runtime: Option<Runtime>,
+    origins: Option<crate::origins::SourceMap>,
 }
 impl Revision {
     fn new(loaded: modules::Loaded, module: Arc<CheckedModule>) -> LangResult<Self> {
@@ -80,9 +84,10 @@ impl Revision {
             loaded,
             module,
             runtime,
+            origins: None,
         })
     }
-    fn invoke(&mut self, entry: &str, arguments: &Value) -> LangResult<Value> {
+    fn prepare(&self, entry: &str, arguments: &Value) -> LangResult<Option<Vec<eval::Value>>> {
         if self
             .loaded
             .package_exports
@@ -102,6 +107,15 @@ impl Revision {
                 .zip(&f.params)
                 .map(|(v, (_, t))| eval::Value::from_program_json(v, t, p))
                 .collect::<LangResult<_>>()?;
+            Ok(Some(args))
+        } else if p.actions.iter().any(|a| a.name == entry) {
+            Ok(None)
+        } else {
+            Err(format!("unknown action {entry}"))
+        }
+    }
+    fn invoke(&mut self, entry: &str, arguments: &Value) -> LangResult<Value> {
+        if let Some(args) = self.prepare(entry, arguments)? {
             Ok(json!({"value":eval::call_checked(&self.module,entry,args,&mut 10_000_000)?.json()}))
         } else {
             let runtime = self
@@ -127,6 +141,7 @@ pub struct Live {
     cache: Incremental,
     revision: Option<Revision>,
     tape: Vec<Step>,
+    preview: Option<debug::Cursor>,
 }
 impl Live {
     pub fn stats(&self) -> Reuse {
@@ -159,6 +174,7 @@ impl Live {
             self.tape.clear();
         }
         self.revision = Some(candidate);
+        self.preview = None;
         Ok(
             json!({"identity":identity,"files":files,"replayed":self.tape.len(),"cache":if is_package{Reuse::default()}else{self.cache.stats()}}),
         )
@@ -183,6 +199,7 @@ impl Live {
             .as_mut()
             .ok_or("no successfully checked revision")?;
         let reply = revision.invoke(entry, &arguments)?;
+        self.preview = None;
         // A pure preview is stateless and may freely change on the next edit.
         if reply.get("committed").is_some() {
             self.tape.push(Step {
@@ -204,6 +221,7 @@ impl Live {
             .ok_or("no successfully checked revision")?;
         if r.runtime.is_none() {
             debug_assert!(self.tape.is_empty());
+            self.preview = None;
             return Ok(());
         }
         let mut candidate = Runtime::from_checked(&r.module)?;
@@ -214,6 +232,7 @@ impl Live {
             }
         }
         r.runtime = Some(candidate);
+        self.preview = None;
         self.tape.truncate(keep);
         Ok(())
     }
@@ -225,13 +244,36 @@ impl Live {
 #[derive(serde::Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
-    Edit { path: PathBuf, source: String },
-    Close { path: PathBuf },
+    Edit {
+        path: PathBuf,
+        source: String,
+    },
+    Close {
+        path: PathBuf,
+    },
     Reload,
     Reset,
-    Call { entry: String, arguments: Value },
-    Rewind { keep: usize },
+    Call {
+        entry: String,
+        arguments: Value,
+    },
+    Rewind {
+        keep: usize,
+    },
     History,
+    Debug {
+        entry: String,
+        arguments: Value,
+        limit: Option<usize>,
+    },
+    Trace,
+    Step {
+        mode: debug::Mode,
+        index: Option<usize>,
+        file: Option<usize>,
+        line: Option<usize>,
+        column: Option<usize>,
+    },
 }
 fn request(live: &mut Live, editor: &mut Overlays, root: &Path, line: &str) -> LangResult<Value> {
     let op: Request = serde_json::from_str(line).map_err(|e| e.to_string())?;
@@ -252,6 +294,19 @@ fn request(live: &mut Live, editor: &mut Overlays, root: &Path, line: &str) -> L
         }
         Request::Call { entry, arguments } => return live.call(&entry, arguments),
         Request::History => return Ok(live.history()),
+        Request::Debug {
+            entry,
+            arguments,
+            limit,
+        } => return live.debug(&entry, &arguments, limit),
+        Request::Trace => return live.trace(),
+        Request::Step {
+            mode,
+            index,
+            file,
+            line,
+            column,
+        } => return live.cursor()?.step(mode, index, file, line, column),
         Request::Rewind { keep } => {
             live.rewind(keep)?;
             return Ok(json!({"history":keep}));

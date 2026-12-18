@@ -134,7 +134,9 @@ remains available without becoming the default.
 ## Get started
 
 [Development tools](docs/development-tools.md) include editor integration,
-searchable examples, incremental reload, tests and source maps.
+searchable examples, incremental reload, tests, source maps and a
+[reference debugger](docs/development-tools.md#reference-debugger) for stepping
+through a private preview of an expression or transaction.
 
 [Offline packages](docs/packages.md) provide versioned dependencies, explicit exports,
 checked public interfaces and portable source archives.

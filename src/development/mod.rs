@@ -14,9 +14,10 @@ mod signatures;
 mod targets;
 mod tests;
 
-pub const COMMANDS: &[&str] = &["lsp", "reference", "examples", "dev", "test", "targets"];
+pub const COMMANDS: &[&str] = &["lsp", "reference", "examples", "dev", "debug", "test", "targets"];
 pub const HELP: &str = "ink check SOURCE --json
 ink dev SOURCE [--stdio]
+ink debug SOURCE ENTRY JSON_ARGUMENT_ARRAY [--limit EXPRESSIONS]
 ink lsp [--stdio]
 ink reference [SEARCH] [--package DIRECTORY_OR_ARCHIVE_OR_INTERFACE]
 ink examples [SEARCH]
@@ -94,6 +95,7 @@ pub fn command(args: &[String]) -> LangResult<()> {
             return lsp::serve(std::io::stdin().lock(), std::io::stdout().lock())
         }
         "dev" => return live::command(tail),
+        "debug" => live::debug_command(tail)?,
         "test" => tests::run(tail)?,
         "targets" if tail.len() == 1 => targets::report(Path::new(&tail[0]))?,
         "examples" if tail.len() <= 1 => {

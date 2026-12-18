@@ -1062,6 +1062,10 @@ impl Loader<'_> {
                 self.nodes[parent].deps.push(index);
             }
         }
+        self.reserve_names();
+        Ok(())
+    }
+    fn reserve_names(&mut self) {
         if self.nodes.iter().any(|n| n.has_abstract_records) {
             self.occupied = Some(
                 self.nodes
@@ -1072,7 +1076,6 @@ impl Loader<'_> {
                     .collect(),
             );
         }
-        Ok(())
     }
     fn expand(&self, index: usize) -> LangResult<Expanded> {
         let node = &self.nodes[index];
@@ -1160,10 +1163,16 @@ impl Loader<'_> {
         text.push_str(&node.text[end..]);
         Ok(Expanded { text, imports: imported_records, aliases, mapping })
     }
-    fn program(&self, index: usize) -> LangResult<SurfaceProgram> {
+    fn program(&self, index: usize, observe: Option<&mut ink_core::origins::Origins>) -> LangResult<SurfaceProgram> {
         let node = &self.nodes[index];
         let Expanded { text, imports: imported_records, aliases, mapping } = self.expand(index)?;
-        let mut parsed = if let Some(cache) = self.cache {
+        let mut written = None;
+        let mut parsed = if observe.is_some() {
+            parse_with_origins(&text, imported_records).map(|(surface, ranges)| {
+                written = Some(ranges);
+                surface
+            })
+        } else if let Some(cache) = self.cache {
             cache
                 .borrow_mut()
                 .surface(&node.path, text, imported_records)
@@ -1174,9 +1183,17 @@ impl Loader<'_> {
         if let Some(occupied) = &self.occupied {
             parsed.mark_accesses_avoiding(occupied)?;
         }
-        let mapping = &self.linked[index];
-        parsed.program = link(parsed.program, &mapping, &aliases)
+        let raw = written.map(|w| (w, parsed.program.clone()));
+        parsed.program = link(parsed.program, &self.linked[index], &aliases)
             .map_err(|e| format!("{}: {e}", node.path.display()))?;
+        if let (Some(origins), Some((written, raw))) = (observe, raw) {
+            let scopes = node.declarations.iter().enumerate().map(|(i, d)| {
+                let end = node.declarations.get(i + 1).map_or(node.text.len(), |next| next.start);
+                (d.name.clone(), d.end..end)
+            }).collect();
+            origins.register(written, &raw, &parsed.program, index, &scopes, |at| original_byte(&mapping, at))?;
+        }
+        let mapping = &self.linked[index];
         for hole in &mut parsed.holes {
             for (_, t) in &mut hole.args {
                 if let Some(t) = t {
@@ -1364,53 +1381,14 @@ pub fn load_from(
 ) -> LangResult<Loaded> {
     load_impl(path.as_ref(), sources, limits, None, &mut check::check)
 }
-fn load_impl(
-    path: &Path,
-    sources: &dyn Sources,
-    limits: ModuleLimits,
-    cache: Option<&std::cell::RefCell<ParseCache>>,
-    admit: &mut dyn FnMut(&Program) -> LangResult<()>,
-) -> LangResult<Loaded> {
-    let mut loader = Loader {
-        sources,
-        cache,
-        limits,
-        linked: vec![],
-        occupied: None,
-        token_count: 0,
-        nodes: vec![],
-        indices: BTreeMap::new(),
-        active: BTreeSet::new(),
-        modules: BTreeMap::new(),
-        total: 0,
-    };
-    loader.visit(path)?;
-    #[cfg(not(target_arch = "wasm32"))]
-    let graphics = crate::graphics::compile(loader.nodes.iter().filter_map(|node| {
-        let source = node.original.as_ref()?;
-        Some(crate::graphics::Unit {
-            path: &node.path,
-            source,
-            regions: &node.graphics,
-            aliases: node
-                .imports
-                .iter()
-                .zip(&node.deps)
-                .filter_map(|(import, index)| {
-                    (!loader.nodes[*index].graphics.is_empty())
-                        .then_some((import.alias.as_str(), loader.nodes[*index].module.as_str()))
-                })
-                .collect(),
-            module: &node.module,
-        })
-    }))?;
-    let mut surface = loader.program(0)?;
+fn assemble_surface(loader: &Loader, mut origins: Option<&mut ink_core::origins::Origins>) -> LangResult<SurfaceProgram> {
+    let mut surface = loader.program(0, origins.as_deref_mut())?;
     let program = &mut surface.program;
     if program.module.contains('.') {
         program.module = format!("ink_module_{:x}", Sha256::digest(program.module.as_bytes()));
     }
     for i in 1..loader.nodes.len() {
-        let parsed = loader.program(i)?;
+        let parsed = loader.program(i, origins.as_deref_mut())?;
         if !parsed.holes.is_empty()
             || !parsed.hole_guards.is_empty()
             || !parsed.objectives.is_empty()
@@ -1502,6 +1480,52 @@ fn load_impl(
             }
         }
     }
+    Ok(surface)
+}
+fn new_loader<'a>(sources: &'a dyn Sources, limits: ModuleLimits, cache: Option<&'a std::cell::RefCell<ParseCache>>) -> Loader<'a> {
+    Loader {
+        sources,
+        cache,
+        limits,
+        linked: vec![],
+        occupied: None,
+        token_count: 0,
+        nodes: vec![],
+        indices: BTreeMap::new(),
+        active: BTreeSet::new(),
+        modules: BTreeMap::new(),
+        total: 0,
+    }
+}
+fn load_impl(
+    path: &Path,
+    sources: &dyn Sources,
+    limits: ModuleLimits,
+    cache: Option<&std::cell::RefCell<ParseCache>>,
+    admit: &mut dyn FnMut(&Program) -> LangResult<()>,
+) -> LangResult<Loaded> {
+    let mut loader = new_loader(sources, limits, cache);
+    loader.visit(path)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let graphics = crate::graphics::compile(loader.nodes.iter().filter_map(|node| {
+        let source = node.original.as_ref()?;
+        Some(crate::graphics::Unit {
+            path: &node.path,
+            source,
+            regions: &node.graphics,
+            aliases: node
+                .imports
+                .iter()
+                .zip(&node.deps)
+                .filter_map(|(import, index)| {
+                    (!loader.nodes[*index].graphics.is_empty())
+                        .then_some((import.alias.as_str(), loader.nodes[*index].module.as_str()))
+                })
+                .collect(),
+            module: &node.module,
+        })
+    }))?;
+    let surface = assemble_surface(&loader, None)?;
     let value_states = surface
         .program
         .states
@@ -1520,20 +1544,13 @@ fn load_impl(
             (!matches!(ty, Type::Table(..))).then(|| state.name.clone())
         })
         .collect();
-    let program = surface
-        .elaborate()
-        .map_err(|e| format!("{}: {e}", loader.nodes[0].path.display()))?;
-    admit(&program).map_err(|mut e| {
+    let program = surface.elaborate().map_err(|e| {
+        let site = diagnostic::elaboration(&loader, &e);
+        diagnostic::format(&loader, site, e)
+    })?;
+    admit(&program).map_err(|e| {
         let site = diagnostic::locate(&loader, &program, &e);
-        for (node, symbols) in loader.nodes.iter().zip(&loader.linked).skip(1) {
-            for (original, linked) in symbols {
-                if e.contains(linked) {
-                    e = e.replace(linked, &format!("{}.{}", node.module, original));
-                }
-            }
-        }
-        site.map(|origin| origin.format(&e))
-            .unwrap_or_else(|| format!("{}: {e}", loader.nodes[0].path.display()))
+        diagnostic::format(&loader, site, e)
     })?;
     let mut type_names = SourceTypeNames::default();
     let mut files = Vec::with_capacity(loader.nodes.len());

@@ -7,6 +7,9 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 #[path = "stateful_actions.rs"]
 mod actions;
+#[cfg(not(target_arch="wasm32"))]
+#[path="trace.rs"]
+pub mod trace;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Value {
@@ -378,6 +381,9 @@ impl Runtime {
             .retain(|e| (e.commit, e.position) > (commit, position));
     }
     pub fn invoke_json(&mut self, name: &str, args: &serde_json::Value) -> LangResult<Outcome> {
+        self.invoke_json_mode::<false>(name, args)
+    }
+    fn invoke_json_mode<const RECORD: bool>(&mut self, name: &str, args: &serde_json::Value) -> LangResult<Outcome> {
         self.last_body_path = None;
         let a = self
             .program
@@ -394,9 +400,12 @@ impl Runtime {
             .zip(&a.params)
             .map(|(v, (_, t))| Value::from_json(v, t, &self.program))
             .collect::<LangResult<Vec<_>>>()?;
-        self.invoke(name, vals)
+        self.invoke_mode::<RECORD>(name, vals)
     }
     pub fn invoke(&mut self, name: &str, args: Vec<Value>) -> LangResult<Outcome> {
+        self.invoke_mode::<false>(name, args)
+    }
+    fn invoke_mode<const RECORD: bool>(&mut self, name: &str, args: Vec<Value>) -> LangResult<Outcome> {
         self.last_body_path = None;
         let index = self
             .program
@@ -417,11 +426,11 @@ impl Runtime {
         self.fuel = 100_000_000;
         if let Some(guard)=self.program.contracts.precondition_checks.get(name).cloned(){
             let guard=self.program.actions.iter().position(|a|a.name==guard).ok_or("missing contract precondition guard")?;
-            if self.typed_action(guard,args.clone(),false).map_err(|_|"contract precondition evaluation failed")?!=Value::Bool(true){return Err("contract precondition failed".into());}
+            if self.typed_action::<RECORD>(guard,args.clone(),false).map_err(|_|"contract precondition evaluation failed")?!=Value::Bool(true){return Err("contract precondition failed".into());}
         }
         self.undo.clear();
         self.staged.clear();
-        let result = self.typed_action(index, args, false);
+        let result = self.typed_action::<RECORD>(index, args, false);
         use crate::effects::{Exit, Path, ValueShape};
         let (exit, value) = match &result {
             Ok(v) => (
@@ -738,13 +747,13 @@ impl Runtime {
             _ => return Err(format!("unknown builtin {n}").into()),
         }
     }
-    fn pure_call(&mut self, index: usize, vals: Vec<Value>) -> Exec<Value> {
+    fn pure_call<const RECORD: bool>(&mut self, index: usize, vals: Vec<Value>) -> Exec<Value> {
         let f = &self.program.functions[index];
         let inputs = vals
             .iter()
             .map(Value::to_eval)
             .collect::<LangResult<Vec<_>>>()?;
-        let result = crate::eval::call_verified(&self.program, &f.name, inputs, &mut self.fuel)?;
+        let result = crate::eval::call_verified::<RECORD>(&self.program, &f.name, inputs, &mut self.fuel)?;
         return Ok(self.coerce(Value::from_eval(result)?, &f.result)?);
     }
     fn table(&mut self, root: &String, n: &str, vals: Vec<Value>) -> Exec<Value> {

@@ -10,6 +10,7 @@ mod abstraction;
 pub mod bitproof;
 pub mod check;
 pub mod diagnostics;
+pub mod origins;
 pub mod collection_facts;
 pub mod content;
 pub mod core;

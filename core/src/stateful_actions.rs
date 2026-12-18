@@ -6,7 +6,7 @@ use crate::action_ir::{Body, ExprType, Instruction, Kind, NodeId, SlotId};
 type Frame = Vec<Option<Value>>;
 
 impl Runtime {
-    pub(super) fn typed_action(
+    pub(super) fn typed_action<const RECORD: bool>(
         &mut self,
         index: usize,
         args: Vec<Value>,
@@ -24,7 +24,7 @@ impl Runtime {
         for (i, (v, (_, t))) in args.into_iter().zip(&a.params).enumerate() {
             slots[i] = Some(self.coerce(v, t)?);
         }
-        let result = match self.typed_block(&body, &body.instructions, &mut slots) {
+        let result = match self.typed_block::<RECORD>(&body, &body.instructions, &mut slots) {
             Err(Failure::Abort(error))
                 if kind == ActionKind::Query && matches!(result_type, Type::Result(..)) =>
             {
@@ -47,11 +47,11 @@ impl Runtime {
         }
         Ok(result)
     }
-    pub(super) fn typed_keep(&mut self, index: usize) -> Exec<Value> {
+    pub(super) fn typed_keep<const RECORD: bool>(&mut self, index: usize) -> Exec<Value> {
         let ty = self.program.keeps[index].ty.clone();
         let body = self.keep_bodies[index].clone();
         let mut slots = vec![None; body.slots.len()];
-        let result = match self.typed_expr(&body, body.value.expect("sealed keep root"), &mut slots)
+        let result = match self.typed_expr::<RECORD>(&body, body.value.expect("sealed keep root"), &mut slots)
         {
             Err(Failure::Abort(error)) if matches!(ty, Type::Result(..)) => {
                 Value::Result(false, Box::new(error))
@@ -60,7 +60,7 @@ impl Runtime {
         };
         Ok(self.coerce(result, &ty)?)
     }
-    fn typed_block(
+    fn typed_block<const RECORD: bool>(
         &mut self,
         body: &Body,
         instructions: &[Instruction],
@@ -70,17 +70,17 @@ impl Runtime {
             self.tick()?;
             match instruction {
                 Instruction::Let { slot, value, .. } => {
-                    let value = self.typed_expr(body, *value, slots)?;
+                    let value = self.typed_expr::<RECORD>(body, *value, slots)?;
                     slots[*slot] = Some(self.coerce(value, &body.slots[*slot].ty)?);
                 }
                 Instruction::Return(value) => {
-                    return Ok(Some(self.typed_expr(body, *value, slots)?))
+                    return Ok(Some(self.typed_expr::<RECORD>(body, *value, slots)?))
                 }
                 Instruction::Eval(value) => {
-                    self.typed_expr(body, *value, slots)?;
+                    self.typed_expr::<RECORD>(body, *value, slots)?;
                 }
                 Instruction::Emit { channel, value } => {
-                    let value = self.typed_expr(body, *value, slots)?;
+                    let value = self.typed_expr::<RECORD>(body, *value, slots)?;
                     let value = self.coerce(value, &self.program.events[channel])?;
                     self.staged.push((channel.clone(), value));
                 }
@@ -89,12 +89,12 @@ impl Runtime {
                     on_true,
                     on_false,
                 } => {
-                    let value = self.typed_expr(body, *condition, slots)?;
+                    let value = self.typed_expr::<RECORD>(body, *condition, slots)?;
                     let Value::Bool(value) = value else {
                         return Err("if requires Bool".into());
                     };
                     if let Some(value) =
-                        self.typed_block(body, if value { on_true } else { on_false }, slots)?
+                        self.typed_block::<RECORD>(body, if value { on_true } else { on_false }, slots)?
                     {
                         return Ok(Some(value));
                     }
@@ -103,7 +103,7 @@ impl Runtime {
         }
         Ok(None)
     }
-    fn typed_args(
+    fn typed_args<const RECORD: bool>(
         &mut self,
         body: &Body,
         arguments: &[NodeId],
@@ -111,10 +111,10 @@ impl Runtime {
     ) -> Exec<Vec<Value>> {
         arguments
             .iter()
-            .map(|&id| self.typed_expr(body, id, slots))
+            .map(|&id| self.typed_expr::<RECORD>(body, id, slots))
             .collect()
     }
-    fn typed_apply(
+    fn typed_apply<const RECORD: bool>(
         &mut self,
         body: &Body,
         parameter: SlotId,
@@ -123,12 +123,20 @@ impl Runtime {
         argument: Value,
     ) -> Exec<Value> {
         let previous = slots[parameter].replace(argument);
-        let result = self.typed_expr(body, value, slots);
+        let result = self.typed_expr::<RECORD>(body, value, slots);
         // A callback frame must be restored even on a local or host exit.
         slots[parameter] = previous;
         result
     }
-    fn typed_expr(&mut self, body: &Body, id: NodeId, slots: &mut Frame) -> Exec<Value> {
+    #[inline(always)]
+    fn typed_expr<const RECORD: bool>(&mut self, body: &Body, id: NodeId, slots: &mut Frame) -> Exec<Value> {
+        #[cfg(not(target_arch="wasm32"))]
+        if RECORD {
+            return trace::typed(&body.nodes[id], || self.typed_expr_impl::<RECORD>(body, id, slots));
+        }
+        self.typed_expr_impl::<RECORD>(body, id, slots)
+    }
+    fn typed_expr_impl<const RECORD: bool>(&mut self, body: &Body, id: NodeId, slots: &mut Frame) -> Exec<Value> {
         self.tick()?;
         let node = &body.nodes[id];
         let ty = match &node.ty {
@@ -147,7 +155,7 @@ impl Runtime {
             Kind::Bool(v) => Ok(Value::Bool(*v)),
             Kind::Float(bits) => Ok(Value::F32(*bits)),
             Kind::Double(bits) => Ok(Value::F64(*bits)),
-            Kind::Neg { value } => Ok(match self.typed_expr(body, *value, slots)? {
+            Kind::Neg { value } => Ok(match self.typed_expr::<RECORD>(body, *value, slots)? {
                 Value::I32(v) => Value::I32(v.wrapping_neg()),
                 Value::U32(v) => Value::U32(v.wrapping_neg()),
                 Value::U64(v) => Value::U64(v.wrapping_neg()),
@@ -160,7 +168,7 @@ impl Runtime {
                 receiver,
                 component,
             } => {
-                let Value::Vector(xs) = self.typed_expr(body, *receiver, slots)? else {
+                let Value::Vector(xs) = self.typed_expr::<RECORD>(body, *receiver, slots)? else {
                     return Err("vector component".into());
                 };
                 xs.get(*component)
@@ -174,7 +182,7 @@ impl Runtime {
                 .clone()
                 .ok_or_else(|| Failure::Host("uninitialised checked slot".into())),
             Kind::State(_) => Err("table roots are accessed through table operations".into()),
-            Kind::Keep(index) => self.typed_keep(*index),
+            Kind::Keep(index) => self.typed_keep::<RECORD>(*index),
             Kind::Enum { name, variant } => Ok(Value::Enum(
                 name.clone(),
                 self.program.enums[name][*variant].clone(),
@@ -183,7 +191,7 @@ impl Runtime {
                 let schema = self.program.records[name].clone();
                 let mut out = BTreeMap::new();
                 for (field, value) in fields {
-                    let value = self.typed_expr(body, *value, slots)?;
+                    let value = self.typed_expr::<RECORD>(body, *value, slots)?;
                     let (name, ty) = &schema[*field];
                     out.insert(name.clone(), self.coerce(value, ty)?);
                 }
@@ -194,7 +202,7 @@ impl Runtime {
                 receiver,
                 field,
             } => {
-                let value = self.typed_expr(body, *receiver, slots)?;
+                let value = self.typed_expr::<RECORD>(body, *receiver, slots)?;
                 let Value::Record(_, mut fields) = value else {
                     return Err("field requires record".into());
                 };
@@ -203,44 +211,44 @@ impl Runtime {
                     .ok_or_else(|| Failure::Host("unknown field".into()))
             }
             Kind::Binary { op, left, right } => {
-                let left = self.typed_expr(body, *left, slots)?;
-                let right = self.typed_expr(body, *right, slots)?;
+                let left = self.typed_expr::<RECORD>(body, *left, slots)?;
+                let right = self.typed_expr::<RECORD>(body, *right, slots)?;
                 Self::binary(op, left, right)
             }
             Kind::And { left, right } | Kind::Or { left, right } => {
-                let left = self.typed_expr(body, *left, slots)?;
+                let left = self.typed_expr::<RECORD>(body, *left, slots)?;
                 let lazy = matches!(node.kind, Kind::And { .. });
                 match left {
                     Value::Bool(v) if v != lazy => Ok(Value::Bool(v)),
-                    Value::Bool(_) => self.typed_expr(body, *right, slots),
+                    Value::Bool(_) => self.typed_expr::<RECORD>(body, *right, slots),
                     _ => Err("Bool operand required".into()),
                 }
             }
-            Kind::Try { value } => match self.typed_expr(body, *value, slots)? {
+            Kind::Try { value } => match self.typed_expr::<RECORD>(body, *value, slots)? {
                 Value::Result(true, value) => Ok(*value),
                 Value::Result(false, error) => Err(Failure::Abort(*error)),
                 _ => Err("? requires Result".into()),
             },
             Kind::Builtin { name, arguments } => {
                 if name == "choose" {
-                    let Value::Bool(condition) = self.typed_expr(body, arguments[0], slots)? else {
+                    let Value::Bool(condition) = self.typed_expr::<RECORD>(body, arguments[0], slots)? else {
                         return Err("choose condition".into());
                     };
-                    return self.typed_expr(body, arguments[if condition { 1 } else { 2 }], slots);
+                    return self.typed_expr::<RECORD>(body, arguments[if condition { 1 } else { 2 }], slots);
                 }
-                let args = self.typed_args(body, arguments, slots)?;
+                let args = self.typed_args::<RECORD>(body, arguments, slots)?;
                 self.builtin(name, args, ty)
             }
             Kind::PureCall {
                 function,
                 arguments,
             } => {
-                let args = self.typed_args(body, arguments, slots)?;
-                self.pure_call(*function, args)
+                let args = self.typed_args::<RECORD>(body, arguments, slots)?;
+                self.pure_call::<RECORD>(*function, args)
             }
             Kind::QueryCall { action, arguments } | Kind::ChangeCall { action, arguments } => {
-                let args = self.typed_args(body, arguments, slots)?;
-                self.typed_action(*action, args, true)
+                let args = self.typed_args::<RECORD>(body, arguments, slots)?;
+                self.typed_action::<RECORD>(*action, args, true)
             }
             Kind::Table {
                 root,
@@ -259,13 +267,13 @@ impl Runtime {
                     let ExprType::Value(result_type)=&node.ty else {unreachable!()};
                     let mut result=match result_type {Type::U64=>Value::U64(0),Type::U32=>Value::U32(0),Type::I32=>Value::I32(0),Type::F32=>Value::F32(0),Type::F64=>Value::F64(0),Type::Int=>Value::Int(0.into()),_=>return Err("scan result type".into())};
                     for value in values {
-                        let contribution=self.typed_apply(body,parameter,callback,slots,value)?;
+                        let contribution=self.typed_apply::<RECORD>(body,parameter,callback,slots,value)?;
                         if method=="count_where" {if contribution==Value::Bool(true) {let Value::Int(n)=&mut result else {unreachable!()};*n+=1;}else if contribution!=Value::Bool(false){return Err("scan predicate".into());}}
                         else {result=Self::binary("+",result,contribution)?;}
                     }
                     return Ok(result);
                 }
-                let args = self.typed_args(body, arguments, slots)?;
+                let args = self.typed_args::<RECORD>(body, arguments, slots)?;
                 self.table(&name, method, args)
             }
             Kind::Method {
@@ -273,17 +281,17 @@ impl Runtime {
                 method,
                 arguments,
             } => {
-                let receiver = self.typed_expr(body, *receiver, slots)?;
+                let receiver = self.typed_expr::<RECORD>(body, *receiver, slots)?;
                 if method == "at_or" {
                     let Value::List(values)=receiver else{return Err("at_or list receiver".into());};
-                    let Value::U32(index)=self.typed_expr(body,arguments[0],slots)? else{return Err("at_or u32 index".into());};
+                    let Value::U32(index)=self.typed_expr::<RECORD>(body,arguments[0],slots)? else{return Err("at_or u32 index".into());};
                     // The fallback is eager even when the index is present.
-                    let fallback=self.typed_expr(body,arguments[1],slots)?;
+                    let fallback=self.typed_expr::<RECORD>(body,arguments[1],slots)?;
                     return Ok(values.get(index as usize).cloned().unwrap_or(fallback));
                 }
                 if method == "concat" {
                     let Value::List(mut left) = receiver else { return Err("concat list receiver".into()); };
-                    let Value::List(right) = self.typed_expr(body, arguments[0], slots)? else { return Err("concat list argument".into()); };
+                    let Value::List(right) = self.typed_expr::<RECORD>(body, arguments[0], slots)? else { return Err("concat list argument".into()); };
                     left.extend(right);
                     return Ok(Value::List(left));
                 }
@@ -301,10 +309,10 @@ impl Runtime {
                     else {
                         return Err("fold branch".into());
                     };
-                    return self.typed_apply(body, parameter, value, slots, input);
+                    return self.typed_apply::<RECORD>(body, parameter, value, slots, input);
                 }
                 if method == "unwrap_or" {
-                    let fallback = self.typed_expr(body, arguments[0], slots)?;
+                    let fallback = self.typed_expr::<RECORD>(body, arguments[0], slots)?;
                     return match receiver {
                         Value::Option(Some(v)) => Ok(*v),
                         Value::Option(None) => Ok(fallback),
@@ -313,7 +321,7 @@ impl Runtime {
                 }
                 if method == "ok_or" {
                     // Deliberately eager: fallback evaluation is observable.
-                    let fallback = self.typed_expr(body, arguments[0], slots)?;
+                    let fallback = self.typed_expr::<RECORD>(body, arguments[0], slots)?;
                     return match receiver {
                         Value::Option(Some(v)) => Ok(Value::Result(true, v)),
                         Value::Option(None) => Ok(Value::Result(false, Box::new(fallback))),
@@ -332,7 +340,7 @@ impl Runtime {
                         let mut out = Vec::with_capacity(xs.len());
                         for x in xs {
                             let mapped =
-                                self.typed_apply(body, parameter, value, slots, x.clone())?;
+                                self.typed_apply::<RECORD>(body, parameter, value, slots, x.clone())?;
                             if method == "map" {
                                 out.push(mapped);
                             } else if mapped == Value::Bool(true) {
@@ -345,7 +353,7 @@ impl Runtime {
                     }
                     Value::Option(v) => Ok(Value::Option(match v {
                         Some(v) => Some(Box::new(
-                            self.typed_apply(body, parameter, value, slots, *v)?,
+                            self.typed_apply::<RECORD>(body, parameter, value, slots, *v)?,
                         )),
                         None => None,
                     })),
@@ -354,7 +362,7 @@ impl Runtime {
                         Ok(Value::Result(
                             ok,
                             if map {
-                                Box::new(self.typed_apply(body, parameter, value, slots, *v)?)
+                                Box::new(self.typed_apply::<RECORD>(body, parameter, value, slots, *v)?)
                             } else {
                                 v
                             },
@@ -369,8 +377,8 @@ impl Runtime {
                 body: expression,
                 ..
             } => {
-                let value = self.typed_expr(body, *value, slots)?;
-                self.typed_apply(body, *slot, *expression, slots, value)
+                let value = self.typed_expr::<RECORD>(body, *value, slots)?;
+                self.typed_apply::<RECORD>(body, *slot, *expression, slots, value)
             }
             Kind::Lambda { .. } => Err("lambda cannot execute alone".into()),
         }

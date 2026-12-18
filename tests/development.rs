@@ -13,10 +13,37 @@ use verified_language::{
     modules::{self, Incremental, ModuleLimits, Sources},
 };
 
+// Multiple debug and release test processes can edit the same named fixture.
+// Retain only explicitly requested map outputs for the external map verifier.
+struct TestDir(PathBuf);
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 fn dir(name: &str) -> PathBuf {
-    let d = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("build/dev-{name}"));
-    fs::create_dir_all(&d).unwrap();
-    d.canonicalize().unwrap()
+    thread_local! {
+        static OWNED: std::cell::RefCell<Vec<TestDir>> = const {std::cell::RefCell::new(Vec::new())};
+    }
+    let build = Path::new(env!("CARGO_MANIFEST_DIR")).join("build");
+    fs::create_dir_all(&build).unwrap();
+    if name == "maps" && std::env::var("INK_KEEP_TEST_MAPS").as_deref() == Ok("1") {
+        let d = build.join("dev-maps");
+        fs::create_dir_all(&d).unwrap();
+        return d.canonicalize().unwrap();
+    }
+    for i in 0..1024 {
+        let d = build.join(format!("dev-{name}-{}-{i}", std::process::id()));
+        match fs::create_dir(&d) {
+            Ok(()) => {
+                OWNED.with(|dirs| dirs.borrow_mut().push(TestDir(d.clone())));
+                return d.canonicalize().unwrap();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("cannot create fixture directory {e}"),
+        }
+    }
+    panic!("test directory collision")
 }
 fn cli(args: &[&str]) -> (bool, Value) {
     let result = Command::new(env!("CARGO_BIN_EXE_ink"))
@@ -946,4 +973,203 @@ fn lsp_local_scope_record_fields_and_outline_expiry() {
         result(10)[0]["range"]["start"],
         json!({"line":1,"character":"/*🖋*/ fn ".encode_utf16().count()})
     );
+}
+
+#[test]
+fn imported_elaboration_and_generated_terms_point_to_their_written_occurrence() {
+    let dir = dir("specialised-sites");
+    let root = dir.join("root.ink");
+    let lib = dir.join("lib.ink");
+    fs::write(
+        &root,
+        "module Root; import \"lib.ink\" as l; fn main()->u32{return l.run();}",
+    )
+    .unwrap();
+    let check = |source: &str, expected: &str| {
+        fs::write(&lib, source).unwrap();
+        let err = modules::load(&root).err().expect("example must fail");
+        let d = development::diagnostic(&err, None);
+        assert_eq!(d["path"], json!(lib), "{err}");
+        let offset = source.rfind(expected).unwrap();
+        let line = source[..offset].matches('\n').count() + 1;
+        let column = source[..offset]
+            .rsplit('\n')
+            .next()
+            .unwrap()
+            .chars()
+            .count()
+            + 1;
+        assert_eq!(d["line"], line, "{err}");
+        assert_eq!(d["column"], column, "{err}");
+        assert_eq!(d["end_column"], column + expected.chars().count(), "{err}");
+        assert!(!err.contains("ink_m"), "{err}");
+    };
+    check("module Lib;\nfn id<T>(x:T)->T{return x;}\nfn run()->u32{let n=id<u32>(9);return id<u32,Bool>(9);}","id<u32,Bool>(9)");
+    check("module Lib;\nfn broken<T>(x:T)->u32{let y=false;return false;}\nfn run()->u32{return broken<u32>(0);}","false");
+    check(
+        "module Lib;\nfn run()->u32{let t=!false;return ((false));}",
+        "false",
+    );
+    check("module Lib;\nfn id<T>(x:T)->T{return x;}\nfn run()->u32{let earlier=id<Bool>(true);return id<Bool>(true);}","id<Bool>(true)");
+}
+
+#[test]
+fn saved_buffers_keep_source_sites_after_the_files_change() {
+    let dir = dir("immutable-sites");
+    let root = dir.join("main.ink");
+    let lib = dir.join("lib.ink");
+    let code = "module Root; import \"lib.ink\" as l; fn run()->u32{return l.inc(2)+l.inc(2);}";
+    fs::write(&root, code).unwrap();
+    fs::write(&lib, "module Lib; fn inc(x:u32)->u32{return x+1;}").unwrap();
+    let loaded = modules::load(&root).unwrap();
+    fs::write(&root, "malformed text").unwrap();
+    fs::write(&lib, "malformed text").unwrap();
+    let map = loaded.source_map().unwrap();
+    let left = map.get("run", 1).unwrap();
+    let right = map.get("run", 3).unwrap();
+    assert_eq!((left.file, left.start), (0, code.find("l.inc").unwrap()));
+    assert_eq!((right.file, right.start), (0, code.rfind("l.inc").unwrap()));
+    assert_eq!(&code[right.start..right.end], "l.inc(2)");
+    let name = &loaded.files[1].declarations[0].linked;
+    let s = map.get(name, 0).unwrap();
+    assert_eq!(s.file, 1);
+    assert_eq!(&loaded.files[s.file].source[s.start..s.end], "x+1");
+}
+
+#[test]
+fn reference_steps_cover_repetitions_optimized_away_calls_and_utf16_breakpoints() {
+    let root = dir("debug-repeat").join("steps.ink");
+    let text="module D;\nfn add(n:u32)->u32{return n+1;}\nfn run(n:u32)->u32{let unused=add(n);let icon=\"🌱\";return add(n)+add(n);}";
+    fs::write(&root, text).unwrap();
+    let (ok, trace) = cli(&["debug", root.to_str().unwrap(), "run", "[3]"]);
+    assert!(ok, "{trace}");
+    assert_eq!(trace["reply"]["value"], 8);
+    let events = trace["events"].as_array().unwrap();
+    let site = |n: usize| &trace["sites"][events[n]["site"].as_u64().unwrap() as usize];
+    let calls = (0..events.len())
+        .filter(|&n| site(n)["excerpt"] == "add(n)" && site(n)["generated"] == false)
+        .collect::<Vec<_>>();
+    assert_eq!(calls.len(), 3, "{trace}");
+    for (&id, location) in calls
+        .iter()
+        .zip(text.match_indices("add(n)").map(|(i, _)| i))
+    {
+        let point = site(id);
+        assert_eq!(point["bytes"], json!([location, location + 6]));
+        let line = text[..location].rsplit('\n').next().unwrap();
+        assert_eq!(point["column"], line.chars().count() + 1);
+        assert_eq!(
+            point["range"]["start"]["character"],
+            line.encode_utf16().count()
+        );
+        assert_eq!(events[id]["value"], 4);
+    }
+    let repeated = (0..events.len())
+        .filter(|&n| site(n)["declaration"] == "add" && site(n)["ordinal"] == 0)
+        .map(|n| events[n]["visit"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(repeated, vec![json!(1), json!(2), json!(3)]);
+    let requests = [
+        json!({"op":"debug","entry":"run","arguments":[3]}),
+        json!({"op":"step","mode":"seek","index":calls[1]}),
+        json!({"op":"step","mode":"in"}),
+        json!({"op":"step","mode":"back"}),
+        json!({"op":"step","mode":"over"}),
+        json!({"op":"step","mode":"reverse_continue","line":3,"column":site(calls[1])["column"]}),
+        json!({"op":"step","mode":"continue","line":3,"column":site(calls[2])["column"]}),
+        json!({"op":"step","mode":"in"}),
+        json!({"op":"step","mode":"out"}),
+        json!({"op":"step","mode":"seek","index":99999}),
+        json!({"op":"step","mode":"back"}),
+        json!({"op":"trace"}),
+        json!({"op":"debug","entry":"run","arguments":[3],"limit":2}),
+        json!({"op":"debug","entry":"run","arguments":[3],"limit":0}),
+    ];
+    let mut process = Command::new(env!("CARGO_BIN_EXE_ink"))
+        .args(["dev", root.to_str().unwrap(), "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = process.stdin.take().unwrap();
+    for request in requests {
+        writeln!(input, "{request}").unwrap();
+    }
+    drop(input);
+    let out = process.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let steps = std::str::from_utf8(&out.stdout)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str::<Value>(s).unwrap())
+        .collect::<Vec<_>>();
+    let first = calls[1];
+    for (i, n) in [
+        first,
+        first + 1,
+        first,
+        calls[2],
+        first,
+        calls[2],
+        calls[2] + 1,
+        events.len(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(steps[i + 2]["result"]["index"], n, "{}", steps[i + 2]);
+    }
+    assert_eq!(steps[10]["ok"], false);
+    assert_eq!(steps[11]["result"]["index"], events.len() - 1);
+    assert_eq!(steps[12]["result"], trace);
+    assert_eq!(steps[13]["result"]["truncated"], true);
+    assert_eq!(steps[13]["result"]["reply"]["value"], 8);
+    assert_eq!(steps[14]["ok"], false);
+}
+
+#[test]
+fn stateful_debug_is_a_private_preview_with_real_cell_sites_and_no_duplicate_events() {
+    let path = dir("debug-cells").join("counter.ink");
+    let mut files = Overlays::default();
+    let source = include_str!("../examples/packages/counter/lib.ink");
+    files.documents.insert(path.clone(), source.into());
+    let mut live = Live::default();
+    live.reload(&path, &files, false).unwrap();
+    live.call("add", json!([4])).unwrap();
+    let preview = live.debug("add", &json!([7]), None).unwrap();
+    assert_eq!(preview["reply"]["result"]["value"], 11);
+    assert_eq!(preview["history"], 1);
+    assert_eq!(live.history_len(), 1);
+    let trace = live.trace().unwrap();
+    let authored = trace["sites"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["generated"] == false)
+        .map(|s| s["excerpt"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    for term in [
+        "Current = Count { value:clamp(Current.value+n) }",
+        "clamp(Current.value+n)",
+        "Current.value+n",
+        "Current.value",
+        "Current",
+        "n",
+    ] {
+        assert!(authored.contains(&term), "missing {term} from {authored:?}");
+    }
+    files.documents.insert(path.clone(), "unparseable".into());
+    assert!(live.reload(&path, &files, false).is_err());
+    assert_eq!(live.trace().unwrap(), trace);
+    assert_eq!(
+        live.debug("add", &json!([7]), Some(2)).unwrap()["reply"],
+        preview["reply"]
+    );
+    assert_eq!(live.call("add", json!([7])).unwrap(), preview["reply"]);
+    assert!(live.trace().is_err());
+    assert_eq!(live.history_len(), 2);
+    live.debug("add", &json!([3]), None).unwrap();
+    live.rewind(1).unwrap();
+    assert!(live.trace().is_err());
+    assert_eq!(live.call("add", json!([1])).unwrap()["result"]["value"], 5);
 }

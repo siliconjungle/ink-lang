@@ -74,9 +74,20 @@ enclosing function, query, change or keep, then looks for corresponding
 source spans in the original file. Imported qualifiers are mapped back
 through the expansion table. Identical expressions are disambiguated by
 their occurrence in the declaration. Parentheses do not introduce extra
-occurrences. An unavailable or ambiguous match falls back to a broader
-location. Errors during elaboration, generated expressions and structural
-limits can still have only a declaration or file location.
+occurrences. When specialization or a rewrite obscures the source, a
+development check can replay elaboration against the original buffers.
+It records the range of each written expression and follows the changes
+through qualification, generic instantiation and value-state lowering.
+For example, a state read expands into a table lookup and a default. The
+generated key points back to the state read, even when the author also
+wrote a zero in the same expression. A generic call with too many type
+arguments highlights the complete call in the file where it was written.
+
+This second pass must reproduce the original program bytes or elaboration
+error. If it cannot establish a range, it keeps the enclosing declaration
+or file. This can happen for an error outside an expression, a structural
+limit or an unsupported rewrite. The observation pass has its own work
+and storage limits. It is never needed for successful ordinary checks.
 
 The probe neither repairs terms nor changes their type. The serialized
 program, optimization inputs and save format contain no diagnostic addresses.
@@ -196,6 +207,90 @@ the prefix and truncates subsequent calls. `reset` accepts an explicit fresh
 state after an incompatible edit. Use [schema migrations](portable-data.md)
 for persistent application data.
 
+## Reference debugger
+
+Use the local debugger for source you trust. It runs the checked reference
+evaluator, including pure functions inside transactions. It can show repeated
+calls, tail calls and discarded results even if a production build optimizes
+them away. A branch that did not execute has no events. For downloaded
+packages use the [restricted host](sandbox.md).
+
+~~~sh
+ink debug examples/packages/counter/lib.ink add '[4]' --limit 8192
+ink dev examples/packages/counter/lib.ink --stdio <<'REQUESTS'
+{"op":"call","entry":"add","arguments":[3]}
+{"op":"debug","entry":"add","arguments":[4]}
+{"op":"step","mode":"in"}
+{"op":"step","mode":"back"}
+{"op":"step","mode":"continue","file":0,"line":6}
+{"op":"step","mode":"over"}
+{"op":"step","mode":"out"}
+{"op":"step","mode":"reverse_continue","file":0,"line":8}
+{"op":"step","mode":"seek","index":0}
+{"op":"trace"}
+{"op":"history"}
+REQUESTS
+~~~
+
+The live counter is still 3 after inspecting the preview of 7. An explicit
+`call` is required to apply a transaction. A stateful preview restores a
+private checkpoint, runs the ordinary transaction once and discards the
+copy. Its `reply` includes proposed events, commit status and version.
+The debugger never delivers those events. Stepping only moves a cursor
+through the recording. No operation is re-evaluated. A successful reload,
+reset, call or rewind clears the preview. Failed edits preserve the previous
+checked source buffers and their preview.
+
+The one-shot command and `trace` return `ink-reference-trace-v1`. Each event
+has a site index, dynamic visit number, parent event, exclusive subtree end,
+outcome and optional value. Entry order and event indices start at zero.
+Visit numbers start at one. The initial `debug` response and each step show
+the current event, source site and ancestor indices. `over` skips the current
+subtree. `out` skips the enclosing subtree. `back` moves one event toward
+the start. `seek` accepts any index through the end marker. A breakpoint
+selects the next or previous written expression starting on a line in the
+specified file. File indices start at zero and default to the root. Lines
+and optional Unicode scalar columns start at one. Missed breakpoints leave
+the cursor in place. Each site also provides an exclusive byte interval
+and a zero-based UTF-16 range for editor clients when a location is known.
+Compiler-generated operations carry `generated: true` and can share a
+location with their enclosing source operation.
+
+The default recording holds 8,192 expressions. Set `limit` between 1 and
+65,536. Reaching the limit sets `truncated` and keeps the checked result
+and fuel behavior. Previews of individual values are bounded to 1,024
+encoded bytes with a combined 1 MiB budget. Large values can be omitted.
+Check `value_omitted` to distinguish an omission from a JSON null. Buffers
+and maps report lengths. The final reply is separate. Treat recordings as
+private because they can contain program text, arguments and player state.
+
+To measure normal execution, debug recording, cursor movement and exact
+ranges on a paired set of failed edits and repairs, run
+`python3 tools/bench_reference_debug.py OLD_INK NEW_INK --rounds 51`.
+This test checks every visit to an expression in a 256-iteration loop
+and verifies that a shortened recording returns the same result.
+
+On an M4 Pro, five runs of 101 alternating pairs against `558a26a7`
+gave the following medians of run medians. Both binaries used the same
+release settings, optimization level 2, 16 code generation units and LTO
+disabled. The ordinary evaluator borrows a checked argument signature
+and reuses loop binding names. It validates matching integer and Boolean
+variants directly. Only the tracing instantiation records expression
+visits. The measured timings include a local JSON request and reply.
+
+| Operation | Previous | With reference debugger |
+| --- | ---: | ---: |
+| Ordinary 256-iteration call | 128.71 µs | 108.25 µs |
+| Preview of 1,794 observations | unavailable | 253.67 µs |
+| Seek to middle of recording | unavailable | 14.12 µs |
+| Exact ranges on four difficult diagnostic cases | 0 of 2,020 | 2,020 of 2,020 |
+| Failed edit in this sample | 120.27 µs | 232.25 µs |
+| Successful repair | 101.04 µs | 100.58 µs |
+
+These four cases target specialization, elaboration and generated
+literals. Replaying the failure to obtain precise locations costs time.
+These measurements cover one edit pattern and one reference workload.
+
 ## Source maps
 
 ~~~sh
@@ -243,7 +338,7 @@ Use an independent Node reader to check the end of every call and the digest
 of every artifact. Run from this checkout, with the Rust Wasm target installed.
 
 ~~~sh
-INK_TEST_WASM=1 cargo test --locked --test development map
+INK_TEST_WASM=1 INK_KEEP_TEST_MAPS=1 cargo test --locked --test development map
 node tools/verify_source_maps.mjs build/dev-maps/program.mjs build/dev-maps/rust/src/lib.rs build/dev-maps/compiled.wasm
 ~~~
 

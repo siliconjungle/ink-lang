@@ -125,6 +125,7 @@ fn lex(source: &str) -> LangResult<Vec<Token>> {
 struct Parser {
     ts: Vec<Token>,
     probe: Option<Box<Probe>>,
+    written: Option<Box<crate::origins::Written>>,
     at: usize,
     depth: usize,
     records: std::collections::BTreeSet<String>,
@@ -594,6 +595,15 @@ impl Parser {
         };
         loop {
             self.bounded_expression(&lhs)?;
+            if let Some(written) = self.written.as_mut() {
+                let callee = matches!(lhs, Expr::Var(_))
+                    && self.ts.get(self.at).is_some_and(|t| t.text == "(");
+                if !callee && self.at > begin {
+                    let last = &self.ts[self.at - 1];
+                    written.record(&lhs, self.ts[begin].offset..last.offset + last.text.len(),
+                        self.ts[begin].text == "!");
+                }
+            }
             if let Some(probe) = self.probe.as_mut() {
                 // The variable preceding an argument list is the callee's
                 // spelling. It will not survive as a separate variable.
@@ -1413,11 +1423,16 @@ impl Parser {
                 }
                 body.extend(self.while_loop()?);
             } else if self.ts.get(self.at + 1).is_some_and(|t| t.text == "=") {
+                let begin = self.at;
                 let n = self.name()?;
                 if self.state_names.contains(&n) && !self.mutables.contains_key(&n) {
                     if self.pure { return Err(self.err("pure functions cannot assign state")); }
                     self.expect("=")?; let value=self.expr(0)?; self.expect(";")?;
-                    body.push(Statement::Expr(Expr::Call("__ink_state_assign".into(),vec![Expr::Var(n),value])));
+                    let assignment=Expr::Call("__ink_state_assign".into(),vec![Expr::Var(n),value]);
+                    if let Some(written) = self.written.as_mut() {
+                        written.record(&assignment,self.ts[begin].offset..self.ts[self.at-1].offset,false);
+                    }
+                    body.push(Statement::Expr(assignment));
                     continue;
                 }
                 let t = self
@@ -2173,6 +2188,18 @@ struct Probe {
     ranges: Vec<std::ops::Range<usize>>,
 }
 
+/// Collect parser occurrences only on explicit diagnostic or debug replays.
+pub fn parse_with_origins(
+    source: &str,
+    imported_records: impl IntoIterator<Item = String>,
+) -> LangResult<(SurfaceProgram, crate::origins::Parsed)> {
+    let mut parser = parser(source, imported_records, false)?;
+    parser.written = Some(Box::default());
+    let surface = parser.program()?;
+    let written = parser.written.take().ok_or("missing parser observations")?;
+    Ok((surface, crate::origins::Parsed(*written)))
+}
+
 /// Parse only for an exact structural lookup. No span is serialized in the
 /// executable IR. Callers should check occurrence counts after elaboration.
 pub fn expression_ranges(
@@ -2235,6 +2262,7 @@ fn parser(
     let state_names=ts.windows(2).filter(|w|w[0].text=="state").map(|w|w[1].text.clone()).collect();
     Ok(Parser {
         probe: None,
+        written: None,
         state_names,
         ts,
         at: 0,
