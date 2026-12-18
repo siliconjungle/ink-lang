@@ -4,7 +4,7 @@ use super::{check_deny, lower_limit, Result};
 use libc::{self as c, sock_filter as Insn};
 use std::io;
 
-pub const PROFILE: &str = "linux-seccomp-v1";
+pub const PROFILE: &str = "linux-seccomp-v2";
 #[cfg(target_arch = "x86_64")]
 const ARCH: u32 = 0xc000_003e; // AUDIT_ARCH_X86_64
 #[cfg(target_arch = "aarch64")]

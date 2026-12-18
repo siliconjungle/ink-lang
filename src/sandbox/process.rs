@@ -15,10 +15,12 @@ use std::{collections::BTreeMap, marker::PhantomData, path::Path};
 #[path = "../../sandbox/web/bridge.rs"]
 mod bridge;
 mod channel;
+mod heap;
 mod isolation;
 mod pool;
 mod wire;
 pub use channel::ProcessLimits;
+pub use heap::{HeapUsage, WorkerHeap};
 pub use pool::{Quota, WorkerPool};
 
 /// Bind a worker to a single trust mode for its lifetime.
@@ -109,6 +111,14 @@ impl Worker {
     /// Device policy selected by the trusted launcher, if any.
     pub fn isolation(&self) -> Option<&'static str> {
         self.channel.isolation()
+    }
+    /// One budgeted exchange. Requested Rust heap bytes exclude driver,
+    /// allocator and kernel overhead. They are separate from guest fuel.
+    pub fn heap_usage(&mut self) -> Result<HeapUsage> {
+        if self.isolation().is_none() {
+            return Err("restricted worker required".into());
+        }
+        self.command(json!({"op":"heap"}))
     }
     pub fn closed(&self) -> bool {
         self.channel.closed()
@@ -402,6 +412,7 @@ pub(super) fn serve(memory: Option<u64>) -> Result<()> {
     if let Some(memory) = memory {
         // Install the native policy before reading even a frame header.
         // The launcher requires this exact banner before sending the first command.
+        heap::usage(memory)?;
         isolation::enter(memory)?;
         wire::write_reply(
             &mut io::stdout().lock(),
@@ -416,6 +427,13 @@ pub(super) fn serve(memory: Option<u64>) -> Result<()> {
     while let Some([command, payload, aux]) =
         wire::read_request(&mut input).map_err(|e| e.to_string())?
     {
+        if let Some(limit) = memory {
+            if command == br#"{"op":"heap"}"# && payload.is_empty() && aux.is_empty() {
+                let result = serde_json::to_vec(&heap::usage(limit)?).map_err(|e| e.to_string())?;
+                wire::write_reply(&mut output, wire::JSON, &result).map_err(|e| e.to_string())?;
+                continue;
+            }
+        }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|e| e.to_string())?

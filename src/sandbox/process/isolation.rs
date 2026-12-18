@@ -49,6 +49,17 @@ pub(in crate::sandbox::process) enum Process {
     #[cfg(windows)]
     Container { _guard: platform::Container },
 }
+#[cfg(target_os = "macos")]
+impl Process {
+    pub(super) fn check_memory(&self) -> Result<()> {
+        let Self::Standard { child, monitor } = self;
+        if let Some(monitor) = monitor {
+            monitor.check(child.id())?;
+        }
+        Ok(())
+    }
+}
+
 impl Drop for Process {
     fn drop(&mut self) {
         match self {

@@ -2279,8 +2279,15 @@ ink train SOURCE --objective NAME --data DATA.json [--method coordinate|relaxed]
     }
     Ok(())
 }
+#[global_allocator]
+static CLI_HEAP: verified_language::sandbox::process::WorkerHeap = verified_language::sandbox::process::WorkerHeap::new();
+
 fn main() -> ExitCode {
     let args:Vec<_>=env::args().skip(1).collect();
+    if !CLI_HEAP.prepare_cli(&args) {
+        eprintln!("error: invalid or exhausted worker heap at startup");
+        return ExitCode::FAILURE;
+    }
     if args.first().is_some_and(|s|s=="check")&&args.iter().any(|s|s=="--json"){
         let files:Vec<_>=args[1..].iter().filter(|s|*s!="--json").collect();
         let path=files.first().map(Path::new);

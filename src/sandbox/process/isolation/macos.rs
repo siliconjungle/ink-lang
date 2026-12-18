@@ -4,7 +4,7 @@ use std::{io, mem::size_of, sync::mpsc, thread, time::Duration};
 // The platform's named profile is deprecated. A restricted launch must fail
 // on an unsupported OS or inside an incompatible existing sandbox. No custom
 // profile text, shell command, or guest-controlled entitlement is accepted.
-pub const PROFILE: &str = "macos-pure-computation-v1";
+pub const PROFILE: &str = "macos-pure-computation-v2";
 unsafe extern "C" {
     // The SDK exports a C char array. Its symbol is the address of the
     // first byte, not a pointer stored in that array.
@@ -92,10 +92,32 @@ fn resident(pid: i32) -> io::Result<u64> {
     }
 }
 
-/// macOS reserves very large address regions and does not give this
-/// process a hard RSS quota. Sample from the parent even during idle review.
-/// A short burst between samples can exceed the requested ceiling.
-pub(in crate::sandbox::process) struct Monitor(mpsc::Sender<()>, Option<thread::JoinHandle<()>>);
+/// Query the kernel's lifetime high water mark even if a transient allocation
+/// has already been released. Physical footprint and RSS use different OS
+/// accounting rules, so keep the sampled RSS guard too.
+fn footprint(pid: i32) -> io::Result<u64> {
+    let mut info = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
+    // SAFETY: RUSAGE_INFO_V4 specifies this exact output type. The final
+    // parameter is typed as a pointer to the opaque SDK rusage_info_t.
+    let result =
+        unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, info.as_mut_ptr().cast()) };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the query succeeded, and unused numeric fields were zeroed.
+    let info = unsafe { info.assume_init() };
+    let peak = info.ri_lifetime_max_phys_footprint;
+    if peak == 0 {
+        return Err(io::Error::other("missing lifetime footprint"));
+    }
+    Ok(peak.max(info.ri_phys_footprint))
+}
+
+pub(in crate::sandbox::process) struct Monitor {
+    stop: mpsc::Sender<()>,
+    thread: Option<thread::JoinHandle<()>>,
+    limit: u64,
+}
 impl Monitor {
     pub(super) fn start(pid: u32, limit: u64) -> Result<Self> {
         let pid = pid as i32;
@@ -109,7 +131,9 @@ impl Monitor {
                 while let Err(mpsc::RecvTimeoutError::Timeout) =
                     rx.recv_timeout(Duration::from_millis(10))
                 {
-                    if !matches!(resident(pid), Ok(n) if n<=limit) {
+                    if !matches!(resident(pid), Ok(n) if n<=limit)
+                        || !matches!(footprint(pid), Ok(n) if n<=limit)
+                    {
                         // SAFETY: Process owns the unreaped child. Its drop
                         // joins us *before* waiting, preventing PID reuse.
                         unsafe {
@@ -120,14 +144,43 @@ impl Monitor {
                 }
             })
             .map_err(|e| e.to_string())?;
-        Ok(Self(tx, Some(task)))
+        Ok(Self {
+            stop: tx,
+            thread: Some(task),
+            limit,
+        })
+    }
+    pub(super) fn check(&self, pid: u32) -> Result<()> {
+        let peak = footprint(pid as i32).map_err(|e| format!("worker physical footprint: {e}"))?;
+        if peak > self.limit {
+            return Err("worker exceeded physical footprint limit".into());
+        }
+        Ok(())
     }
 }
 impl Drop for Monitor {
     fn drop(&mut self) {
-        let _ = self.0.send(());
-        if let Some(t) = self.1.take() {
+        let _ = self.stop.send(());
+        if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn peak_footprint_survives_release() {
+        let pid = std::process::id() as i32;
+        let before = super::footprint(pid).unwrap();
+        let mut transient = vec![0u8; 8 << 20];
+        for chunk in transient.chunks_mut(4096) {
+            chunk[0] = 1;
+        }
+        std::hint::black_box(&transient);
+        let during = super::footprint(pid).unwrap();
+        drop(transient);
+        let after = super::footprint(pid).unwrap();
+        assert!(before > 0 && after >= during && during >= before);
     }
 }

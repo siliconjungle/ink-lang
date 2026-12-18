@@ -166,6 +166,16 @@ impl Channel {
             return self.stop("worker transport unavailable");
         }
         let result = rx.recv_timeout(timeout.saturating_sub(start.elapsed()));
+        // Check the kernel's lifetime footprint before accepting a reply.
+        // The child is still owned here and the check counts towards the deadline.
+        #[cfg(target_os = "macos")]
+        if matches!(&result, Ok(Ok(_))) {
+            if let Some(child) = &self.child {
+                if let Err(e) = child.check_memory() {
+                    return self.stop(e);
+                }
+            }
+        }
         let elapsed = start.elapsed();
         self.remaining.active_time = self.remaining.active_time.saturating_sub(elapsed);
         if elapsed >= timeout || matches!(result, Err(mpsc::RecvTimeoutError::Timeout)) {

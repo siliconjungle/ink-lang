@@ -51,6 +51,7 @@ impl Case {
         let mut durations = Vec::new();
         let mut counts = [0u64; 4];
         let mut max_memory = 0;
+        let mut max_heap = 0;
         let mut current = 0u32;
         let start = Instant::now();
         for n in 1..=self.calls {
@@ -102,6 +103,7 @@ impl Case {
             checkpoint = w.save()?;
             durations.push(t.elapsed().as_nanos() as u64);
             if restart {
+                max_heap = max_heap.max(w.heap_usage()?.peak_reserved_bytes);
                 w.close();
                 w = self.start(user, &self.policy, Some(&before), n)?;
                 assert_eq!(w.pending(None)?, expected.events);
@@ -122,12 +124,15 @@ impl Case {
             max_memory = max_memory.max(expected.usage.memory);
         }
         assert!(!w.status(None)?.disabled);
+        max_heap = max_heap.max(w.heap_usage()?.peak_reserved_bytes);
+        assert!(max_heap > 0 && max_heap <= 512 << 20);
         let seconds = start.elapsed().as_secs_f64();
         durations.sort_unstable();
         let n = durations.len();
         Ok(json!({"user":user,"profile":w.isolation(),"commits":n,
             "hash":format!("{:x}",digest.finalize()),"seconds":seconds,
             "median_ns":durations[n/2],"p95_ns":durations[(n*95)/100],
+            "peak_rust_heap_reservation":max_heap,
             "peak_guest_bytes":max_memory,"rejections":counts[0],"invalid":counts[1],
             "recoveries":counts[2],"replacements":counts[3]}))
     }

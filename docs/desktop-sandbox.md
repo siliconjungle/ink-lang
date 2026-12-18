@@ -60,8 +60,23 @@ restart or share users across processes or machines.
 | Deployment | Native restrictions | Memory accounting |
 | --- | --- | --- |
 | Linux x86-64 and AArch64, little-endian | Close nonstandard descriptors, disable core dumps and privilege gains, install an architecture-checked [seccomp filter](https://docs.kernel.org/userspace-api/seccomp_filter.html) for the non-JIT interpreter. File opens, network and process creation are denied. Requires `close_range`, procfs and filter synchronization. | Hard address space limit including the executable. Reject an oversized image at startup. |
-| macOS CLI | Close inherited descriptors and request the named pure-computation profile from the system SDK. The API is deprecated. It can fail inside another sandbox. For a signed application, evaluate [App Sandbox](https://developer.apple.com/documentation/security/app-sandbox) and the release packaging independently. | The parent samples resident bytes every 10 ms and kills the worker on excess or measurement failure. Short spikes can exceed this ceiling. |
+| macOS CLI | Close inherited descriptors and request the named pure-computation profile from the system SDK. The API is deprecated. It can fail inside another sandbox. For a signed application, evaluate [App Sandbox](https://developer.apple.com/documentation/security/app-sandbox) and the release packaging independently. | The parent samples resident bytes and the [kernel's lifetime peak physical footprint](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/resource.h) every 10 ms. It also checks the footprint before accepting each reply. A limit breach or measurement failure retires the child. A spike can occur before detection. Physical footprint and resident bytes measure different things. |
 | Windows 10+ | Create the worker in a fresh [AppContainer](https://learn.microsoft.com/en-us/windows/win32/secauthz/implementing-an-appcontainer) with no added capabilities. Pass only its standard handles. Require a single-process [job](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects) with kill-on-close. Install the executable where the container can run it. The launcher does not change file permissions. | Per-process committed memory limit in the job. Validate on Windows before release. |
+
+The restricted CLI and its launcher must agree on the v2 profile. The
+CLI charges each request through its [Rust allocator](https://doc.rust-lang.org/std/alloc/trait.GlobalAlloc.html)
+against the worker's memory limit. The budget includes live allocations
+from startup. Resizing reserves the entire new buffer before crediting
+the old one. A request that cannot fit fails before reaching the system
+allocator. Rust may abort the worker on allocation failure. Recover from
+the last accepted save. Ordinary commands turn off metering, and library
+consumers retain their own allocator.
+
+`ink sandbox doctor` reports `rust_heap` with the limit, live bytes and
+the peak reservation so far. `Worker::heap_usage()` charges one exchange.
+These figures cover requested Rust allocation sizes. They exclude allocator
+overhead, stacks, direct OS mappings and memory allocated outside this
+allocator. The OS controls above and the guest limits remain necessary.
 
 The trusted child signals readiness before receiving any configuration
 or package bytes. Unix workers first check that reading their executable
@@ -136,6 +151,27 @@ the fuel limit 1,875 times with unchanged saved state. The pool charged
 1,016,984 exchanges and 466,013,227 framed bytes in 48.83 seconds.
 This is one fixture on one Mac, with in-memory saves, no service traffic
 and no external event delivery. Measure representative loads separately.
+
+### Allocation accounting measurements
+
+Five alternating pairs of 10,000 accepted calls on the M4 Pro used the
+same guest bytes and checked all four save histories in each pair. Each
+run used four successful users plus a fifth hitting its fuel limit. The
+table compares the old profile with v2, including the extra usage queries.
+The calls overlap between users. Timings are observations on this fixture.
+
+| Median | v1 | v2 |
+| --- | ---: | ---: |
+| Per-user median call across 20 histories | 0.622 ms | 0.627 ms |
+| Entire run | 2.552 s | 2.619 s |
+| Ordinary CLI source check, 25 trials | 16.34 ms | 16.50 ms |
+
+A longer v2 run on each of macOS and an Ubuntu ARM64 VM completed 100,000
+commits per successful user. Each host recorded 2,034,010 exchanges,
+3,750 fuel traps, 1,000 recoveries and 134 replacements. The four history
+digests matched across hosts. The largest observed Rust reservations were
+37,345,529 and 37,335,097 bytes respectively. The elapsed times were 124.76
+and 137.00 seconds. The hosts shared one machine during these checks.
 
 ## Host decisions
 

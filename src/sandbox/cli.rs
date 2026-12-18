@@ -121,10 +121,11 @@ pub fn command(args: &[String]) -> Result<()> {
         };
         let pool = WorkerPool::new(quota, quota)?;
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let worker = pool.spawn(0, &exe, Mode::Local, ProcessLimits::default(), memory)?;
+        let mut worker = pool.spawn(0, &exe, Mode::Local, ProcessLimits::default(), memory)?;
+        let heap = worker.heap_usage()?;
         return print(
             serde_json::json!({"profile":worker.isolation(),"memory_bytes":memory,
-            "guest_sha256":worker.guest_sha256(),"isolated":true}),
+            "guest_sha256":worker.guest_sha256(),"isolated":true,"rust_heap":heap}),
         );
     }
     let first = args

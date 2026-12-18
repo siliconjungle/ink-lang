@@ -534,6 +534,14 @@ fn isolated_pool_enforces_concurrent_and_lifetime_caps_and_replays() {
         accepted
     );
     assert_eq!(two.save().unwrap(), checkpoint);
+    let heap = two.heap_usage().unwrap();
+    assert_eq!(heap.limit_bytes as u64, memory);
+    assert!(heap.live_bytes > 0 && heap.live_bytes <= heap.peak_reserved_bytes);
+    assert!(heap.peak_reserved_bytes <= heap.limit_bytes);
+    assert!(
+        two.heap_usage().is_err(),
+        "telemetry must consume shared capacity"
+    );
     two.close();
     let (available, _) = pool.remaining(9).unwrap();
     assert_eq!(available.memory_bytes, total.memory_bytes);

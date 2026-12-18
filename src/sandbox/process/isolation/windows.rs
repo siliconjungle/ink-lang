@@ -23,7 +23,7 @@ use windows_sys::Win32::{
     System::{JobObjects::*, Pipes::CreatePipe, Threading::*},
 };
 
-pub const PROFILE: &str = "windows-appcontainer-job-v1";
+pub const PROFILE: &str = "windows-appcontainer-job-v2";
 fn check(ok: i32) -> Result<()> {
     if ok == 0 {
         Err(format!(
