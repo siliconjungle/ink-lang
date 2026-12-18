@@ -135,6 +135,9 @@ remains available without becoming the default.
 
 ## Get started
 
+[Development tools](docs/development-tools.md) include editor integration,
+searchable examples, incremental reload, tests and source maps.
+
 [Offline packages](docs/packages.md) provide versioned dependencies, explicit exports,
 checked public interfaces and portable source archives. Use `ink module-limits`
 for the source and executable limits of this build. See [sandboxing](docs/sandbox.md)

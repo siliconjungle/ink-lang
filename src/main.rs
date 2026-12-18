@@ -222,6 +222,7 @@ fn state_table_storage(args: &[String]) -> LangResult<state_native::TableStorage
 fn run() -> LangResult<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     let cmd = args.first().map(String::as_str).unwrap_or("help");
+    if verified_language::development::COMMANDS.contains(&cmd) { return verified_language::development::command(&args); }
     if cmd == "sandbox" { return verified_language::sandbox::command(&args[1..]); }
     if cmd == "package" { return verified_language::packages::command(&args[1..]); }
     const OPTIONS: &[&str] = &[
@@ -296,6 +297,7 @@ fn run() -> LangResult<()> {
         "--refinement-bodies",
         "--export-obligations",
         "--capture-sources",
+        "--source-map",
         "--snapshot",
         "--snapshot-out",
         "--sorted-tables",
@@ -908,6 +910,7 @@ fn run() -> LangResult<()> {
     }
 
     if cmd == "help" || cmd == "--help" {
+        println!("{}",verified_language::development::HELP);
         println!("ink sandbox status | inspect ARCHIVE | run ARCHIVE POLICY CALLS [--state SAVE] [--record TRACE] | replay ARCHIVE POLICY TRACE | bench ARCHIVE POLICY CALLS");
         println!("ink package lock|check|api|pack|publish DIR [--registry DIR] [-o FILE]\nink package compare OLD.inki NEW.inki\nink module-limits");
         println!("ink compile SOURCE --optimise KNOWLEDGE_DIRECTORY [--snapshot SNAPSHOT.json] --target rust|javascript|rust-wasm|wgpu|webgpu -o OUTPUT\nink compile SOURCE --plan PACKET.json --target TARGET -o OUTPUT\nink build SOURCE --plan PACKET.json --target rust -o DIRECTORY\nink check-plan SOURCE PACKET.json [--core]\nink --version\nink doctor [--python PATH]\nink explain SOURCE [--core] [--selection PACKAGE.json | --optimise SNAPSHOT.json]\nink modules SOURCE");
@@ -938,6 +941,10 @@ ink train SOURCE --objective NAME --data DATA.json [--method coordinate|relaxed]
         ["--core", "--optimise", "--selection"].contains(&arg.as_str()))) {
         return Err("--capture-sources requires literal emit-core from source".into());
     }
+    let source_map=args.iter().any(|a|a=="--source-map");
+    if source_map&&(cmd!="build"||args.iter().any(|a|a=="--core")) {
+        return Err("--source-map requires build from source".into());
+    }
     let mut captured_files = None;
     let mut source_types = verified_language::modules::SourceTypeNames::default();
     let mut decoded_input_identity = None;
@@ -954,7 +961,7 @@ ink train SOURCE --objective NAME --data DATA.json [--method coordinate|relaxed]
         if cmd == "run" && loaded.package_exports.as_ref().is_some_and(|set| args.get(2).is_some_and(|n| !set.contains(n))) {
             return Err("function is private to its package".into());
         }
-        if capture_path.is_some() {
+        if capture_path.is_some() || source_map {
             captured_files = Some(loaded.files);
         }
         source_types = loaded.type_names;
@@ -2049,6 +2056,10 @@ ink train SOURCE --objective NAME --data DATA.json [--method coordinate|relaxed]
                     return Err("checked selection provenance cannot be reused after a separate implementation or replacement changes the program".into());
                 }
             }
+            let maps=if source_map {
+                Some(verified_language::development::maps::Maps::new(
+                    captured_files.as_deref().ok_or("source mapping requires source files")?,checked)?)
+            }else{None};
             let out = arg_value(&args, "-o")?.ok_or("build requires -o OUTPUT.o")?;
             let target = arg_value(&args, "--target")?.unwrap_or_else(|| "native".into());
             let initial=arg_value(&args,"--initial-state")?.map(|path|read_bounded(&path,64_000_000)).transpose()?;
@@ -2093,6 +2104,7 @@ ink train SOURCE --objective NAME --data DATA.json [--method coordinate|relaxed]
                 verified_language::runtime::emit_rust_project(&project, Path::new(&out))?;
                 verified_language::runtime::emit_initial_state(Path::new(&out),initial.as_deref())?;
                 write(&format!("{out}/plan.json"),&serde_json::to_string_pretty(&serde_json::json!({"target":target,"table_storage":if target=="rust"{Some(arg_value(&args,"--table-storage")?.unwrap_or_else(||"ordered".into()))}else{None},"initial_state":initial_metadata,"input_core_sha256":input_core_sha256,"selected_core_sha256":selected_core_sha256,"semantic_selection":semantic_selection.as_ref().map(|s|s.evidence()),"semantic_package":semantic_selection.as_ref().map(|s|s.package()),"checked_replacement":replacement,"checked_implementation":implementation,"applied_rule_ids":used,"trust":"literal emission and target runtimes/toolchains remain trusted"})).map_err(|e|e.to_string())?)?;
+                if let Some(maps)=&maps { maps.rust(Path::new(&out))?; }
                 println!("wrote complete {target} project to {out}");
                 return Ok(());
             }
@@ -2103,7 +2115,10 @@ ink train SOURCE --objective NAME --data DATA.json [--method coordinate|relaxed]
                 let project = std::path::PathBuf::from(format!("{out}.project"));
                 let lowering = arg_value(&args,"--lowering")?.unwrap_or_else(||"rust".into());
                 if lowering!="rust"{return Err("--lowering must be rust; the C backend has been removed".into());}
-                let source = emit_state_project_source(checked, semantic_selection.as_ref(), state_table_storage(&args)?)?;
+                let mut source = emit_state_project_source(checked, semantic_selection.as_ref(), state_table_storage(&args)?)?;
+                if source_map {
+                    source.source=verified_language::development::maps::Maps::keep_symbols(&source.source);
+                }
                 verified_language::runtime::emit_rust_project(&source, &project)?;
                 verified_language::runtime::emit_initial_state(&project,initial.as_deref())?;
                 let cargo = arg_value(&args, "--cargo")?
@@ -2112,6 +2127,10 @@ ink train SOURCE --objective NAME --data DATA.json [--method coordinate|relaxed]
                 verified_language::runtime::toolchain::complete_program_for(&project,target == "wasm32",Path::new(&out),&cargo,arg_value(&args,"--cpu")?.as_deref())?;
                 if target=="wasm32" {if let Some(seed)=&initial {verified_language::initial_state::wasm(Path::new(&out),seed)?;}}
                 write(&format!("{out}.plan.json"),&serde_json::to_string_pretty(&serde_json::json!({"target":target,"abi":verified_language::abi::VALUE_ABI,"artifact_kind":if target=="native"{"executable"}else{"wasm_module"},"lowering":lowering,"table_storage":if lowering=="rust"{Some(arg_value(&args,"--table-storage")?.unwrap_or_else(||"ordered".into()))}else{None},"initial_state":initial_metadata,"input_core_sha256":input_core_sha256,"selected_core_sha256":selected_core_sha256,"semantic_selection":semantic_selection.as_ref().map(|s|s.evidence()),"semantic_package":semantic_selection.as_ref().map(|s|s.package()),"checked_replacement":replacement,"checked_implementation":implementation,"applied_rule_ids":used,"trust":if lowering=="rust"{"literal typed Rust emission; Rust toolchain remains trusted"}else{"literal C emission and shared Rust primitive runtime; toolchains remain trusted"}})).map_err(|e|e.to_string())?)?;
+                if let Some(maps)=&maps {
+                    maps.rust(&project)?;
+                    if target=="wasm32" { maps.wasm(Path::new(&out))?; }
+                }
                 if target=="wasm32" && initial.is_some(){println!("wrote initialized Wasm factory {out}.entry.mjs and component {out}");}else{println!("wrote complete program to {out}");}
                 return Ok(());
             }
@@ -2164,6 +2183,7 @@ ink train SOURCE --objective NAME --data DATA.json [--method coordinate|relaxed]
                     &format!("{out}.plan.json"),
                     &serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?,
                 )?;
+                if let Some(maps)=&maps { maps.javascript(Path::new(&out))?; }
                 println!(
                     "wrote JavaScript module {out}; {} checked rule applications",
                     used.len()
@@ -2210,6 +2230,7 @@ ink train SOURCE --objective NAME --data DATA.json [--method coordinate|relaxed]
                     &format!("{out}/plan.json"),
                     &serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?,
                 )?;
+                if let Some(maps)=&maps {maps.gpu(Path::new(&out))?;}
                 if route.is_some() {
                     println!("wrote checked source graph, Wasm/WebGPU and native Rust/wgpu hosts to {out}; placements supplied externally, GPU failures retain compiled CPU fallback");
                 } else {
@@ -2224,6 +2245,22 @@ ink train SOURCE --objective NAME --data DATA.json [--method coordinate|relaxed]
     Ok(())
 }
 fn main() -> ExitCode {
+    let args:Vec<_>=env::args().skip(1).collect();
+    if args.first().is_some_and(|s|s=="check")&&args.iter().any(|s|s=="--json"){
+        let files:Vec<_>=args[1..].iter().filter(|s|*s!="--json").collect();
+        let path=files.first().map(Path::new);
+        let result=if let Some(root)=path.filter(|_|files.len()==1&&args.len()==3) {
+            verified_language::development::check(root)
+        }else{Err("expected ink check SOURCE --json".into())};
+        return match result {
+            Ok(v)=>{println!("{v}");ExitCode::SUCCESS}
+            Err(e)=>{
+                let diagnostic=verified_language::development::diagnostic(&e,path);
+                println!("{}",serde_json::json!({"format":1,"ok":false,"diagnostics":[diagnostic]}));
+                ExitCode::FAILURE
+            }
+        }
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

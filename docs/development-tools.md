@@ -1,0 +1,134 @@
+# Editing and testing Ink
+
+These commands are for a trusted development workspace. Use the
+[restricted package host](sandbox.md) to check and run community uploads.
+A syntax cache, a language server or a generated module is never an admission
+boundary for downloaded code.
+
+## Local CLI and agent workflow
+
+~~~sh
+ink reference weighted_v1
+ink reference clamp --package examples/packages/counter
+ink examples weighted_v1
+ink check examples/generation.ink --json
+ink test examples --list
+ink test examples/generation.test.ink
+ink targets examples/generation.ink
+ink dev examples/generation.ink
+~~~
+
+* `reference` returns JSON with surface syntax sections, type and keyword names,
+  fixed primitives, standard library declarations, source signatures, docs and
+  locations. Search is a case-insensitive substring match. The reference is
+  built from the same embedded modules the compiler imports. For overloaded
+  primitives the default signature can be partial. Consult the numeric guide
+  and run the checker to resolve a particular overload.
+* `reference SEARCH --package PATH` accepts a package directory, checked archive
+  or exported interface. It lists public APIs, including pinned dependencies
+  for a package tree. An interface alone is documentation and cannot grant
+  permissions. `examples` searches the filenames and full text of bundled
+  top-level examples.
+* `check SOURCE --json` returns a versioned result on stdout, including the core
+  identity and source hashes on success. Failures return a nonzero exit status
+  and a diagnostic with code, message, details, path and, where known, one-based
+  line and Unicode scalar column. A missing location is null. Some semantic
+  errors resolve to the declaration rather than a narrower expression.
+* `test [PATH]` finds `*.test.ink` and `*_test.ink` files in sorted order. It
+  skips directory symlinks, hidden directories, build output, vendor and
+  node_modules. A named file is checked directly. Each root declaration named
+  `test_*` must be a pure zero-argument Bool function. A false result, check
+  failure, exhausted per-call evaluation fuel or empty suite fails the command.
+  The JSON report includes fuel and per-case status. See the
+  [generation tests](../examples/generation.test.ink).
+* `targets` calls the literal Rust, JavaScript, Wasm and GPU lowerings. Its
+  report includes emitted source sizes and the GPU manifest's capabilities
+  and fallback reasons. Native linking and device execution are separate tests.
+
+## Language server
+
+Run `ink lsp --stdio` for a subset of
+[Language Server Protocol 3.17](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/).
+Configure a client to use this command for `.ink` files. The server uses
+Content-Length framing, incremental UTF-16 edits, per-document versions,
+unsaved file overlays, diagnostics, document and open-workspace symbols,
+completion, hover and definition. Imports in the editor are restricted to
+local Ink files inside the opened roots. Supplying an unsaved buffer does
+not write the file.
+
+Start a line with `import "` for standard modules, or type an imported alias
+followed by a dot for declarations. Source declarations can be suggested even
+while a body is being edited. Local variables, type-directed field completion,
+renaming and arbitrary registry traversal are outside this first protocol.
+A standard module can jump to disk when its checked-out source matches the
+embedded text. The compiler always resolves `std:` modules from its own build.
+
+## Live evaluation and replay
+
+`ink dev SOURCE` does a direct checked load without searching for optimizations.
+For a persistent process use `ink dev SOURCE.ink --stdio`. It writes a startup
+result followed by one JSON response for each input line. It reads local
+imports and allows edits in a private overlay. Paths in requests are relative
+to the source directory. A CLI transcript for the sample counter follows.
+
+~~~sh
+ink dev examples/packages/counter/lib.ink --stdio <<'REQUESTS'
+{"op":"call","entry":"add","arguments":[3]}
+{"op":"call","entry":"clamp","arguments":[115]}
+{"op":"reload"}
+{"op":"history"}
+{"op":"rewind","keep":0}
+{"op":"edit","path":"lib.ink","source":"module Counter; fn clamp(n:u32)->u32{return n;}"}
+{"op":"close","path":"lib.ink"}
+{"op":"reset"}
+REQUESTS
+~~~
+
+The cache compares exact source text, expanded text and imported record sets.
+Each refresh enforces token, file, import and visibility limits again and
+checks the full linked program. The cache saves repeated lexing and parsing.
+It never admits typed code based on file modification times. A revision
+becomes active only after checking and replaying the stateful history against
+a fresh runtime. Results, events, versions and commit decisions must match.
+A failed reload preserves the previous runnable revision and the new edit
+for repair. History holds at most 10,000 stateful invocations. Pure previews
+are stateless. Replay has no external event dispatcher. `rewind` reconstructs
+the prefix and truncates subsequent calls. `reset` accepts an explicit fresh
+state after an incompatible edit. Use [schema migrations](portable-data.md)
+for persistent application data.
+
+## Source maps
+
+~~~sh
+ink build examples/generation.ink --target javascript -o build/generation.mjs --source-map
+ink build examples/generation.ink --target rust -o build/generation-rust --source-map
+ink build examples/generation.ink --target wasm32 -o build/generation.wasm --source-map
+ink build examples/generation.ink --target native -o build/generation --source-map
+ink build examples/generation.ink --target webgpu -o build/generation-gpu --source-map
+~~~
+
+Source builds can request adjacent [version 3 maps](https://tc39.es/ecma426/).
+The granularity is a surviving function, action or compute entry. Source
+positions use UTF-16 columns. The extra `x_ink` field has a generated file
+digest, checked core identity and explicit zero-based entries. A JavaScript
+file gets a `.map` sidecar. A generated Rust project gets `src/lib.rs.map`,
+including the `.project` sibling of a native executable. Use the platform
+debugger's Rust source location for native lookup. A Wasm binary uses
+single-line byte offsets obtained by reading the final name and code sections.
+The GPU bundle gets maps for generated entry shaders and the top-level CPU
+sources. The sidecars can be loaded explicitly by tools without modifying
+program bytes or inserting URLs.
+
+Mapped binary builds request preserved function boundaries. This can change
+optimization and timing. Use ordinary builds for performance measurements.
+Inlined or eliminated declarations, internal helpers, anonymous expressions
+and specializations without a corresponding source declaration have no
+invented location. A binary stripped of all Ink symbol names cannot produce a
+useful Wasm map. Maps embed original source text, including private definitions.
+Keep them separate from public packages unless that disclosure is intended.
+
+Run `cargo test --locked --lib --test development` for the protocol, cache,
+diagnostic, reload, API and map tests. Set `INK_TEST_WASM=1` for a real Wasm
+build as well. `cargo run --release --locked --example editor_bench` compares
+21 alternating fresh and one-file reload checks over 257 files. The benchmark
+requires identical checked program identities on every pair.

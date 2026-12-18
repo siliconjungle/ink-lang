@@ -234,19 +234,21 @@ fn identifier(s: &str) -> bool {
             .enumerate()
             .all(|(i, b)| b.is_ascii_alphabetic() || b == b'_' || (i > 0 && b.is_ascii_digit()))
 }
+#[derive(Clone)]
 struct Import {
     path: String,
     alias: String,
     start: usize,
     end: usize,
 }
+#[derive(Clone)]
 struct Node {
     path: PathBuf,
     text: String,
     module: String,
     imports: Vec<Import>,
     deps: Vec<usize>,
-    tokens: Vec<Token>,
+    tokens: std::sync::Arc<[Token]>,
     exports: BTreeSet<String>,
     private_states: BTreeSet<String>,
     records: BTreeSet<String>,
@@ -394,7 +396,7 @@ fn header(path: PathBuf, text: String, token_limit: usize) -> LangResult<Node> {
         module,
         imports,
         deps: vec![],
-        tokens: ts,
+        tokens: ts.into(),
         exports,
         private_states,
         records,
@@ -751,8 +753,82 @@ pub fn standard(name: &str) -> Option<&'static str> {
         .find_map(|(key, text)| (*key == name).then_some(*text))
 }
 
+/// Exact syntax reuse for editor sessions. Cache entries contain no checked
+/// authority. Every load repeats link permissions, access boundaries, generic
+/// elaboration and the complete program check, including on a warm cache.
+#[derive(Default)]
+pub struct Incremental {
+    cache: std::cell::RefCell<ParseCache>,
+}
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Reuse {
+    pub lexed: usize,
+    pub reused_headers: usize,
+    pub parsed: usize,
+    pub reused_syntax: usize,
+}
+#[derive(Default)]
+struct ParseCache {
+    seen: BTreeSet<PathBuf>,
+    headers: BTreeMap<PathBuf, Node>,
+    syntax: BTreeMap<PathBuf, (String, BTreeSet<String>, SurfaceProgram)>,
+    stats: Reuse,
+}
+impl Incremental {
+    pub fn stats(&self) -> Reuse {
+        self.cache.borrow().stats
+    }
+    pub fn read(
+        &mut self,
+        path: impl AsRef<Path>,
+        sources: &dyn Sources,
+        limits: ModuleLimits,
+    ) -> LangResult<Loaded> {
+        self.cache.get_mut().seen.clear();
+        self.cache.get_mut().stats = Reuse::default();
+        let loaded = load_impl(path.as_ref(), false, sources, limits, Some(&self.cache));
+        let cache = self.cache.get_mut();
+        cache.headers.retain(|path, _| cache.seen.contains(path));
+        cache.syntax.retain(|path, _| cache.seen.contains(path));
+        loaded
+    }
+}
+impl ParseCache {
+    fn header(&mut self, path: &Path, text: String, remaining: usize) -> LangResult<Node> {
+        self.seen.insert(path.to_owned());
+        if let Some(node) = self.headers.get(path) {
+            if node.text == text && node.tokens.len() <= remaining {
+                self.stats.reused_headers += 1;
+                return Ok(node.clone());
+            }
+        }
+        self.stats.lexed += 1;
+        let node = header(path.to_owned(), text, remaining)?;
+        self.headers.insert(path.to_owned(), node.clone());
+        Ok(node)
+    }
+    fn surface(
+        &mut self,
+        path: &Path,
+        expanded: String,
+        records: BTreeSet<String>,
+    ) -> LangResult<SurfaceProgram> {
+        if let Some((old, imports, parsed)) = self.syntax.get(path) {
+            if *old == expanded && *imports == records {
+                self.stats.reused_syntax += 1;
+                return Ok(parsed.clone());
+            }
+        }
+        self.stats.parsed += 1;
+        let parsed = parse_surface(&expanded, records.iter().cloned())?;
+        self.syntax
+            .insert(path.to_owned(), (expanded, records, parsed.clone()));
+        Ok(parsed)
+    }
+}
 struct Loader<'a> {
     sources: &'a dyn Sources,
+    cache: Option<&'a std::cell::RefCell<ParseCache>>,
     limits: ModuleLimits,
     nodes: Vec<Node>,
     linked: Vec<BTreeMap<String, String>>,
@@ -814,8 +890,13 @@ impl Loader<'_> {
                     ));
                 }
                 self.total += text.len();
-                let mut node = header(path.clone(), text, self.limits.tokens - self.token_count)
-                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                let remaining = self.limits.tokens - self.token_count;
+                let mut node = if let Some(cache) = self.cache {
+                    cache.borrow_mut().header(&path, text, remaining)
+                } else {
+                    header(path.clone(), text, remaining)
+                }
+                .map_err(|e| format!("{}: {e}", path.display()))?;
                 if self.sources.sealed() && !path.to_str().is_some_and(|s| s.starts_with("std:")) {
                     if let Some(token) = node.tokens.iter().find(|t| {
                         t.text.starts_with("__ink_")
@@ -954,8 +1035,14 @@ impl Loader<'_> {
             end = finish;
         }
         text.push_str(&node.text[end..]);
-        let mut parsed = parse_surface(&text, imported_records)
-            .map_err(|e| source_diagnostic(node, &mapping, e))?;
+        let mut parsed = if let Some(cache) = self.cache {
+            cache
+                .borrow_mut()
+                .surface(&node.path, text, imported_records)
+        } else {
+            parse_surface(&text, imported_records)
+        }
+        .map_err(|e| source_diagnostic(node, &mapping, e))?;
         if let Some(occupied) = &self.occupied {
             parsed.mark_accesses_avoiding(occupied)?;
         }
@@ -1131,7 +1218,13 @@ pub fn load(path: impl AsRef<Path>) -> LangResult<Loaded> {
 /// Source assembly for exporting unproved termination obligations. This returns
 /// raw Program data, never a CheckedModule or executable admission witness.
 pub fn load_for_termination(path: impl AsRef<Path>) -> LangResult<Loaded> {
-    load_impl(path.as_ref(), true, &FileSources, ModuleLimits::default())
+    load_impl(
+        path.as_ref(),
+        true,
+        &FileSources,
+        ModuleLimits::default(),
+        None,
+    )
 }
 pub fn load_with_limits(path: impl AsRef<Path>, limits: ModuleLimits) -> LangResult<Loaded> {
     load_from(path, &FileSources, limits)
@@ -1141,16 +1234,18 @@ pub fn load_from(
     sources: &dyn Sources,
     limits: ModuleLimits,
 ) -> LangResult<Loaded> {
-    load_impl(path.as_ref(), false, sources, limits)
+    load_impl(path.as_ref(), false, sources, limits, None)
 }
 fn load_impl(
     path: &Path,
     authoring: bool,
     sources: &dyn Sources,
     limits: ModuleLimits,
+    cache: Option<&std::cell::RefCell<ParseCache>>,
 ) -> LangResult<Loaded> {
     let mut loader = Loader {
         sources,
+        cache,
         limits,
         linked: vec![],
         occupied: None,
@@ -1327,4 +1422,22 @@ fn load_impl(
         files,
         type_names,
     })
+}
+
+/// Lexical outline for incomplete editor documents. It carries no permission
+/// or admission facts. Published package APIs always use a checked Interface.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn outline(
+    path: &Path,
+    source: &str,
+) -> LangResult<(String, Vec<Declaration>, BTreeMap<String, String>)> {
+    let node = header(path.to_owned(), source.to_owned(), MAX_SOURCE_TOKENS)?;
+    Ok((
+        node.module,
+        node.declarations,
+        node.imports
+            .into_iter()
+            .map(|i| (i.alias, i.path))
+            .collect(),
+    ))
 }

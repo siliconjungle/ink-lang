@@ -2,7 +2,31 @@
 //! The guest workspace has its own lock using a subset of the root lock.
 use std::{env, fs, path::PathBuf, process::Command};
 
+fn examples() {
+    use std::fmt::Write;
+    println!("cargo:rerun-if-changed=examples");
+    let mut files = fs::read_dir("examples")
+        .expect("Ink examples")
+        .map(|entry| entry.expect("example entry").path())
+        .filter(|p| p.extension().is_some_and(|e| e == "ink"))
+        .collect::<Vec<_>>();
+    files.sort();
+    let mut catalog = String::from("&[");
+    for path in files {
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let source = fs::read_to_string(&path).expect("read UTF-8 Ink example");
+        writeln!(catalog, "({name:?}, {source:?}),").unwrap();
+    }
+    catalog.push(']');
+    fs::write(
+        PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("examples.rs"),
+        catalog,
+    )
+    .unwrap();
+}
+
 fn main() {
+    examples();
     println!("cargo:rustc-check-cfg=cfg(ink_bundled_guest)");
     println!("cargo:rerun-if-env-changed=INK_SKIP_SANDBOX_BUILD");
     for path in [

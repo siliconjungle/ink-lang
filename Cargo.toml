@@ -25,6 +25,8 @@ bundled-sandbox = []
 
 [dependencies]
 wasmi = { version = "2.0.6", default-features = false, features = ["stable", "std", "validate", "deterministic", "portable-dispatch"] }
+wasmparser = { version = "0.228.0", default-features = false, features = ["std"] }
+rustc-demangle = "0.1"
 ink-abi = { path = "abi" }
 ink-runtime = { path = "runtime" }
 ink-core = { path = "core" }
