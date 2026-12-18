@@ -12,6 +12,51 @@ ink --version
 ink doctor
 ```
 
+## Choose the installed data
+
+| Profile | Installed resources | Typical use |
+| --- | --- | --- |
+| `--profile compiler` | Executable, licenses and provenance | Run or check a program, emit a target, replay frozen selections and check supplied evidence |
+| `--profile tools` | Compiler, planner, Python authoring modules and their supporting data | Search an external store selected by the host |
+| `--profile full` (default) | Tools plus the pinned store and library proof archives | Self-contained authoring and research |
+
+The standard library is embedded in the executable. The compiler profile
+skips pip and installs no planner or proof database. For restricted execution
+provide a compiler built with the [bundled guest](sandbox.md). The tools
+profile omits `knowledge/store` and `knowledge/libraries/proofs`. It still carries
+producer inputs and examples. Supply any specific library archives a workflow
+requires separately. All profiles can use a trusted prebuilt `--binary`.
+The installer streams committed Git blobs and hashes files in chunks.
+It records the selected profile in the distribution manifest.
+
+~~~sh
+python3 tools/install.py --profile compiler --prefix ./build/player-cli --binary ./target/release/ink
+python3 tools/install.py --profile tools --prefix ./build/author-cli --binary ./target/release/ink
+~~~
+
+For a small deployment, export a selected proof on the authoring machine
+and send only the checked core and its required evidence to the verifier.
+The following example uses a published U32 bit law and a minimal program.
+
+~~~sh
+PYTHONPATH=knowledge python3 -m ink_knowledge --root knowledge export --sparse \
+    --entries 86243c18c177a6a4ff0bcb21910b8beb4d21c77f340f730ee6e6c3a7ef246e76 \
+    -o build/gate.json
+echo 'module Demo; fn identity(x:u32)->u32{return x;}' > build/demo.ink
+build/player-cli/bin/ink emit-core build/demo.ink -o build/demo.core.json
+build/player-cli/bin/ink knowledge-check build/demo.core.json build/gate.json
+~~~
+
+The small export includes the selected objects, their dependencies and
+authenticated membership paths. The compiler independently rechecks them.
+The `--sparse` option bypasses the discovery index and refuses an unbounded
+fallback. Use ordinary export for older layouts when this bounded walk fails.
+For broad searches, `python3 -m ink_knowledge` also accepts `--index-dir PATH`
+to keep the disposable index outside the canonical store. See the
+[knowledge export guide](../knowledge/docs/subset-exports.md).
+
+## Full installation
+
 The installer builds the CLI with `cargo install --locked` and packages committed
 bytes from the pinned planner and knowledge checkouts, including the canonical
 store, producer directory and planner entry scripts. New pinned producer modules

@@ -12,6 +12,114 @@ fn success(command: &mut Command) -> Vec<u8> {
 }
 
 #[test]
+fn compiler_and_tools_can_use_independent_proof_exports() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let work = std::env::temp_dir().join(format!(
+        "ink-profiles-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&work).unwrap();
+    let outside = work.join("client");
+    fs::create_dir(&outside).unwrap();
+    for profile in ["compiler", "tools"] {
+        let install = work.join(profile);
+        let mut command = Command::new("python3");
+        command
+            .arg(root.join("tools/install.py"))
+            .args([
+                "--binary",
+                env!("CARGO_BIN_EXE_ink"),
+                "--profile",
+                profile,
+                "--prefix",
+            ])
+            .arg(&install);
+        if profile == "compiler" {
+            command
+                .env("PIP_NO_INDEX", "1")
+                .env("PIP_FIND_LINKS", work.join("missing"));
+        }
+        success(&mut command);
+        let resources = install.join("share/ink");
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(resources.join("distribution.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest["profile"], profile);
+        assert!(!resources.join("knowledge/store").exists());
+        assert!(!resources.join("knowledge/libraries/proofs").exists());
+        assert!(!resources.join("knowledge/index.sqlite").exists());
+        assert_eq!(resources.join("python-site").exists(), profile == "tools");
+        assert_eq!(resources.join("planner").exists(), profile == "tools");
+    }
+
+    // Export in the authoring profile. The canonical store is outside both
+    // installations, and the compiler receives only the selected bytes.
+    let tools = work.join("tools/share/ink");
+    let data: Value = serde_json::from_slice(
+        &fs::read(root.join("knowledge/libraries/bit-circuit-admission.json")).unwrap(),
+    )
+    .unwrap();
+    let ident = data["names"]["bit_gate"].as_str().unwrap();
+    success(
+        Command::new("python3")
+            .current_dir(&outside)
+            .env("PYTHONPATH", tools.join("knowledge"))
+            .args(["-m", "ink_knowledge", "--root"])
+            .arg(root.join("knowledge"))
+            .arg("--index-dir")
+            .arg(work.join("cache"))
+            .args(["export", "--sparse", "--entries", ident, "-o", "gate.json"]),
+    );
+    assert!(!work.join("cache").exists());
+    let relocated = work.join("moved compiler");
+    fs::rename(work.join("compiler"), &relocated).unwrap();
+    let compiler = || {
+        let mut cmd = Command::new(
+            relocated
+                .join("bin")
+                .join(format!("ink{}", std::env::consts::EXE_SUFFIX)),
+        );
+        cmd.current_dir(&outside)
+            .env("PATH", "")
+            .env_remove("INK_DISTRIBUTION")
+            .env_remove("INK_KNOWLEDGE_ROOT");
+        cmd
+    };
+    fs::write(outside.join("main.ink"), "module Client; import \"std:words\" as words; fn bounded(n:u32)->u32{return words.clamp32(n,0,100);}").unwrap();
+    fs::write(outside.join("args.json"), "[123]").unwrap();
+    let result = success(compiler().args(["run", "main.ink", "bounded", "args.json"]));
+    assert_eq!(String::from_utf8(result).unwrap().trim(), "100");
+    success(compiler().args(["emit-core", "main.ink", "-o", "core.json"]));
+    let checked: Value = serde_json::from_slice(&success(compiler().args([
+        "knowledge-check",
+        "core.json",
+        "gate.json",
+    ])))
+    .unwrap();
+    assert_eq!(checked["status"], "checked");
+    assert_eq!(checked["entries"], serde_json::json!([ident]));
+    let mut forged: Value =
+        serde_json::from_slice(&fs::read(outside.join("gate.json")).unwrap()).unwrap();
+    forged["objects"][ident]["payload"] = Value::Null;
+    fs::write(
+        outside.join("forged.json"),
+        serde_json::to_vec(&forged).unwrap(),
+    )
+    .unwrap();
+    assert!(!compiler()
+        .args(["knowledge-check", "core.json", "forged.json"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    fs::remove_dir_all(work).unwrap();
+}
+
+#[test]
 fn relocated_install_search_and_independent_offline_replay_need_no_original_paths() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let work = root.join("build/distribution-install-test");

@@ -2,12 +2,12 @@
 """Install a relocatable Ink CLI and optional pinned tools into a fresh prefix."""
 import argparse
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 
@@ -16,25 +16,94 @@ def git(repo, *args):
     return subprocess.check_output(['git', '-C', str(repo), *args])
 
 
+def digest(path):
+    h = hashlib.sha256()
+    with path.open('rb') as source:
+        for chunk in iter(lambda: source.read(1 << 20), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def write_manifest(resources, metadata):
+    """Walk the installed tree in deterministic order without a file table.
+
+    The largest store has hundreds of thousands of small objects. Retain one
+    directory of file names and one digest buffer, then stream the JSON pairs.
+    """
+    path = resources / 'distribution.json'
+    with path.open('x', encoding='utf-8') as out:
+        out.write('{\n')
+        for key, value in sorted(metadata.items()):
+            out.write('  ' + json.dumps(key) + ': ' + json.dumps(value, sort_keys=True) + ',\n')
+        out.write('  "resources": {')
+        first = True
+        def fail(error):
+            raise error
+        for parent, directories, files in os.walk(resources, onerror=fail):
+            directories.sort()
+            files.sort()
+            for name in files:
+                item = Path(parent) / name
+                if item == path or not item.is_file():
+                    continue
+                out.write(('\n' if first else ',\n') + '    ' +
+                          json.dumps(str(item.relative_to(resources))) + ': "' + digest(item) + '"')
+                first = False
+        out.write('\n  }\n}\n')
+
+
 def committed(repo, paths, destination):
-    # Package committed bytes, including submodule assets, not caches or local edits.
-    archive = git(repo, 'archive', '--format=tar', 'HEAD', *paths)
-    with tarfile.open(fileobj=io.BytesIO(archive)) as source:
-        for member in source:
-            if not member.isfile():
-                continue
-            name = Path(member.name)
-            if name.is_absolute() or '..' in name.parts:
-                raise ValueError('invalid committed resource path')
-            path = destination / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(source.extractfile(member).read())
+    # Stream committed blobs from a fixed revision. A large store must not
+    # require an in-memory copy of the archive, even for a full installation.
+    command = ['git', '-C', str(repo), 'archive', '--format=tar', 'HEAD', '--', *paths]
+    options = {'stream': True} if sys.version_info >= (3, 13) else {}
+    with subprocess.Popen(command, stdout=subprocess.PIPE) as process:
+        with process.stdout as archive:
+            with tarfile.open(fileobj=archive, mode='r|', bufsize=256 << 10, **options) as source:
+                for member in source:
+                    if not member.isfile():
+                        continue
+                    name = Path(member.name)
+                    if name.anchor or '..' in name.parts:
+                        raise ValueError('invalid committed resource path')
+                    path = destination / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    with source.extractfile(member) as blob, path.open('xb') as out:
+                        shutil.copyfileobj(blob, out, length=256 << 10)
+                    if not options:
+                        # Older tarfile versions keep references to previous
+                        # entries. We never resolve links or seek backwards.
+                        source.members.clear()
+            # Consume any trailing tar record padding before waiting on git.
+            while archive.read(256 << 10):
+                pass
+        if process.wait():
+            raise subprocess.CalledProcessError(process.returncode, command)
+
+
+def authoring(root, resources, profile):
+    scripts = [name for name in git(root / 'planner', 'ls-files', '-z').decode().split('\0')
+               if name and len(Path(name).parts) == 1 and Path(name).suffix == '.py']
+    committed(root / 'planner', ['LICENSE', 'ink_planner', *scripts], resources / 'planner')
+    committed(root / 'runtime', ['hosts/adaptive-state.mjs', 'hosts/adaptive-profile.mjs',
+              'hosts/usage-window.mjs', 'hosts/adaptive-collections.mjs', 'hosts/objective.mjs'],
+              resources / 'runtime')
+    committed(root / 'abi', ['src/selection.mjs', 'selection.wasm'], resources / 'abi')
+    paths = ['LICENSE', 'ink_knowledge', 'research/general-laws', 'producers',
+             'libraries', 'research/verified-kernel']
+    paths.append('store' if profile == 'full' else ':(exclude)libraries/proofs')
+    committed(root / 'knowledge', paths, resources / 'knowledge')
+    subprocess.run([sys.executable, '-m', 'pip', 'install', '--disable-pip-version-check',
+                    '--no-compile', '--target', str(resources / 'python-site'),
+                    'python-sat==1.9.dev5'], check=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--prefix', type=Path, required=True, help='new, dedicated installation directory')
     parser.add_argument('--binary', type=Path, help='package an already-built CLI instead of running cargo install')
+    parser.add_argument('--profile', choices=['compiler', 'tools', 'full'], default='full',
+                        help='compiler only, authoring tools with an external proof store, or the full pinned distribution')
     parser.add_argument('--cargo', default=os.environ.get('INK_CARGO', 'cargo'))
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
@@ -59,34 +128,30 @@ def main():
         if not binary.is_file():
             raise ValueError('installation did not produce the Ink executable')
         resources = stage / 'share' / 'ink'
-        planner_scripts = [name for name in git(root / 'planner', 'ls-files', '-z').decode().split('\0')
-                           if name and len(Path(name).parts) == 1 and Path(name).suffix == '.py']
         committed(root, ['LICENSE'], resources)
         for package in ['abi', 'native-support', 'runtime', 'lowerings/rust',
                         'lowerings/js', 'lowerings/wasm', 'lowerings/gpu']:
             committed(root / package, ['LICENSE'], resources / 'licenses' / package)
-        committed(root / 'planner', ['LICENSE', 'ink_planner', *planner_scripts], resources / 'planner')
-        committed(root / 'runtime', ['hosts/adaptive-state.mjs', 'hosts/adaptive-profile.mjs', 'hosts/usage-window.mjs', 'hosts/adaptive-collections.mjs', 'hosts/objective.mjs'], resources / 'runtime')
-        committed(root / 'abi', ['src/selection.mjs', 'selection.wasm'], resources / 'abi')
-        # Package pinned authoring modules and their shared helpers together.
-        committed(root / 'knowledge', ['LICENSE', 'ink_knowledge', 'store', 'research/general-laws',
-                  'producers', 'libraries', 'research/verified-kernel'], resources / 'knowledge')
-        # Relocatable authoring dependencies: no virtualenv shebang embeds the staging path.
-        subprocess.run([os.sys.executable,'-m','pip','install','--disable-pip-version-check','--no-compile','--target',str(resources/'python-site'),'python-sat==1.9.dev5'],check=True)
-        manifest = dict(schema=1, source_revision=git(root, 'rev-parse', 'HEAD').decode().strip(), packages=packages,
+        if args.profile == 'compiler':
+            # Embedded standard modules remain available without a planner,
+            # the Python dependencies, a discovery index or any proof corpus.
+            committed(root / 'knowledge', ['LICENSE', 'libraries/LIBM-NOTICE.md'],
+                      resources / 'licenses' / 'knowledge')
+        else:
+            authoring(root, resources, args.profile)
+        manifest = dict(schema=1, profile=args.profile,
+                        source_revision=git(root, 'rev-parse', 'HEAD').decode().strip(), packages=packages,
                         source_checkout_dirty=bool(git(root, 'status', '--porcelain')),
                         binary_source='explicit --binary input' if args.binary else 'cargo install of the current checkout',
-                        binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
-                        resources={str(p.relative_to(resources)): hashlib.sha256(p.read_bytes()).hexdigest()
-                                   for p in sorted(resources.rglob('*')) if p.is_file()},
+                        binary_sha256=digest(binary),
                         scope='Packaging provenance only. Proof authority comes from locally checked evidence, not this manifest.')
-        (resources / 'distribution.json').write_text(json.dumps(manifest, indent=2) + '\n')
+        write_manifest(resources, manifest)
         # Every path is relative; moving the complete prefix preserves discovery.
         # Never replace an existing installation or expose an incomplete prefix.
         if prefix.exists():
             raise ValueError('prefix appeared during installation')
         stage.rename(prefix)
-        print(json.dumps(dict(prefix=str(prefix), executable=str(prefix / 'bin' / binary.name),
+        print(json.dumps(dict(prefix=str(prefix), profile=args.profile, executable=str(prefix / 'bin' / binary.name),
                               resources=str(prefix / 'share' / 'ink'), packages=packages)))
     finally:
         if stage.exists():
