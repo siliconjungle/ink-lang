@@ -929,7 +929,7 @@ fn run() -> LangResult<()> {
         println!("ink semantic-bitvector-obligation SOURCE GOAL.json [--core] [--semantics opaque-v1|fixed-words-v2|fixed-scalars-v3|fixed-scalars-v4|fixed-counts-v5] [--encoding literal-v1|shared-v2|shared-select-v3] -o CNF.json");
         println!("ink emit-semantic SOURCE [--core] -o SUBJECT.json\nink check-selection CORE.json PACKAGE.json\nExecution, lowering and core emission accept --optimise KNOWLEDGE_DIRECTORY or SNAPSHOT.json (external search) or --selection PACKAGE.json (checked replay). Optional --search-tool PATH, --search-budget N, --python PATH and --plan-cache DIRECTORY [--plan-cache-context FILE]. INK_DISTRIBUTION locates an optional installed tool bundle.");
         println!("{}", verified_language::application::HELP);
-        println!("ink emit-shader SOURCE [--target wgsl|webgl2|spirv|msl|hlsl] -o DIRECTORY\nink build-render SOURCE FUNCTION [--graphics SOURCE | --shader SHADER.wgsl] -o DIRECTORY\nink check-representation SOURCE REQUEST.json\nink emit-representation SOURCE REQUEST.json [--target rust|rust-packed|rust-memo|javascript|wasm32|rust-wasm|rust-wasm-packed|rust-wasm-memo|wgpu|webgpu] -o OUTPUT\nink execute-representation SOURCE REQUEST.json SCRIPT.json [--restore SNAPSHOT] [--snapshot-out SNAPSHOT] (compiles standalone Rust; requires Cargo; script supports call and portable migrate steps)");
+        println!("ink emit-shader SOURCE [--target wgsl|webgl2|spirv|msl|hlsl] [--source-map] -o DIRECTORY\nink build-render SOURCE FUNCTION [--graphics SOURCE | --shader SHADER.wgsl] [--source-map] -o DIRECTORY\nink check-representation SOURCE REQUEST.json\nink emit-representation SOURCE REQUEST.json [--target rust|rust-packed|rust-memo|javascript|wasm32|rust-wasm|rust-wasm-packed|rust-wasm-memo|wgpu|webgpu] -o OUTPUT\nink execute-representation SOURCE REQUEST.json SCRIPT.json [--restore SNAPSHOT] [--snapshot-out SNAPSHOT] (compiles standalone Rust; requires Cargo; script supports call and portable migrate steps)");
         println!("ink check-source-route CORE.json ROUTING.json\nink emit-action-model SOURCE -o MODEL.json [--projection legacy|structural-v2] (restricted whole-action transition projection)\nink emit-function-model SOURCE --functions NAME[,NAME...] -o MODEL.json [--core]");
         println!("ink emit-source-syntax SOURCE --roles ROLES.json -o EXPECTED.json\nink check-source-syntax SOURCE --roles ROLES.json --view VIEW.json (complete code-data binding only)");
         println!("ink check-action-values SOURCE --syntax-roles SYNTAX.json --value-roles VALUES.json --view VIEW.json\nink emit-action-values SOURCE ACTION ARGS.json --syntax-roles SYNTAX.json --value-roles VALUES.json --view VIEW.json -o IMAGE.json (typed value data only)");
@@ -950,8 +950,8 @@ ink train SOURCE --objective NAME --data DATA.json [--method coordinate|relaxed]
         return Err("--capture-sources requires literal emit-core from source".into());
     }
     let source_map=args.iter().any(|a|a=="--source-map");
-    if source_map&&(cmd!="build"||args.iter().any(|a|a=="--core")) {
-        return Err("--source-map requires build from source".into());
+    if source_map&&(!matches!(cmd,"build"|"build-render")||args.iter().any(|a|a=="--core")) {
+        return Err("--source-map requires build or build-render from source".into());
     }
     let mut captured_files = None;
     let mut render_graphics = None;
@@ -1668,18 +1668,24 @@ ink train SOURCE --objective NAME --data DATA.json [--method coordinate|relaxed]
         }
         "build-render" => {
             if args.iter().any(|argument| argument.starts_with("--") &&
-                !["--shader", "--graphics", "--core", "--termination-proofs", "--contract-proofs"].contains(&argument.as_str()))
+                !["--shader", "--graphics", "--core", "--termination-proofs", "--contract-proofs", "--source-map"].contains(&argument.as_str()))
             {
                 return Err("unsupported build-render option".into());
             }
             let function = args.get(2).ok_or("build-render requires a frame function")?;
+            let mut graphics_identity = None;
             let shader = match (arg_value(&args, "--shader")?, arg_value(&args, "--graphics")?) {
                 (Some(_), Some(_)) => return Err("select either --graphics or --shader".into()),
+                (Some(_), None) if source_map => return Err("--source-map requires Ink graphics source".into()),
                 (Some(file), None) => String::from_utf8(read_bounded(&file, 1_048_576)?)
                     .map_err(|error| error.to_string())?,
                 (None, Some(file)) => {
                     let imported = verified_language::modules::load(&file)?;
-                    core::CheckedModule::from_source(imported.program)?;
+                    let checks = core::CheckedModule::from_source(imported.program)?;
+                    if source_map {
+                        captured_files = Some(imported.files);
+                        graphics_identity = Some(checks.identity()?);
+                    }
                     imported.graphics.ok_or("source has no graphics declarations")?.wgsl
                 }
                 (None, None) => render_graphics.ok_or("build-render requires graphics declarations, --graphics SOURCE or --shader FILE")?.wgsl,
@@ -1687,6 +1693,11 @@ ink train SOURCE --objective NAME --data DATA.json [--method coordinate|relaxed]
             let output = arg_value(&args, "-o")?.ok_or("build-render requires -o DIRECTORY")?;
             let module = core::CheckedModule::from_source(p)?;
             verified_language::render::build(&module, function, &shader, Path::new(&output))?;
+            if source_map {
+                verified_language::development::maps::render_shader(
+                    captured_files.as_deref().ok_or("missing Ink graphics source")?,
+                    graphics_identity.unwrap_or(module.identity()?), &Path::new(&output).join("shader.wgsl"))?;
+            }
             println!("wrote portable render frame to {output}");
         }
         "emit-state" => {

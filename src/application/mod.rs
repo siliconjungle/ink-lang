@@ -2,6 +2,7 @@
 //! execute through the separate metered host, never through a native build.
 use crate::{
     core::{ActionKind, CheckedModule, Type},
+    development::maps::{Maps, ShaderMaps},
     eval, graphics, modules, render, runtime, state_native, LangResult,
 };
 use render::schema::{Frame, Resource};
@@ -15,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
-pub const HELP:&str="ink build-app SOURCE CONFIGURATION STEP --frame FUNCTION [--graphics SOURCE | --shader FILE] [--target web|native|all] [--web-cpu javascript|wasm32] [--web-transfer json|words] [--web-graphics both|webgpu|webgl2] [--cargo PATH] -o FRESH_DIRECTORY";
+pub const HELP:&str="ink build-app SOURCE CONFIGURATION STEP --frame FUNCTION [--graphics SOURCE | --shader FILE] [--target web|native|all] [--web-cpu javascript|wasm32] [--web-transfer json|words] [--web-graphics both|webgpu|webgl2] [--source-map] [--cargo PATH] -o FRESH_DIRECTORY";
 struct Request<'a> {
     source: &'a Path,
     config: &'a str,
@@ -25,6 +26,7 @@ struct Request<'a> {
     shader: Option<&'a Path>,
     web: bool,
     native: bool,
+    source_map: bool,
     cpu: &'a str,
     transfer: &'a str,
     graphics_api: &'a str,
@@ -37,10 +39,14 @@ impl<'a> Request<'a> {
             return Err(HELP.into());
         };
         let mut options = BTreeMap::new();
-        for pair in rest.chunks(2) {
-            let [key, value] = pair else {
-                return Err(HELP.into());
-            };
+        let mut source_map = false;
+        let mut rest = rest.iter();
+        while let Some(key) = rest.next() {
+            if key == "--source-map" && !source_map {
+                source_map = true;
+                continue;
+            }
+            let value = rest.next().ok_or(HELP)?;
             if !matches!(
                 key.as_str(),
                 "--frame"
@@ -81,6 +87,7 @@ impl<'a> Request<'a> {
             shader: get("--shader").map(Path::new),
             web: target != "native",
             native: target != "web",
+            source_map,
             cpu,
             transfer,
             graphics_api,
@@ -346,6 +353,14 @@ fn verify_entries(
     }
     Ok(timed)
 }
+/// A map may contain every private declaration. Move it before the staging
+/// directory is published, keeping the served web root free of debug data.
+fn debug_map(out: &Path, relative: &str) -> LangResult<()> {
+    let path = out.join(format!("{relative}.map"));
+    let dest = out.join("debug").join(format!("{relative}.map"));
+    fs::create_dir_all(dest.parent().ok_or("missing debug folder")?).map_err(|e| e.to_string())?;
+    fs::rename(path, dest).map_err(|e| e.to_string())
+}
 pub fn command(args: &[String]) -> LangResult<()> {
     let req = Request::parse(args)?;
     let loaded = modules::load(req.source)?;
@@ -361,9 +376,14 @@ pub fn command(args: &[String]) -> LangResult<()> {
         &config,
     )?;
     let external = req.graphics.map(modules::load).transpose()?;
-    if let Some(ext) = &external {
-        CheckedModule::from_source(ext.program.clone())?;
-    }
+    let external_module = external
+        .as_ref()
+        .map(|ext| CheckedModule::from_source(ext.program.clone()))
+        .transpose()?;
+    let maps = req
+        .source_map
+        .then(|| Maps::new(&loaded.files, &module))
+        .transpose()?;
     let raw = req
         .shader
         .map(|path| -> LangResult<_> {
@@ -411,6 +431,17 @@ pub fn command(args: &[String]) -> LangResult<()> {
     write(out, "app.json", &descriptor)?;
     let art = out.join("render");
     render::emit(&frame, &shader.wgsl, &art)?;
+    if req.source_map && raw.is_none() {
+        let graphics = match (&external, &external_module) {
+            (Some(ext), Some(checked)) => ShaderMaps::new(&ext.files, checked.identity()?)?,
+            _ => ShaderMaps::new(&loaded.files, module.identity()?)?,
+        };
+        graphics.wgsl(&art.join("shader.wgsl"))?;
+        debug_map(out, "render/shader.wgsl")?;
+        if let Some(stages) = &glsl {
+            graphics.glsl(&out.join("debug/web"), stages)?;
+        }
+    }
     let assets_dir = out.join("assets");
     fs::create_dir(&assets_dir).map_err(|e| e.to_string())?;
     for (hash, bytes) in &files.data {
@@ -444,15 +475,28 @@ pub fn command(args: &[String]) -> LangResult<()> {
                 "model.mjs",
                 crate::javascript::lower(&module)?.javascript,
             )?;
+            if let Some(maps) = &maps {
+                maps.javascript(&web.join("model.mjs"))?;
+                debug_map(out, "web/model.mjs")?;
+            }
         } else {
             let project = out.join("wasm");
-            let model =
+            let mut model =
                 state_native::project_checked(&module, state_native::TableStorage::Ordered)?;
+            if req.source_map {
+                model.source = Maps::keep_symbols(&model.source);
+            }
             runtime::emit_rust_project(&model, &project)?;
             if req.transfer == "words" {
                 runtime::application::word_uploads(&project, req.step)?;
             }
             runtime::application::emit_wasm(&project, &web, &req.cargo)?;
+            if let Some(maps) = &maps {
+                maps.rust(&project)?;
+                debug_map(out, "wasm/src/lib.rs")?;
+                maps.wasm(&web.join("model.wasm"))?;
+                debug_map(out, "web/model.wasm")?;
+            }
         }
     }
     if req.native {
@@ -462,8 +506,15 @@ pub fn command(args: &[String]) -> LangResult<()> {
         model
             .source
             .push_str(&loaded.type_names.rust_exports(module.program()));
+        if req.source_map {
+            model.source = Maps::keep_symbols(&model.source);
+        }
         runtime::emit_rust_project(&model, &project)?;
         runtime::application::emit_native(out, req.step, timed, &req.cargo)?;
+        if let Some(maps) = &maps {
+            maps.rust(&project)?;
+            debug_map(out, "native/src/lib.rs")?;
+        }
     }
     stage.finish(req.output)?;
     println!(

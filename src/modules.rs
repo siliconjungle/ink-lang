@@ -89,6 +89,9 @@ pub struct SourceFile {
     /// consumer never has to guess a module from a relative file name.
     #[cfg(not(target_arch = "wasm32"))]
     pub imports: BTreeMap<String, usize>,
+    /// Byte ranges of graphics blocks in the unmasked input.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub graphics_blocks: Vec<std::ops::Range<usize>>,
     pub path: PathBuf,
     pub module: String,
     pub sha256: String,
@@ -1547,7 +1550,14 @@ fn load_impl(
         files.push(SourceFile {
             declarations: node.declarations,
             #[cfg(not(target_arch = "wasm32"))]
-            imports: node.imports.into_iter().map(|import| import.alias).zip(node.deps).collect(),
+            graphics_blocks: node.graphics,
+            #[cfg(not(target_arch = "wasm32"))]
+            imports: node
+                .imports
+                .into_iter()
+                .map(|import| import.alias)
+                .zip(node.deps)
+                .collect(),
             path: node.path,
             module: node.module,
             sha256: format!("{:x}", Sha256::digest(source.as_bytes())),

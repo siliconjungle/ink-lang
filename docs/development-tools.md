@@ -219,6 +219,10 @@ The GPU bundle gets maps for generated entry shaders and the top-level CPU
 sources. The sidecars can be loaded explicitly by tools without modifying
 program bytes or inserting URLs.
 
+`ink emit-shader` supports [maps for each graphics backend](graphics-source.md#finding-an-emitted-shader-in-the-ink-source).
+`ink build-render` maps its emitted WGSL. [Application maps](applications.md#debugging-generated-code)
+are kept in a separate debug directory outside the served browser files.
+
 For example, the generated JavaScript, Rust and Wasm can point to the
 `stream_v1` in `rng.stream_v1(seed,name)` on line 6 of `examples/generation.ink`.
 That points to the caller's original file and identifies the callee as

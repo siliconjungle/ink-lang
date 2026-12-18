@@ -6,6 +6,13 @@ use crate::{core::CheckedModule, modules::SourceFile};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 mod calls;
+mod shaders;
+pub(crate) use shaders::ShaderMaps;
+
+/// Map a checked, emitted render shader using that shader's own Ink files.
+pub fn render_shader(files: &[SourceFile], identity: String, path: &Path) -> LangResult<()> {
+    ShaderMaps::new(files, identity)?.wgsl(path)
+}
 
 struct Origin {
     file: usize,

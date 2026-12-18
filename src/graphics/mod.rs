@@ -1,6 +1,7 @@
 //! Trusted graphics source. The CPU graph and the shader graph have separate
 //! type systems. Naga checks the complete generated WGSL before any target runs.
 use crate::{
+    development::maps::ShaderMaps,
     modules::{tokens, Token},
     LangResult,
 };
@@ -290,9 +291,18 @@ impl Program {
         Ok(json!({"schema":1,"wgsl_sha256":identity,"stages":stages}))
     }
     pub fn emit(&self, target: &str, out: &Path) -> LangResult<()> {
+        self.emit_mapped(target, out, None)
+    }
+    fn emit_mapped(
+        &self,
+        target: &str,
+        out: &Path,
+        maps: Option<&ShaderMaps<'_>>,
+    ) -> LangResult<()> {
         let mut receipt = json!({"schema":1,"wgsl_sha256":self.identity(),"origins":self.origins,"target":target,
             "entries":self.module.entry_points.iter().map(|e|json!({"name":e.name,"stage":format!("{:?}",e.stage),"workgroup_size":e.workgroup_size})).collect::<Vec<_>>()});
         let mut files = Vec::new();
+        let mut webgl = None;
         match target {
             "wgsl" | "wgpu" | "webgpu" => {
                 files.push(("shader.wgsl", self.wgsl.as_bytes().to_vec()))
@@ -300,6 +310,7 @@ impl Program {
             "webgl2" => {
                 let glsl = self.glsl(None)?;
                 let bytes = serde_json::to_string(&glsl).map_err(|e| e.to_string())?;
+                webgl = Some(glsl);
                 files.push(("shader-webgl2.json", bytes.as_bytes().to_vec()));
                 files.push((
                     "shader-webgl2.mjs",
@@ -405,34 +416,59 @@ impl Program {
         for (name, bytes) in files {
             fs::write(out.join(name), bytes).map_err(|e| e.to_string())?;
         }
+        if let Some(maps) = maps {
+            let entries = &self.module.entry_points;
+            match target {
+                "wgsl" | "wgpu" | "webgpu" => maps.wgsl(&out.join("shader.wgsl"))?,
+                "webgl2" => maps.glsl(out, webgl.as_ref().ok_or("missing GLSL compilation")?)?,
+                "spirv" | "vulkan" => maps.spirv(&out.join("shader.spv"), entries)?,
+                "msl" | "metal" | "hlsl" | "dx12" => {
+                    let (name, kind) = if matches!(target, "msl" | "metal") {
+                        ("shader.metal", "msl")
+                    } else {
+                        ("shader.hlsl", "hlsl")
+                    };
+                    let labels: Vec<String> =
+                        serde_json::from_value(receipt["translated_entries"].take())
+                            .map_err(|e| e.to_string())?;
+                    maps.translated(&out.join(name), kind, entries, &labels)?;
+                }
+                _ => return Err("unmapped graphics target".into()),
+            }
+        }
         Ok(())
     }
 }
 
 pub fn command(args: &[String]) -> LangResult<()> {
-    let usage = "ink emit-shader SOURCE [--target wgsl|webgl2|spirv|msl|hlsl] -o DIRECTORY";
+    let usage =
+        "ink emit-shader SOURCE [--target wgsl|webgl2|spirv|msl|hlsl] [--source-map] -o DIRECTORY";
     let mut output = None;
     let mut target = None;
     let source = args.first().ok_or(usage)?;
-    for pair in args[1..].chunks(2) {
-        match pair {
-            [flag, value] if flag == "-o" && output.is_none() => output = Some(Path::new(value)),
-            [flag, value] if flag == "--target" && target.is_none() => {
-                target = Some(value.as_str())
-            }
+    let mut source_map = false;
+    let mut options = args[1..].iter();
+    while let Some(flag) = options.next() {
+        match flag.as_str() {
+            "-o" if output.is_none() => output = Some(Path::new(options.next().ok_or(usage)?)),
+            "--target" if target.is_none() => target = Some(options.next().ok_or(usage)?.as_str()),
+            "--source-map" if !source_map => source_map = true,
             _ => return Err(usage.into()),
         }
     }
     let output = output.ok_or(usage)?;
     let loaded = crate::modules::load(source)?;
-    let _checked = crate::core::CheckedModule::from_source(loaded.program)?;
+    let checked = crate::core::CheckedModule::from_source(loaded.program)?;
     let graphics = loaded
         .graphics
         .ok_or("source has no graphics declarations")?;
     if graphics.module.entry_points.is_empty() {
         return Err("source contains no shader entries".into());
     }
-    graphics.emit(target.unwrap_or("wgsl"), output)?;
+    let maps = source_map
+        .then(|| ShaderMaps::new(&loaded.files, checked.identity()?))
+        .transpose()?;
+    graphics.emit_mapped(target.unwrap_or("wgsl"), output, maps.as_ref())?;
     println!("wrote checked shaders to {}", output.display());
     Ok(())
 }

@@ -14,6 +14,30 @@ ink emit-shader examples/graphics/field.ink --target wgsl -o build/field-shader
 ink build-render examples/graphics/application.ink frame -o build/swatch-render
 ```
 
+
+## Finding an emitted shader in the Ink source
+
+Add `--source-map` to either command. The [maps](development-tools.md#source-maps)
+embed original Ink text including private definitions, so keep them local.
+The checked graphics graph supplies the original module and function name.
+WGSL also maps helper declarations. Metal and HLSL use the compiler's
+translated entry names. Each WebGL program has its own `main`, so mapped
+builds emit a `stage-N.glsl` and sidecar for each exact string in the
+stage table. The entry name in each map identifies its origin.
+
+In SPIR-V the lookup follows `OpEntryPoint` IDs to `OpFunction` offsets,
+using the [Khronos instruction grammar](https://github.com/KhronosGroup/SPIRV-Headers/blob/main/include/spirv/unified1/spirv.core.grammar.json).
+Offsets are bytes on a single logical line. These maps refer to the emitted
+shader or SPIR-V module. Further driver compilation can move instructions.
+`build-render` requires Ink graphics source to emit a map. A raw WGSL file
+has no corresponding Ink declaration.
+
+~~~sh
+ink emit-shader examples/graphics/field.ink --target spirv --source-map -o build/field-spv
+node tools/verify_source_maps.mjs build/field-spv/shader.spv
+~~~
+
+## Supported targets
 Emission targets are `wgsl`, `webgl2`, `spirv`, `msl` and `hlsl`. WebGL2 has a
 smaller feature set. Its read-only u32 storage path uses integer textures and
 bounds-checked fetches. Unsupported translations fail the selected build.

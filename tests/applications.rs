@@ -208,10 +208,179 @@ fn imported_graphics_have_checked_names() {
             return Vec4<f32>(b.red(),0.0,0.0,1.0);
         } }"#;
     fs::write(&file, src.replace("b.red", "b.unknown")).unwrap();
-    let args = ["emit-shader", file.to_str().unwrap()];
+    let args = ["emit-shader", file.to_str().unwrap(), "--source-map"];
     reject(&args, &out, "unknown graphics member");
     fs::write(file.clone(), src).unwrap();
     success(&args, &out);
     let desc = json(out.join("shader.json"));
     assert_eq!(desc["origins"].as_array().unwrap().len(), 2);
+    let m = json(out.join("shader.wgsl.map"));
+    assert!(m["names"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s == "Base.red"));
+    assert!(m["names"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s == "Top.tint"));
+    assert_eq!(m["sourcesContent"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn shader_maps_cover_all_backends_and_real_entry_offsets() {
+    use sha2::{Digest, Sha256};
+    let tmp = Temp::new("shader-maps");
+    for (target, files) in [
+        ("wgsl", vec!["shader.wgsl"]),
+        ("msl", vec!["shader.metal"]),
+        ("hlsl", vec!["shader.hlsl"]),
+        ("spirv", vec!["shader.spv"]),
+        (
+            "webgl2",
+            vec!["stage-0.glsl", "stage-1.glsl", "stage-2.glsl"],
+        ),
+    ] {
+        let out = tmp.0.join(target);
+        success(
+            &["emit-shader", FIELD, "--target", target, "--source-map"],
+            &out,
+        );
+        let meta = json(out.join("shader.json"));
+        let mut entries = std::collections::BTreeSet::new();
+        for file in files {
+            let code = fs::read(out.join(file)).unwrap();
+            let m = json(out.join(format!("{file}.map")));
+            assert_eq!(
+                m["x_ink"]["artifact_sha256"],
+                format!("{:x}", Sha256::digest(&code))
+            );
+            for row in m["x_ink"]["entries"].as_array().unwrap() {
+                let name = row["linked"].as_str().unwrap();
+                assert_eq!(row["kind"], "shader");
+                let source = m["sourcesContent"][row["source"].as_u64().unwrap() as usize]
+                    .as_str()
+                    .unwrap();
+                let original = source
+                    .lines()
+                    .nth(row["original"][0].as_u64().unwrap() as usize)
+                    .unwrap();
+                let original_col = row["original"][1].as_u64().unwrap() as usize;
+                assert!(original[original_col..].starts_with(name));
+                assert!(entries.insert(name.to_owned()));
+                let col = row["generated"][1].as_u64().unwrap() as usize;
+                let line = row["generated"][0].as_u64().unwrap() as usize;
+                if target == "spirv" {
+                    assert_eq!(line, 0);
+                    assert_eq!(col % 4, 0);
+                    assert_eq!(&code[col..col + 4], &[54, 0, 5, 0]);
+                } else {
+                    let text = std::str::from_utf8(&code).unwrap();
+                    let emitted = &text.lines().nth(line).unwrap()[col..];
+                    match target {
+                        "msl" | "hlsl" => {
+                            let i = meta["entries"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .position(|v| v["name"] == name)
+                                .unwrap();
+                            assert!(emitted
+                                .starts_with(meta["translated_entries"][i].as_str().unwrap()));
+                        }
+                        "webgl2" => {
+                            assert!(emitted.starts_with("main("));
+                            assert_eq!(
+                                text,
+                                json(out.join("shader-webgl2.json"))["stages"][name]["source"]
+                            );
+                        }
+                        _ => assert!(emitted.starts_with(name)),
+                    }
+                }
+            }
+        }
+        for name in ["screen", "field", "present"] {
+            assert!(entries.contains(name), "{target} {name}");
+        }
+    }
+    let out = tmp.0.join("render");
+    success(
+        &[
+            "build-render",
+            SOURCE,
+            "frame",
+            "--graphics",
+            SOURCE,
+            "--source-map",
+        ],
+        &out,
+    );
+    assert!(out.join("shader.wgsl.map").exists());
+    reject(
+        &[
+            "build-render",
+            SOURCE,
+            "frame",
+            "--shader",
+            out.join("shader.wgsl").to_str().unwrap(),
+            "--source-map",
+        ],
+        &tmp.0.join("raw"),
+        "requires Ink graphics source",
+    );
+}
+
+#[test]
+fn app_maps_are_explicit_and_kept_outside_web_distributions() {
+    let tmp = Temp::new("app-maps");
+    let plain = tmp.0.join("plain");
+    let mapped = tmp.0.join("mapped");
+    success(&web(FIELD), &plain);
+    let mut args = web(FIELD).to_vec();
+    args.push("--source-map");
+    success(&args, &mapped);
+    assert!(!plain.join("debug").exists());
+    assert!(mapped.join("debug/render/shader.wgsl.map").exists());
+    assert!(mapped.join("debug/web/stage-0.glsl.map").exists());
+    let cpu = json(mapped.join("debug/web/model.mjs.map"));
+    assert!(cpu["names"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|n| n == "Field.step"));
+    for file in fs::read_dir(mapped.join("web")).unwrap() {
+        let file = file.unwrap();
+        if file.file_type().unwrap().is_file() {
+            assert_eq!(
+                fs::read(file.path()).unwrap(),
+                fs::read(plain.join("web").join(file.file_name())).unwrap()
+            );
+        }
+    }
+    args.push("--source-map");
+    reject(&args, &tmp.0.join("duplicate"), "build-app");
+    if std::env::var_os("INK_TEST_WASM").is_some() {
+        for transfer in ["json", "words"] {
+            let mut args = web(FIELD).to_vec();
+            args.extend([
+                "--source-map",
+                "--web-cpu",
+                "wasm32",
+                "--web-transfer",
+                transfer,
+            ]);
+            let output = tmp.0.join(transfer);
+            success(&args, &output);
+            assert!(!output.join("web/model.wasm.map").exists());
+            assert!(output.join("debug/wasm/src/lib.rs.map").exists());
+            let m = json(output.join("debug/web/model.wasm.map"));
+            assert!(m["names"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|n| n == "Field.step"));
+        }
+    }
 }

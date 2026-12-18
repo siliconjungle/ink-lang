@@ -4,18 +4,23 @@ import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {SourceMap} from 'node:module';
+import {join,relative,resolve,sep} from 'node:path';
 
 const paths = process.argv.slice(2);
-if (!paths.length) throw Error('usage: node tools/verify_source_maps.mjs ARTIFACT ...');
+const app = paths[0] === '--app' ? paths.splice(0,2)[1] : null;
+if (!paths.length) throw Error('usage: node tools/verify_source_maps.mjs [--app BUNDLE] ARTIFACT ...');
 for (const path of paths) {
-  const map = JSON.parse(readFileSync(path + '.map', 'utf8'));
+  const child = app && relative(resolve(app),resolve(path));
+  if (app) assert(child && !child.startsWith('..' + sep), 'artifact outside bundle');
+  const sidecar = app && !child.startsWith('debug' + sep) ? join(app, 'debug', child) : path;
+  const map = JSON.parse(readFileSync(sidecar + '.map', 'utf8'));
   const bytes = readFileSync(path);
   const {artifact_sha256, entries, target} = map.x_ink;
   assert.equal(artifact_sha256, createHash('sha256').update(bytes).digest('hex'), path);
   assert.equal(map.version, 3);
   const reader = new SourceMap(map);
   const sources = map.sourcesContent.map(text => text.split('\n'));
-  const lines = target === 'wasm32' ? null : bytes.toString('utf8').split('\n');
+  const lines = ['wasm32','spirv'].includes(target) ? null : bytes.toString('utf8').split('\n');
   assert(entries.length, 'no mappings in ' + path);
   let calls = 0;
   for (const [i, row] of entries.entries()) {
@@ -25,6 +30,20 @@ for (const path of paths) {
     assert.deepEqual([match.originalLine, match.originalColumn], row.original);
     assert.equal(match.originalSource, map.sources[row.source]);
     assert.equal(match.name, name);
+    if (row.kind === 'shader') {
+      const [y,x] = row.original;
+      assert(sources[row.source][y].slice(x).startsWith(name.split('.').at(-1)));
+      const [line,col] = row.generated;
+      if (target === 'spirv') {
+        assert.equal(line, 0);
+        assert.equal(bytes.readUInt16LE(col), 54); // OpFunction
+      } else {
+        const text = lines[line].slice(col);
+        if (target === 'wgsl') assert(text.startsWith(row.linked));
+        else if (target === 'glsl') assert(text.startsWith('main('));
+        else assert.match(text, /^[a-zA-Z_]\w*\s*\(/);
+      }
+    }
     if (row.kind !== 'call') continue;
     calls++;
     const [line, start] = row.generated;

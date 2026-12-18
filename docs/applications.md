@@ -52,6 +52,25 @@ and retains the same command order and checkpoint encoding. Choose
 When both are included, opening the page with `?api=webgl2` or `?api=webgpu`
 selects the corresponding path. Automatic mode requests WebGPU first and
 uses WebGL2 if no adapter is available. WebGPU requires a secure context.
+
+## Debugging generated code
+
+Pass `--source-map` to place [source maps](development-tools.md#source-maps)
+in a separate `debug/` tree. A map of `web/model.wasm` goes in
+`debug/web/model.wasm.map`. Maps for `web/model.mjs`, `native/src/lib.rs`,
+`wasm/src/lib.rs` and `render/shader.wgsl` follow the same convention. The
+WebGL2 path also writes the individual GLSL stages and maps in `debug/web/`.
+If the app takes raw WGSL, only the CPU paths have an Ink source to map.
+
+~~~sh
+ink build-app examples/graphics/field.ink configuration step --frame frame --target web --web-cpu wasm32 --source-map -o build/debug-field
+node tools/verify_source_maps.mjs --app build/debug-field build/debug-field/web/model.wasm build/debug-field/render/shader.wgsl
+~~~
+
+Serve only `web/`. Keep `debug/` private because maps contain original source.
+Debug builds preserve function boundaries for binary lookup and can have
+different performance. The example above uses the same browser transfer and
+state protocol as a normal build.
 `--shader FILE` supplies raw WGSL as an alternative to the typed shader source.
 `--graphics SOURCE` allows graphics to come from another checked source
 graph. Shared source paths must contain identical bytes in the CPU and graphics
