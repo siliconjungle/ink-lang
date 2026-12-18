@@ -271,16 +271,94 @@ pub(crate) fn calls(e: &Expr, out: &mut BTreeSet<String>) {
 }
 
 pub fn check(p: &Program) -> LangResult<()> {
-    check_impl(p,false)
+    check_impl(p, false, None).map(|_| ())
 }
 /// Unsealed authoring inputs still receive typing, ownership and dependency
 /// checks. Only the authored-descent certificates are left as exported goals.
 pub fn check_termination_source(p:&Program)->LangResult<()> {
-    check_impl(p,true)
+    check_impl(p, true, None).map(|_| ())
 }
-fn check_impl(p:&Program, authoring:bool)->LangResult<()> {
+/// The pure checker consults the linked signatures, nominal types, and the
+/// current body. Keep the dependency test in sync with infer_context and its
+/// collection helpers. No syntax, hashes or serialized cache entries are
+/// accepted as witnesses. All global judgments are checked again.
+struct Prior<'a> {
+    program: &'a Program,
+    changed_records: BTreeSet<String>,
+}
+impl<'a> Prior<'a> {
+    fn new(p: &Program, previous: &'a crate::core::CheckedModule) -> Option<Self> {
+        let old = previous.program();
+        if p.module != old.module
+            || p.ids != old.ids
+            || p.enums != old.enums
+            || p.functions.len() != old.functions.len()
+            || !p.functions.iter().zip(&old.functions).all(|(x, y)| {
+                x.name == y.name && x.params == y.params && x.result == y.result
+            })
+        {
+            return None;
+        }
+        let mut changed_records = BTreeSet::new();
+        for (name, fields) in &old.records {
+            if p.records.get(name) != Some(fields) {
+                changed_records.insert(name.clone());
+            }
+        }
+        changed_records.extend(p.records.keys().filter(|n| !old.records.contains_key(*n)).cloned());
+        if !changed_records.is_empty() {
+            // A signature or a field of an otherwise unchanged record could
+            // expose the changed type without a local constructor. Conservatively
+            // fall back for the whole program if such an edge exists. This also
+            // covers transitive type paths by their first changed endpoint.
+            let mut exposed = BTreeSet::new();
+            for f in &p.functions {
+                for (_, ty) in &f.params {
+                    crate::analysis::type_children(ty, &mut exposed);
+                }
+                crate::analysis::type_children(&f.result, &mut exposed);
+            }
+            for (name, fields) in &p.records {
+                if !changed_records.contains(name) {
+                    for (_, ty) in fields {
+                        crate::analysis::type_children(ty, &mut exposed);
+                    }
+                }
+            }
+            if !exposed.is_disjoint(&changed_records) {
+                return None;
+            }
+        }
+        Some(Self { program: old, changed_records })
+    }
+    fn reusable(&self, index: usize, body: &Expr) -> bool {
+        if self.program.functions[index].body != *body {
+            return false;
+        }
+        if self.changed_records.is_empty() {
+            return true;
+        }
+        // These are the only body nodes that can introduce a nominal record
+        // type independently of the checked signature/field environment.
+        let mut used = BTreeSet::new();
+        crate::analysis::walk(body, |e| match e {
+            Expr::Record(name, _) => { used.insert(name.clone()); }
+            Expr::Let(_, Some(t), _, _) => crate::analysis::type_children(t, &mut used),
+            Expr::Call(..) | Expr::Method(..) | Expr::Var(_) | Expr::Binary(..)
+            | Expr::Num(_) | Expr::Bool(_) | Expr::Float(_) | Expr::Double(_)
+            | Expr::Neg(_) | Expr::Let(_, None, ..) | Expr::String(_) | Expr::Unit
+            | Expr::Try(_) | Expr::Field(..) | Expr::Lambda(..) => {}
+        });
+        used.is_disjoint(&self.changed_records)
+    }
+}
+pub(crate) fn check_edit(p: &Program, previous: &crate::core::CheckedModule) -> LangResult<usize> {
+    check_impl(p, false, Prior::new(p, previous))
+}
+fn check_impl(p: &Program, authoring: bool, prior: Option<Prior<'_>>) -> LangResult<usize> {
     let mut names = BTreeSet::new();
-    for f in &p.functions {
+    let mut reused = 0;
+    for (index, f) in p.functions.iter().enumerate() {
         for (_, t) in &f.params {
             crate::statecheck::validate_type(t, p)?;
         }
@@ -317,6 +395,10 @@ fn check_impl(p:&Program, authoring:bool)->LangResult<()> {
             || !names.insert(f.name.clone())
         {
             return Err(format!("reserved or duplicate function {}", f.name));
+        }
+        if prior.as_ref().is_some_and(|old| old.reusable(index, &f.body)) {
+            reused += 1;
+            continue;
         }
         let got = infer_as(&f.body, &params_env(&f.params)?, p, &f.result)?;
         if got != f.result {
@@ -377,7 +459,8 @@ fn check_impl(p:&Program, authoring:bool)->LangResult<()> {
         visit(&f.name, p, &groups, &by_name, &mut BTreeSet::new(), &mut done)?;
     }
     crate::statecheck::check(p)?;
-    crate::local_collections::check_ownership(p)
+    crate::local_collections::check_ownership(p)?;
+    Ok(reused)
 }
 
 // Keep constructor/word temporaries out of ordinary recursive typing frames.
