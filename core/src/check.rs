@@ -340,6 +340,7 @@ fn check_impl(p:&Program, authoring:bool)->LangResult<()> {
         n: &str,
         p: &Program,
         groups: &BTreeMap<String, usize>,
+        by_name: &BTreeMap<&str, &Function>,
         stack: &mut BTreeSet<String>,
         done: &mut BTreeSet<String>,
     ) -> LangResult<()> {
@@ -354,11 +355,7 @@ fn check_impl(p:&Program, authoring:bool)->LangResult<()> {
                 "recursive call to {n}: no decreasing measure has been proved"
             ));
         }
-        let f = p
-            .functions
-            .iter()
-            .find(|f| f.name == n)
-            .ok_or_else(|| format!("unknown function {n}"))?;
+        let f = by_name.get(n).ok_or_else(|| format!("unknown function {n}"))?;
         let mut deps = BTreeSet::new();
         calls(&f.body, &mut deps);
         if deps.remove(n) && !p.termination.measures.contains_key(n) {
@@ -366,15 +363,18 @@ fn check_impl(p:&Program, authoring:bool)->LangResult<()> {
         }
         for d in deps {
             if groups.get(n).is_some() && groups.get(n) == groups.get(&d) { continue; }
-            visit(&d, p, groups, stack, done)?;
+            visit(&d, p, groups, by_name, stack, done)?;
         }
         stack.remove(n);
         done.insert(n.into());
         Ok(())
     }
+    // Duplicate names have already been rejected. Index the original declarations
+    // once without changing traversal order, cycle handling or nesting checks.
+    let by_name = p.functions.iter().map(|f| (f.name.as_str(), f)).collect();
     let mut done = BTreeSet::new();
     for f in &p.functions {
-        visit(&f.name, p, &groups, &mut BTreeSet::new(), &mut done)?;
+        visit(&f.name, p, &groups, &by_name, &mut BTreeSet::new(), &mut done)?;
     }
     crate::statecheck::check(p)?;
     crate::local_collections::check_ownership(p)

@@ -87,7 +87,7 @@ struct Closure {
 }
 
 fn closure(p: &Program, ty: &Type) -> LangResult<Vec<u8>> {
-    if p.functions.len() > 4096 { return Err("value interface source function budget".into()); }
+    if p.functions.len() > crate::core::MAX_DECLARATIONS { return Err("value interface source function budget".into()); }
     let index = p.functions.iter().map(|f|(f.name.as_str(), f)).collect::<BTreeMap<_,_>>();
     let predicates = contracts::values::predicates(p, ty, Expr::Var("__ink_link_value".into()))?;
     let mut out = Closure { ty:ty.clone(), predicates:predicates.clone(), records:BTreeMap::new(),

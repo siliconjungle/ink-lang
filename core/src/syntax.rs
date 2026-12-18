@@ -35,6 +35,9 @@ fn lex(source: &str) -> LangResult<Vec<Token>> {
             p += end + 4;
             continue;
         }
+        if ts.len() >= MAX_SOURCE_TOKENS {
+            return Err(format!("source token limit at byte {p}"));
+        }
         let start = p;
         if b[p] == b'"' {
             p += 1;
@@ -401,7 +404,7 @@ impl Parser {
         Ok(())
     }
     fn application(&mut self, name: String, args: Vec<Type>) -> LangResult<String> {
-        if self.applications.len() >= 4096 {
+        if self.applications.len() >= crate::core::MAX_DECLARATIONS {
             return Err(self.err("surface application limit exceeded"));
         }
         let key = format!(
@@ -2166,16 +2169,23 @@ pub fn parse_law_source(s: &str) -> LangResult<LawSource> {
     })
 }
 
+/// Byte ceiling after namespace expansion. Distribution loaders also bound
+/// the original file, aggregate sources and the number of tokens.
+pub const MAX_SOURCE_BYTES: usize = 32_000_000;
+pub const MAX_SOURCE_TOKENS: usize = 2_000_000;
+
 fn parser(
     s: &str,
     imported_records: impl IntoIterator<Item = String>,
     law_mode: bool,
 ) -> LangResult<Parser> {
-    if s.len() > 1_000_000 {
-        return Err("source exceeds 1 MB parser limit".into());
+    let maximum = if law_mode { 1_000_000 } else { MAX_SOURCE_BYTES };
+    if s.len() > maximum {
+        return Err(format!("source exceeds {maximum} byte parser limit"));
     }
-    let imported_records: Vec<_> = imported_records.into_iter().take(1025).collect();
-    if imported_records.len() > 1024 || imported_records.iter().any(|n| n.len() > 128) {
+    let imported_records: Vec<_> = imported_records.into_iter()
+        .take(crate::core::MAX_DECLARATIONS + 1).collect();
+    if imported_records.len() > crate::core::MAX_DECLARATIONS || imported_records.iter().any(|n| n.len() > 128) {
         return Err("imported record-name limit exceeded".into());
     }
     let ts = lex(s)?;

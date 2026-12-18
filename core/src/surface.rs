@@ -8,7 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 // Linked programs can spend additional visits on types and lowered expressions
 // before they reach the independently bounded executable image.
-const MAX_ELABORATION_STEPS: usize = 200_000;
+const MAX_ELABORATION_STEPS: usize = 800_000;
+const MAX_NAME_VISITS: usize = 400_000;
 
 #[derive(Default)]
 pub struct SurfaceProgram {
@@ -87,7 +88,7 @@ impl SurfaceProgram {
             in_action: false,
             context: std::cell::RefCell::new(None),
         };
-        if e.parameters.len() + e.aliases.len() > 1024 {
+        if e.parameters.len() + e.aliases.len() > 8192 {
             return Err("surface declaration limit exceeded".into());
         }
         fn callable(t: &Type, signatures: &BTreeMap<String, (Type, Type)>) -> bool {
@@ -458,7 +459,7 @@ impl Elaborator {
         if self.instances.contains_key(&instance) {
             return Ok(instance);
         }
-        if self.instances.len() >= 1024 {
+        if self.instances.len() >= 8192 {
             return Err("generic instance limit exceeded".into());
         }
         if self.templates.functions.iter().any(|f| f.name == instance)
@@ -1856,7 +1857,7 @@ fn surface_names(p: &Program) -> LangResult<BTreeSet<String>> {
         push(&mut expressions,&r.from);
         push(&mut expressions,&r.to);
     }
-    let mut remaining = 100_000usize;
+    let mut remaining = MAX_NAME_VISITS;
     while let Some(s) = statements.pop() {
         remaining = remaining
             .checked_sub(1)
@@ -1952,12 +1953,11 @@ mod tests {
 
     #[test]
     fn elaborating_types_still_spends_a_bounded_budget() {
-        // The former 1,400-function input fits now that signatures are resolved
-        // once. Keep that complete input, and exhaust the unchanged 200,000
-        // work budget with additional distinct signatures.
+        // Keep the original inputs and test the new finite ceiling as well.
         let module=CheckedModule::from_source(large_surface(1400).elaborate().unwrap()).unwrap();
         assert_eq!(module.program().functions.len(),1400);
-        let error = large_surface(2800).elaborate().unwrap_err();
+        assert!(large_surface(2800).elaborate().is_ok());
+        let error = large_surface(11_200).elaborate().unwrap_err();
         assert!(error.contains("surface elaboration budget exceeded"), "{error}");
     }
 
@@ -1984,9 +1984,9 @@ mod tests {
     }
 
     #[test]
-    fn name_bearing_nodes_still_exhaust_the_unchanged_collection_bound(){
+    fn name_bearing_nodes_still_exhaust_the_collection_bound(){
         let mut p=large_surface(1).program;
-        p.functions[0].body=Expr::Call("callee".into(),vec![Expr::Var("same_name".into());100_000]);
+        p.functions[0].body=Expr::Call("callee".into(),vec![Expr::Var("same_name".into());MAX_NAME_VISITS]);
         assert_eq!(surface_names(&p).unwrap_err(),"surface node budget exceeded");
     }
 }
