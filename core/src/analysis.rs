@@ -627,7 +627,7 @@ pub fn cyclic_records(p: &Program) -> BTreeSet<String> {
 /// Exact strongly connected components of the source function-call graph.
 /// Membership describes a cycle; each consumer must check its own capability.
 pub fn recursive_function_groups(p: &Program) -> LangResult<Vec<Vec<usize>>> {
-    if p.functions.len() > 4096 { return Err("function graph size limit".into()); }
+    if p.functions.len() > crate::core::MAX_DECLARATIONS { return Err("function graph size limit".into()); }
     let names = p.functions.iter().enumerate().map(|(i, f)| (f.name.as_str(), i)).collect::<BTreeMap<_,_>>();
     let edges = p.functions.iter().map(|f| {
         let mut calls = BTreeSet::new(); crate::check::calls(&f.body, &mut calls);
@@ -672,7 +672,7 @@ pub fn recursive_function_groups(p: &Program) -> LangResult<Vec<Vec<usize>>> {
     }
     let n = p.functions.len();
     let mut graph = Graph { edges: &edges, next: 0, indices: vec![None;n], low: vec![0;n],
-        active: vec![false;n], stack: vec![], groups: vec![], work: 100_000 };
+        active: vec![false;n], stack: vec![], groups: vec![], work: 800_000 };
     for node in 0..n { if graph.indices[node].is_none() { graph.visit(node, 0)?; } }
     graph.groups.sort(); Ok(graph.groups)
 }

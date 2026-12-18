@@ -13,7 +13,8 @@ fn functions(count: usize) -> Vec<Function> {
 
 #[test]
 fn composed_modules_have_a_bounded_declaration_budget() {
-    let max_declarations = 4096;
+    let max_declarations = ink_core::core::MAX_DECLARATIONS;
+    assert!(max_declarations >= 32_768);
     let module = CheckedModule::from_source(Program {
         module: "Composed".into(),
         functions: functions(max_declarations),
@@ -32,4 +33,16 @@ fn composed_modules_have_a_bounded_declaration_budget() {
         CheckedModule::from_source(exceeded).unwrap_err(),
         "core declaration limit exceeded"
     );
+}
+
+#[test]
+fn namespace_expansion_and_many_imported_records_have_distinct_bounds() {
+    use ink_core::syntax::{parse_surface, MAX_SOURCE_BYTES};
+    let expanded = format!("module entry;\n//{}", "x".repeat(1_100_000));
+    let records = (0..2000).map(|i| format!("record_{i}"));
+    assert!(parse_surface(&expanded, records).is_ok());
+    let too_many = (0..=ink_core::core::MAX_DECLARATIONS).map(|i| format!("record_{i}"));
+    assert!(parse_surface("module entry;", too_many).is_err());
+    let oversized = " ".repeat(MAX_SOURCE_BYTES + 1);
+    assert!(parse_surface(&oversized, []).err().unwrap().contains("parser limit"));
 }

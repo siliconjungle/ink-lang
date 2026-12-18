@@ -32,7 +32,9 @@ fn complete_wide_record_program_fits_without_revisiting_generated_projections(){
 #[test]
 fn prepared_construction_retains_the_final_executable_size_bound(){
     let program=syntax::parse(&wide_source(2300)).unwrap();
-    let error=CheckedModule::from_source(program).unwrap_err();
+    assert!(CheckedModule::from_source(program).is_ok());
+    let program=syntax::parse(&wide_source(9200)).unwrap();
+    let error=CheckedModule::from_source(program).err().unwrap();
     assert!(error.contains("executable core structure size limit exceeded"),"{error}");
 }
 

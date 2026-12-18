@@ -123,7 +123,7 @@ fn generic_helper_call_graphs_do_not_consume_expression_depth() {
     // A genuinely expanding generic family still meets the finite instance or
     // type/elaboration bound, without recursive compiler-stack expansion.
     let result=parse("module expanding; fn bigger<T>(x:T)->T {let ignored=bigger<List<T>>([x]);return x;} fn start(x:u32)->u32{return bigger<u32>(x);}");
-    assert!(result.is_err());
+    assert!(result.unwrap_err().contains("surface elaboration budget exceeded"));
 }
 
 #[test]

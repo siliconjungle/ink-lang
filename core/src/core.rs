@@ -147,7 +147,7 @@ pub const WORD_CONVERSION_SEMANTICS: &str = "ink-executable-core-v11";
 pub const BULK_BUFFER_SEMANTICS: &str = "ink-executable-core-v9";
 pub const PARALLEL_SEMANTICS: &str = "ink-executable-core-v5";
 pub const SEQUENCE_SEMANTICS: &str = "ink-executable-core-v4";
-pub const MAX_BYTES: usize = 16_000_000;
+pub const MAX_BYTES: usize = 64_000_000;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -823,10 +823,10 @@ pub(crate) fn validate_value_groups<'a>(
     Ok(())
 }
 
-const MAX_DECLARATIONS: usize = 4096;
+pub const MAX_DECLARATIONS: usize = 32_768;
 // The total includes linked application and engine modules. Each value still
 // shares the existing nesting bound enforced by Bounds::step.
-const MAX_EXECUTABLE_STRUCTURE: usize = 512_000;
+const MAX_EXECUTABLE_STRUCTURE: usize = 2_048_000;
 
 fn validate(p: &Program) -> LangResult<(bool, bool)> {
     if !p.rules.is_empty() {
