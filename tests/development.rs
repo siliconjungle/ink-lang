@@ -530,9 +530,63 @@ fn real_maps_resolve_imported_javascript_rust_gpu_and_wasm_when_enabled() {
         }
         map
     };
+    let direct = |m: &Value, path: &Path| {
+        assert_eq!(m["x_ink"]["granularity"], "declaration+call");
+        let calls = m["x_ink"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "call" && e["caller"] == "stream")
+            .collect::<Vec<_>>();
+        assert_eq!(calls.len(), 1, "{path:?}");
+        let c = calls[0];
+        assert_eq!(
+            m["names"][c["name"].as_u64().unwrap() as usize],
+            "ink.std.random.stream_v1"
+        );
+        assert_eq!(
+            m["sources"][c["source"].as_u64().unwrap() as usize],
+            "generation.ink"
+        );
+        assert_eq!(c["original"], json!([5, 50]));
+        assert_eq!(c["original_end"], json!([5, 59]));
+        let y = c["generated"][0].as_u64().unwrap() as usize;
+        let x = c["generated"][1].as_u64().unwrap() as usize;
+        let end = c["generated_end"][1].as_u64().unwrap() as usize;
+        assert_eq!(c["generated_end"][0], y);
+        let bytes = fs::read(path).unwrap();
+        if m["x_ink"]["target"] == "wasm32" {
+            assert_eq!(y, 0);
+            assert_eq!(bytes[x], 0x10); // call
+            assert!(end > x + 1 && end <= bytes.len());
+            assert!(bytes[x + 1..end - 1].iter().all(|b| *b & 128 != 0));
+            assert!(bytes[end - 1] & 128 == 0);
+        } else {
+            let code = std::str::from_utf8(&bytes).unwrap();
+            let line = code
+                .lines()
+                .nth(y)
+                .unwrap()
+                .encode_utf16()
+                .collect::<Vec<_>>();
+            let word = String::from_utf16(&line[x..end]).unwrap();
+            assert_eq!(line[end], b'(' as u16);
+            if m["x_ink"]["target"] == "rust" {
+                assert_eq!(
+                    word,
+                    format!("function_l_{}", c["linked"].as_str().unwrap())
+                );
+            } else {
+                let n = word.strip_prefix("__fn").unwrap().parse::<usize>().unwrap();
+                let p = modules::load(source).unwrap().program;
+                assert_eq!(p.functions[n].name, c["linked"]);
+            }
+        }
+    };
     let js = output.join("program.mjs");
     build("javascript", &js);
     let js_map = map(&js);
+    direct(&js_map, &js);
     assert!(js_map["names"]
         .as_array()
         .unwrap()
@@ -540,6 +594,7 @@ fn real_maps_resolve_imported_javascript_rust_gpu_and_wasm_when_enabled() {
     let rust = output.join("rust");
     build("rust", &rust);
     let rust_map = map(&rust.join("src/lib.rs"));
+    direct(&rust_map, &rust.join("src/lib.rs"));
     assert_eq!(rust_map["sourcesContent"], js_map["sourcesContent"]);
     let gpu = output.join("gpu");
     let loaded = modules::load(source).unwrap();
@@ -549,6 +604,7 @@ fn real_maps_resolve_imported_javascript_rust_gpu_and_wasm_when_enabled() {
         .unwrap()
         .gpu(&gpu)
         .unwrap();
+    direct(&map(&gpu.join("program.mjs")), &gpu.join("program.mjs"));
     let shaders = fs::read_dir(gpu.join("gpu/f2"))
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -562,6 +618,7 @@ fn real_maps_resolve_imported_javascript_rust_gpu_and_wasm_when_enabled() {
         let wasm = output.join("compiled.wasm");
         build("wasm32", &wasm);
         let m = map(&wasm);
+        direct(&m, &wasm);
         let size = fs::metadata(&wasm).unwrap().len();
         assert!(m["names"]
             .as_array()
@@ -573,6 +630,93 @@ fn real_maps_resolve_imported_javascript_rust_gpu_and_wasm_when_enabled() {
             .iter()
             .all(|e| e["generated"][0] == 0 && e["generated"][1].as_u64().unwrap() < size));
     }
+}
+
+#[test]
+fn call_maps_disambiguate_imports_and_omit_duplicate_or_replaced_calls() {
+    use verified_language::{core::CheckedModule, development::maps::Maps};
+    let folder = dir("call-map");
+    for (name, add) in [("A", 1), ("B", 2)] {
+        fs::write(
+            folder.join(format!("{name}.ink")),
+            format!("module {name}; fn compute(x:u32)->u32{{return x+{add};}}"),
+        )
+        .unwrap();
+    }
+    let path = folder.join("root.ink");
+    let input = r#"module Root;
+import "A.ink" as a;
+import "B.ink" as b;
+fn both(x:u32)->u32{let desc="🖋 a.compute(7)"; /* b.compute() */ return a.compute(b.compute(x));}
+fn twice(x:u32)->u32{return a.compute(a.compute(x));}"#;
+    fs::write(&path, input).unwrap();
+    let loaded = modules::load(&path).unwrap();
+    let module = CheckedModule::from_source(loaded.program).unwrap();
+    let output = folder.join("program.mjs");
+    let result = Command::new(env!("CARGO_BIN_EXE_ink"))
+        .arg("build")
+        .arg(&path)
+        .args(["--source-map", "--target", "javascript", "-o"])
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let map = || -> Value {
+        serde_json::from_slice(&fs::read(folder.join("program.mjs.map")).unwrap()).unwrap()
+    };
+    let m = map();
+    let calls = |m: &Value| {
+        m["x_ink"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "call")
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let entries = calls(&m);
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    for (name, qualifier) in [("A.compute", "a.compute"), ("B.compute", "b.compute")] {
+        let e = entries
+            .iter()
+            .find(|e| m["names"][e["name"].as_u64().unwrap() as usize] == name)
+            .unwrap();
+        assert_eq!(e["caller"], "both");
+        let src = input.lines().nth(3).unwrap();
+        let col = src[..src.rfind(qualifier).unwrap() + 2]
+            .encode_utf16()
+            .count();
+        assert_eq!(e["original"], json!([3, col]));
+        assert_eq!(e["original_end"], json!([3, col + 7]));
+    }
+    Maps::for_build(&loaded.files, &module, false)
+        .unwrap()
+        .javascript(&output)
+        .unwrap();
+    assert!(calls(&map()).is_empty());
+    // A repeated generated callee or its spelling in a string must never
+    // be paired with a source call solely by its ordinal position.
+    let index = |name: &str| {
+        module
+            .program()
+            .functions
+            .iter()
+            .position(|f| f.name == name)
+            .unwrap()
+    };
+    let caller = index("both");
+    let a = index(entries[0]["linked"].as_str().unwrap());
+    let b = index(entries[1]["linked"].as_str().unwrap());
+    fs::write(&output,format!("function __fn{caller}(x){{\nconst s=\"__fn{b}(x)\";return __fn{a}(__fn{a}(x));}}\nfunction helper(){{return __fn{b}(0);}}")).unwrap();
+    Maps::new(&loaded.files, &module)
+        .unwrap()
+        .javascript(&output)
+        .unwrap();
+    assert!(calls(&map()).is_empty());
 }
 
 #[test]

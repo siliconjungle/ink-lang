@@ -85,6 +85,10 @@ impl Sources for FileSources {
 #[derive(Clone, Debug)]
 pub struct SourceFile {
     pub declarations: Vec<Declaration>,
+    /// Import aliases resolved to indexes in the same Loaded::files. A map
+    /// consumer never has to guess a module from a relative file name.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub imports: BTreeMap<String, usize>,
     pub path: PathBuf,
     pub module: String,
     pub sha256: String,
@@ -1542,6 +1546,8 @@ fn load_impl(
         let source = node.original.unwrap_or(node.text);
         files.push(SourceFile {
             declarations: node.declarations,
+            #[cfg(not(target_arch = "wasm32"))]
+            imports: node.imports.into_iter().map(|import| import.alias).zip(node.deps).collect(),
             path: node.path,
             module: node.module,
             sha256: format!("{:x}", Sha256::digest(source.as_bytes())),

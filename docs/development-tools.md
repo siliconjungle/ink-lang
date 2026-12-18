@@ -207,7 +207,8 @@ ink build examples/generation.ink --target webgpu -o build/generation-gpu --sour
 ~~~
 
 Source builds can request adjacent [version 3 maps](https://tc39.es/ecma426/).
-The granularity is a surviving function, action or compute entry. Source
+Mappings cover surviving declarations, compute entries and unambiguous
+direct calls. Source
 positions use UTF-16 columns. The extra `x_ink` field has a generated file
 digest, checked core identity and explicit zero-based entries. A JavaScript
 file gets a `.map` sidecar. A generated Rust project gets `src/lib.rs.map`,
@@ -217,6 +218,38 @@ single-line byte offsets obtained by reading the final name and code sections.
 The GPU bundle gets maps for generated entry shaders and the top-level CPU
 sources. The sidecars can be loaded explicitly by tools without modifying
 program bytes or inserting URLs.
+
+For example, the generated JavaScript, Rust and Wasm can point to the
+`stream_v1` in `rng.stream_v1(seed,name)` on line 6 of `examples/generation.ink`.
+That points to the caller's original file and identifies the callee as
+`ink.std.random.stream_v1`. The loader supplies the resolved alias, so
+imports with the same short name remain distinguishable.
+
+A call must be unique for its caller and target in the original text,
+checked body and emitted body. The Wasm path decodes the final direct call
+instruction and resolves its function index. Other paths recognize the
+emitted call identifier in the corresponding function body. One-field
+segments stop the mapping after the identifier or instruction. A `call`
+row in `x_ink.entries` includes the linked `caller`, the callee in `linked`
+and exclusive `original_end` and `generated_end` positions. Repeated calls,
+an unsupported emitted form or a different selected core get no speculative
+call locations. A map with calls uses `declaration+call` granularity.
+
+Use an independent Node reader to check the end of every call and the digest
+of every artifact. Run from this checkout, with the Rust Wasm target installed.
+
+~~~sh
+INK_TEST_WASM=1 cargo test --locked --test development map
+node tools/verify_source_maps.mjs build/dev-maps/program.mjs build/dev-maps/rust/src/lib.rs build/dev-maps/compiled.wasm
+~~~
+
+Against `82604bbd` on an M4 Pro, the generation fixture went from 34 to
+50 JavaScript mappings and 23 to 41 Rust mappings. Six alternating runs of
+15 builds per binary and target, with one warm-up each (release, opt-level
+2, no LTO), showed median end-to-end times of 25.71 to 26.24 ms and 16.67
+to 17.13 ms respectively. Sidecars grew from 16,070 to 20,315 and 13,230
+to 18,157 bytes. The JavaScript and Rust sources generated in each pair
+were byte-identical. These are local CLI timings including startup.
 
 Mapped binary builds request preserved function boundaries. This can change
 optimization and timing. Use ordinary builds for performance measurements.

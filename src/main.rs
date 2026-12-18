@@ -2078,8 +2078,9 @@ ink train SOURCE --objective NAME --data DATA.json [--method coordinate|relaxed]
                 }
             }
             let maps=if source_map {
-                Some(verified_language::development::maps::Maps::new(
-                    captured_files.as_deref().ok_or("source mapping requires source files")?,checked)?)
+                Some(verified_language::development::maps::Maps::for_build(
+                    captured_files.as_deref().ok_or("source mapping requires source files")?,checked,
+                    input_core_sha256 == selected_core_sha256)?)
             }else{None};
             let out = arg_value(&args, "-o")?.ok_or("build requires -o OUTPUT.o")?;
             let target = arg_value(&args, "--target")?.unwrap_or_else(|| "native".into());

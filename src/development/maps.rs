@@ -1,10 +1,11 @@
-//! Version 3 source maps at declaration boundaries. Emitted locations come
+//! Version 3 source maps at declarations and surviving direct calls. Locations come
 //! from the generated file, Wasm name/code sections or per-entry shader plan.
 //! Never claim a source location for a helper with no surviving declaration.
 use super::*;
 use crate::{core::CheckedModule, modules::SourceFile};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+mod calls;
 
 struct Origin {
     file: usize,
@@ -17,6 +18,7 @@ struct Origin {
 pub struct Maps<'a> {
     files: &'a [SourceFile],
     origins: BTreeMap<String, Origin>,
+    calls: calls::Calls,
     functions: Vec<String>,
     actions: Vec<String>,
     identity: String,
@@ -45,9 +47,32 @@ fn vlq(n: i64, output: &mut String) {
     }
 }
 
-type Sites = BTreeMap<(usize, usize), String>;
+struct Site {
+    linked: String,
+    /// Caller and generated identifier width, or instruction width in Wasm.
+    call: Option<(String, usize)>,
+}
+impl Site {
+    fn declaration(linked: &str) -> Self {
+        Self {
+            linked: linked.to_owned(),
+            call: None,
+        }
+    }
+}
+type Sites = BTreeMap<(usize, usize), Site>;
 impl<'a> Maps<'a> {
     pub fn new(files: &'a [SourceFile], module: &CheckedModule) -> LangResult<Self> {
+        Self::for_build(files, module, true)
+    }
+
+    /// A separately selected implementation can preserve a declaration but
+    /// introduce a different call to the same function. Omit call locations.
+    pub fn for_build(
+        files: &'a [SourceFile],
+        module: &CheckedModule,
+        original: bool,
+    ) -> LangResult<Self> {
         let mut origins = BTreeMap::new();
         for (file, source) in files.iter().enumerate() {
             // Advance through source once even for a large generated module.
@@ -75,6 +100,11 @@ impl<'a> Maps<'a> {
         let p = module.program();
         Ok(Self {
             files,
+            calls: if original {
+                calls::collect(files, &origins, module)?
+            } else {
+                calls::Calls::new()
+            },
             origins,
             functions: p.functions.iter().map(|f| f.name.clone()).collect(),
             actions: p.actions.iter().map(|f| f.name.clone()).collect(),
@@ -91,9 +121,21 @@ impl<'a> Maps<'a> {
         let mut name_indexes = BTreeMap::new();
         let (mut y, mut x, mut file, mut line, mut col, mut name) = (0, 0, 0, 0, 0, 0);
         let mut mappings = String::new();
-        for ((gy, gx), linked) in sites {
-            let Some(origin) = self.origins.get(&linked) else {
-                continue;
+        let mut has_calls = false;
+        let mut entries = sites.into_iter().peekable();
+        while let Some(((gy, gx), Site { linked, call })) = entries.next() {
+            let matched = call.as_ref().and_then(|(caller, width)| {
+                Some((caller, width, self.calls.get(caller)?.get(&linked)?))
+            });
+            let origin = match matched {
+                Some((_, _, source)) => &source.origin,
+                None if call.is_none() => {
+                    let Some(origin) = self.origins.get(&linked) else {
+                        continue;
+                    };
+                    origin
+                }
+                None => continue,
             };
             let f = *file_indexes.entry(origin.file).or_insert_with(|| {
                 let source = &self.files[origin.file];
@@ -126,11 +168,37 @@ impl<'a> Maps<'a> {
                 vlq(a as i64 - b as i64, &mut mappings);
             }
             (x, file, line, col, name) = (gx, f, origin.line, origin.column, n);
-            rows.push(json!({"generated":[gy,gx],"source":f,"original":[line,col],"name":n,"kind":origin.kind,"linked":linked}));
+            let mut row = json!({"generated":[gy,gx],"source":f,"original":[line,col],"name":n,"kind":origin.kind,"linked":linked});
+            if let Some((caller, width, source)) = matched {
+                has_calls = true;
+                let end = gx + width;
+                row["caller"] = json!(caller);
+                row["generated_end"] = json!([gy, end]);
+                row["original_end"] = json!([line, col + source.length]);
+                // A one-field unmapped segment stops a consumer from assigning
+                // the rest of the line or binary to this source identifier.
+                if entries.peek().is_none_or(|(next, _)| *next > (gy, end)) {
+                    mappings.push(',');
+                    vlq(end as i64 - gx as i64, &mut mappings);
+                    x = end;
+                    // Terminate the group explicitly. Some consumers
+                    // (including Node 22) otherwise read past a final
+                    // one-field segment and keep the previous source.
+                    if entries.peek().is_none() {
+                        mappings.push(';');
+                    }
+                }
+            }
+            rows.push(row);
         }
+        let granularity = if has_calls {
+            "declaration+call"
+        } else {
+            "declaration"
+        };
         let map = json!({"version":3,"file":path.file_name().unwrap_or_default().to_string_lossy(),
             "sources":sources,"sourcesContent":content,"names":names,"mappings":mappings,
-            "x_ink":{"format":1,"target":kind,"granularity":"declaration","core_sha256":self.identity,
+            "x_ink":{"format":1,"target":kind,"granularity":granularity,"core_sha256":self.identity,
                 "artifact_sha256":format!("{:x}",Sha256::digest(bytes)),"entries":rows}});
         let mut file = path.as_os_str().to_owned();
         file.push(".map");
@@ -154,10 +222,11 @@ impl<'a> Maps<'a> {
                     continue;
                 };
                 if let Some(item) = number.parse::<usize>().ok().and_then(|n| items.get(n)) {
-                    sites.insert((i, line.len() - trimmed.len()), item.clone());
+                    sites.insert((i, line.len() - trimmed.len()), Site::declaration(item));
                 }
             }
         }
+        self.text_calls(&code, calls::Language::Javascript, &mut sites);
         self.publish(path, "javascript", code.as_bytes(), sites)
     }
     pub fn rust(&self, dir: &Path) -> LangResult<()> {
@@ -174,9 +243,10 @@ impl<'a> Maps<'a> {
                 continue;
             };
             if let Some(name) = rust_name(symbol) {
-                sites.insert((i, line.len() - trimmed.len()), name.to_owned());
+                sites.insert((i, line.len() - trimmed.len()), Site::declaration(name));
             }
         }
+        self.text_calls(&code, calls::Language::Rust, &mut sites);
         self.publish(&path, "rust", code.as_bytes(), sites)
     }
     /// Preserve functions when building a debug map. No host exports are added.
@@ -209,11 +279,7 @@ impl<'a> Maps<'a> {
                         }
                     }
                 }
-                Payload::CodeSectionEntry(body) => functions.push(
-                    body.get_operators_reader()
-                        .map_err(|e| e.to_string())?
-                        .original_position(),
-                ),
+                Payload::CodeSectionEntry(body) => functions.push(body),
                 Payload::CustomSection(section) => {
                     if let KnownCustom::Name(reader) = section.as_known() {
                         for group in reader {
@@ -234,9 +300,28 @@ impl<'a> Maps<'a> {
             }
         }
         let mut sites = Sites::new();
-        for (i, offset) in functions.into_iter().enumerate() {
+        for (i, body) in functions.into_iter().enumerate() {
             if let Some(name) = names.get(&(i + imports)) {
-                sites.insert((0, offset), name.clone());
+                let mut code = body.get_operators_reader().map_err(|e| e.to_string())?;
+                sites.insert((0, code.original_position()), Site::declaration(name));
+                let Some(targets) = self.calls.get(name) else {
+                    continue;
+                };
+                let mut hits = calls::Body::default();
+                while !code.eof() {
+                    let offset = code.original_position();
+                    if let wasmparser::Operator::Call { function_index } =
+                        code.read().map_err(|e| e.to_string())?
+                    {
+                        if let Some(target) = names
+                            .get(&(function_index as usize))
+                            .filter(|k| targets.contains_key(*k))
+                        {
+                            hits.record(target, (0, offset), code.original_position() - offset);
+                        }
+                    }
+                }
+                hits.finish(name, &mut sites);
             }
         }
         if !self.origins.is_empty() && sites.is_empty() {
@@ -297,7 +382,7 @@ impl<'a> Maps<'a> {
                     let mut sites = Sites::new();
                     for (i, line) in text.lines().enumerate() {
                         if let Some(column) = line.find("@compute") {
-                            sites.insert((i, column), name.to_owned());
+                            sites.insert((i, column), Site::declaration(name));
                         }
                     }
                     self.publish(&path, "wgsl", text.as_bytes(), sites)?;
