@@ -29,6 +29,15 @@ requires separately. All profiles can use a trusted prebuilt `--binary`.
 The installer streams committed Git blobs and hashes files in chunks.
 It records the selected profile in the distribution manifest.
 
+For scale, one Apple Silicon build occupied about 47 MiB for the compiler,
+164 MiB for the tools profile and 2.1 GiB for the full profile. These were
+local filesystem measurements using the same executable with its guest.
+The full manifest contained 267,692 file hashes. Streaming the manifest
+reproduced every hash with a 72 MiB peak for that step in isolation.
+The Git subprocess, Python dependency installation and the compiler build
+have separate memory costs. These measurements describe authoring tools.
+They do not set the size of a distributed application.
+
 ~~~sh
 python3 tools/install.py --profile compiler --prefix ./build/player-cli --binary ./target/release/ink
 python3 tools/install.py --profile tools --prefix ./build/author-cli --binary ./target/release/ink
