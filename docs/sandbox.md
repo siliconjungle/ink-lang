@@ -7,6 +7,12 @@ initialization, restore and execution all run inside one metered WebAssembly
 instance. Only the prebuilt guest is a Wasm module. Ordinary development
 commands, the filesystem loader and generated native code remain trusted paths.
 
+For [signed releases](package-registry.md), append
+`--source SOURCE --trust TRUST.json --cache CACHE` to inspect, run, replay or
+bench. The host verifies the same immutable input bytes before starting the
+guest. Explicit `--offline` can replace the source while the cached catalog
+is fresh. A valid signature cannot increase the permissions in a host policy.
+
 ## Build and try it
 
 ~~~sh

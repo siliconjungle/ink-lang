@@ -1,0 +1,585 @@
+//! Offline trust, policy, storage and sandbox admission regressions. The live
+//! loopback GET/conditional PUT test is in tools/check_package_registry.py.
+use semver::VersionReq;
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeMap, fs, path::PathBuf, process::Command};
+use verified_language::{
+    package_registry::*,
+    packages::{self, Archive},
+    sandbox,
+};
+
+const START: u64 = 1_900_000_000;
+const TTL: u64 = 90;
+const NAME: &str = "sample.counter";
+struct Temp(PathBuf);
+impl Temp {
+    fn new() -> Self {
+        let mut random = [0; 12];
+        getrandom::fill(&mut random).unwrap();
+        let path = std::env::temp_dir().join(format!("ink-registry-{:x}", Sha256::digest(random)));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+struct Fixture {
+    temp: Temp,
+    authority: KeyFile,
+    author: KeyFile,
+    source: Directory,
+    trust: Trust,
+    bytes: Vec<u8>,
+    proof: Attestation,
+}
+fn archive() -> Archive {
+    packages::open("examples/packages/counter".as_ref(), None).unwrap()
+}
+fn grant(name: &str, author: &KeyFile) -> Change {
+    Change::Grant(Grant {
+        package: name.into(),
+        publisher: author.public_key(),
+    })
+}
+impl Fixture {
+    fn new() -> Self {
+        let temp = Temp::new();
+        let authority = KeyFile::generate(&temp.0.join("operator")).unwrap();
+        let author = KeyFile::generate(&temp.0.join("publisher")).unwrap();
+        let base = temp.0.join("one");
+        let trust = Directory::initialize(&base, "community.random".into(), &authority, START, TTL)
+            .unwrap();
+        let source = Directory::open(&base).unwrap();
+        let bytes = serde_json::to_vec(&archive()).unwrap();
+        let proof = Attestation::sign(&bytes, &author).unwrap();
+        Self {
+            temp,
+            authority,
+            author,
+            source,
+            trust,
+            bytes,
+            proof,
+        }
+    }
+    fn publish(&self) -> SignedCatalog {
+        self.source
+            .update(
+                &self.authority,
+                START,
+                None,
+                grant(NAME, &self.author),
+                None,
+            )
+            .unwrap();
+        self.source
+            .update(
+                &self.authority,
+                START,
+                None,
+                Change::Publish(self.proof.clone()),
+                Some(&self.bytes),
+            )
+            .unwrap()
+    }
+    fn connect(&self) -> Client<'_> {
+        Client::connect(
+            Some(&self.source),
+            &self.trust,
+            &self.temp.0.join("cache"),
+            START,
+        )
+        .unwrap()
+    }
+}
+#[test]
+fn immutable_content_and_local_key_boundaries() {
+    let f = Fixture::new();
+    assert!(KeyFile::generate(&f.temp.0.join("operator")).is_err());
+    assert!(KeyFile::generate(&f.temp.0.join("one/private")).is_err());
+    assert_eq!(
+        KeyFile::open(&f.temp.0.join("operator"))
+            .unwrap()
+            .public_key(),
+        f.authority.public_key()
+    );
+    assert!(f.source.archive("../outside", 10).is_err());
+    let before = f.source.catalog().unwrap().unwrap();
+    assert!(f
+        .source
+        .update(
+            &f.authority,
+            START,
+            None,
+            Change::Publish(f.proof.clone()),
+            Some(&f.bytes)
+        )
+        .is_err());
+    assert!(f
+        .source
+        .update(&f.author, START, None, grant(NAME, &f.author), None)
+        .is_err());
+    assert_eq!(f.source.catalog().unwrap().unwrap(), before);
+    let published = f.publish();
+    assert!(f.source.put_catalog(Some(&before), &before).is_err());
+    assert!(f
+        .source
+        .update(
+            &f.authority,
+            START,
+            None,
+            Change::Publish(f.proof.clone()),
+            Some(&f.bytes)
+        )
+        .is_err());
+    assert_eq!(
+        published.to_bytes().unwrap(),
+        f.source.catalog().unwrap().unwrap()
+    );
+    assert!(f
+        .source
+        .put_archive(&f.proof.release.sha256, b"damaged")
+        .is_err());
+    let mut amended = f.bytes.clone();
+    amended.push(b' ');
+    assert!(f.proof.check_bytes(&amended).is_err());
+    let mut forged = f.proof.clone();
+    forged.release.bytes += 1;
+    assert!(forged.authenticate().is_err());
+    let mut wrong_key = f.proof.clone();
+    wrong_key.release.publisher = f.authority.public_key();
+    assert!(wrong_key.authenticate().is_err());
+    let mut duplicate = serde_json::to_string(&f.proof).unwrap();
+    duplicate.insert_str(1, "\"signature\":\"x\",");
+    assert!(Attestation::from_bytes(duplicate.as_bytes()).is_err());
+    assert!(Attestation::from_bytes(&vec![0; MAX_ATTESTATION + 1]).is_err());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let file = f.temp.0.join("operator");
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        symlink(&file, f.temp.0.join("alias")).unwrap();
+        assert!(KeyFile::open(&f.temp.0.join("alias")).is_err());
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(KeyFile::open(&file).is_err());
+    }
+}
+#[test]
+fn rejects_expiry_conflicting_history_downgrade_and_cross_scope_replay() {
+    let f = Fixture::new();
+    let latest = f.publish();
+    let authorize = |head: &SignedCatalog, trust: &Trust, now, old: Option<&SignedCatalog>| {
+        head.clone().verify(trust, now, old)
+    };
+    assert!(authorize(&latest, &f.trust, START - 1, None).is_err());
+    assert!(authorize(&latest, &f.trust, START + TTL, None).is_err());
+    let mut narrow = f.trust.clone();
+    narrow.max_age_seconds = 1;
+    assert!(authorize(&latest, &narrow, START + 1, None).is_err());
+    narrow = f.trust.clone();
+    narrow.min_sequence = 4;
+    assert!(authorize(&latest, &narrow, START, None).is_err());
+    narrow = f.trust.clone();
+    narrow.registry = "elsewhere".into();
+    assert!(authorize(&latest, &narrow, START, None).is_err());
+    narrow = f.trust.clone();
+    narrow.authority = f.author.public_key();
+    assert!(authorize(&latest, &narrow, START, None).is_err());
+    let mut tampered = latest.clone();
+    tampered.catalog.expires += 1;
+    assert!(authorize(&tampered, &f.trust, START, None).is_err());
+    let newer = latest
+        .change(&f.authority, START + 1, TTL, Change::Renew)
+        .unwrap();
+    let fork = latest
+        .change(&f.authority, START + 1, TTL + 1, Change::Renew)
+        .unwrap();
+    assert!(authorize(&newer, &f.trust, START + 2, Some(&latest)).is_ok());
+    assert!(authorize(&fork, &f.trust, START + 2, Some(&newer)).is_err());
+    assert!(authorize(&latest, &f.trust, START + 2, Some(&newer)).is_err());
+    let restored = latest
+        .change(&f.authority, START + TTL + 10, TTL, Change::Renew)
+        .unwrap();
+    assert!(authorize(&restored, &f.trust, START + TTL + 11, Some(&latest)).is_ok());
+    let revoked = latest
+        .change(
+            &f.authority,
+            START,
+            TTL,
+            Change::RevokePublisher(f.author.public_key()),
+        )
+        .unwrap();
+    let rewrite = newer
+        .change(&f.authority, START + 2, TTL, Change::Renew)
+        .unwrap();
+    assert!(authorize(&rewrite, &f.trust, START + 3, Some(&revoked)).is_err());
+}
+#[test]
+fn moving_a_mirror_keeps_revocations_and_offline_freshness() {
+    let f = Fixture::new();
+    f.publish();
+    let cache = f.temp.0.join("cache");
+    let dest = Directory::create(&f.temp.0.join("moved")).unwrap();
+    let client = f.connect();
+    assert_eq!(mirror(&client, &dest).unwrap(), 1);
+    let v = VersionReq::parse("^1.0").unwrap();
+    let (bytes, receipt) = client.fetch(NAME, &v, None).unwrap();
+    assert_eq!(bytes, f.bytes);
+    assert_eq!(receipt.release, f.proof.release);
+    assert!(client
+        .fetch(
+            NAME,
+            &VersionReq::parse("=2").unwrap(),
+            Some(&receipt.release.sha256)
+        )
+        .is_err());
+    let offline = Client::connect(None, &f.trust, &cache, START + 1).unwrap();
+    assert_eq!(offline.fetch(NAME, &v, None).unwrap().0, f.bytes);
+    assert!(offline.ensure_fresh(START + TTL).is_err());
+    assert!(Client::connect(None, &f.trust, &cache, START + TTL).is_err());
+    let objects = fs::read_dir(f.temp.0.join("moved/objects"))
+        .unwrap()
+        .count();
+    assert_eq!(objects, 1);
+    f.source
+        .update(
+            &f.authority,
+            START + 1,
+            None,
+            Change::RevokeArchive(f.proof.release.sha256.clone()),
+            None,
+        )
+        .unwrap();
+    let revoked = Client::connect(Some(&f.source), &f.trust, &cache, START + 1).unwrap();
+    assert!(revoked
+        .fetch(NAME, &v, None)
+        .unwrap_err()
+        .contains("revoked"));
+    assert!(Client::connect(Some(&dest), &f.trust, &cache, START + 2).is_err());
+    let offline = Client::connect(None, &f.trust, &cache, START + 2).unwrap();
+    assert!(offline.catalog().verify_archive(&bytes).is_err());
+    assert!(client
+        .verify_archive(&bytes)
+        .unwrap_err()
+        .contains("checkpoint changed"));
+    assert!(client
+        .fetch(NAME, &v, None)
+        .unwrap_err()
+        .contains("checkpoint changed"));
+    assert_eq!(mirror(&revoked, &dest).unwrap(), 0);
+    assert!(mirror(&client, &dest).is_err());
+    let mut other = f.trust.clone();
+    other.registry = "new".into();
+    assert!(Client::connect(None, &other, &cache, START + 2).is_err());
+}
+#[test]
+fn authorization_covers_every_locked_unit_and_rechecks_local_policy() {
+    let f = Fixture::new();
+    let child = archive().root;
+    let mut parent = child.clone();
+    parent.manifest.name = "sample.derived".into();
+    parent.manifest.dependencies =
+        serde_json::from_str(r#"{"dep":{"name":"sample.counter","version":"^1"}}"#).unwrap();
+    let author = KeyFile::generate(&f.temp.0.join("other")).unwrap();
+    let bundle = |child| {
+        serde_json::to_vec(
+            &Archive::new(parent.clone(), BTreeMap::from([(NAME.into(), child)])).unwrap(),
+        )
+        .unwrap()
+    };
+    let bytes = bundle(child.clone());
+    let proof = Attestation::sign(&bytes, &author).unwrap();
+    let publish = |a: Attestation, b: &[u8]| {
+        f.source
+            .update(&f.authority, START, None, Change::Publish(a), Some(b))
+    };
+    f.source
+        .update(
+            &f.authority,
+            START,
+            None,
+            grant("sample.derived", &author),
+            None,
+        )
+        .unwrap();
+    assert!(publish(proof.clone(), &bytes).is_err());
+    f.publish();
+    let mut altered = child;
+    altered
+        .sources
+        .get_mut("lib.ink")
+        .unwrap()
+        .push_str("// change\n");
+    let unapproved = bundle(altered);
+    assert!(publish(
+        Attestation::sign(&unapproved, &author).unwrap(),
+        &unapproved
+    )
+    .is_err());
+    let head = publish(proof, &bytes).unwrap();
+    let mut policy = f.trust.clone();
+    policy.allow.push(Grant {
+        package: "sample.derived".into(),
+        publisher: author.public_key(),
+    });
+    assert!(head
+        .clone()
+        .verify(&policy, START, None)
+        .unwrap()
+        .verify_archive(&bytes)
+        .is_err());
+    policy.allow.clear();
+    policy.blocked_archives.push(f.proof.release.sha256.clone());
+    assert!(head
+        .clone()
+        .verify(&policy, START, None)
+        .unwrap()
+        .verify_archive(&bytes)
+        .is_err());
+    assert!(head
+        .verify(&f.trust, START, None)
+        .unwrap()
+        .verify_archive(&bytes)
+        .is_ok());
+    f.source
+        .update(
+            &f.authority,
+            START,
+            None,
+            Change::RevokePublisher(f.author.public_key()),
+            None,
+        )
+        .unwrap();
+    let client = f.connect();
+    assert_eq!(client.catalog().entries().count(), 0);
+    assert!(client
+        .catalog()
+        .verify_archive(&bytes)
+        .unwrap_err()
+        .contains("dependency"));
+    assert!(f
+        .source
+        .update(
+            &f.authority,
+            START,
+            None,
+            grant("sample.new", &f.author),
+            None
+        )
+        .is_err());
+}
+
+#[cfg(feature = "registry-http")]
+#[test]
+fn transports_reject_unscoped_secrets_and_insecure_networks() {
+    for url in [
+        "http://example.invalid/",
+        "https://user@example.invalid/",
+        "https://example.invalid?key=abc",
+        "https://example.invalid/#redirect",
+        "file:///some/path",
+        "https://example.invalid/\n",
+    ] {
+        assert!(Http::new(url, None).is_err(), "{url}");
+    }
+    assert!(Http::new("http://127.0.0.1:4567/path", Some("unavailable")).is_err());
+    assert!(Http::new("https://example.invalid/", Some("a\rb")).is_err());
+    let transport = Http::new("https://example.invalid/path", None).unwrap();
+    assert!(transport.archive("../file", 4).is_err());
+}
+
+#[test]
+fn sandbox_rechecks_cached_bytes_before_opening_state() {
+    let temp = Temp::new();
+    let root = temp.0.join("registry");
+    let file = temp.0.join("pkg.inkpkg");
+    let trust = temp.0.join("trust.json");
+    let cache = temp.0.join("cache");
+    let state = temp.0.join("state.json");
+    let authority = KeyFile::generate(&temp.0.join("authority")).unwrap();
+    let author = KeyFile::generate(&temp.0.join("signer")).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let policy = Directory::initialize(&root, "scope".into(), &authority, now, 3600).unwrap();
+    fs::write(&trust, serde_json::to_vec(&policy).unwrap()).unwrap();
+    let source = Directory::open(&root).unwrap();
+    source
+        .update(&authority, now, None, grant(NAME, &author), None)
+        .unwrap();
+    let bytes = serde_json::to_vec(&archive()).unwrap();
+    fs::write(&file, &bytes).unwrap();
+    source
+        .update(
+            &authority,
+            now,
+            None,
+            Change::Publish(Attestation::sign(&bytes, &author).unwrap()),
+            Some(&bytes),
+        )
+        .unwrap();
+    let invoke = |offline| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ink"));
+        cmd.args(["sandbox", "run"])
+            .arg(&file)
+            .args([
+                "examples/packages/counter/host-policy.json",
+                "examples/packages/counter/calls.json",
+                "--state",
+            ])
+            .arg(&state)
+            .arg("--trust")
+            .arg(&trust)
+            .arg("--cache")
+            .arg(&cache);
+        if offline {
+            cmd.arg("--offline");
+        } else {
+            cmd.arg("--source").arg(&root);
+        }
+        cmd.output().unwrap()
+    };
+    let before = if sandbox::available() {
+        let run = invoke(false);
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+        assert_eq!(
+            report["provenance"]["release"]["publisher"],
+            author.public_key()
+        );
+        fs::read(&state).unwrap()
+    } else {
+        fs::write(&state, b"untouched").unwrap();
+        b"untouched".to_vec()
+    };
+    source
+        .update(
+            &authority,
+            now,
+            None,
+            Change::RevokePublisher(author.public_key()),
+            None,
+        )
+        .unwrap();
+    for offline in [false, true] {
+        let denied = invoke(offline);
+        assert!(!denied.status.success());
+        assert!(
+            String::from_utf8_lossy(&denied.stderr).contains("revoked"),
+            "{}",
+            String::from_utf8_lossy(&denied.stderr)
+        );
+        assert_eq!(fs::read(&state).unwrap(), before);
+    }
+}
+
+#[test]
+fn parallel_checks_reject_a_bad_author_signature_even_under_a_valid_catalog_signature() {
+    let f = Fixture::new();
+    let mut head = f.publish();
+    let mut bytes = archive();
+    for revision in 1..=5 {
+        bytes.root.manifest.version.patch = revision;
+        let data = serde_json::to_vec(&bytes).unwrap();
+        head.catalog
+            .releases
+            .push(Attestation::sign(&data, &f.author).unwrap());
+    }
+    head.signature = f
+        .authority
+        .sign(&head.catalog.signing_bytes().unwrap())
+        .unwrap();
+    let mut trust = f.trust.clone();
+    for workers in [1, 2, 4, 16] {
+        trust.signature_workers = workers;
+        let verified = head.clone().verify(&trust, START, None).unwrap();
+        assert_eq!(verified.entries().count(), 6);
+        let newest = verified.select(NAME, &VersionReq::STAR).unwrap();
+        assert_eq!(newest.release.package.version.patch, 5);
+        let mut damaged = head.clone();
+        // Leave the selected newest package alone. A bad signature elsewhere
+        // in the signed catalog must fail every worker configuration.
+        damaged.catalog.releases[2].signature = head.catalog.releases[3].signature.clone();
+        damaged.signature = f
+            .authority
+            .sign(&damaged.catalog.signing_bytes().unwrap())
+            .unwrap();
+        assert!(damaged.verify(&trust, START, None).is_err());
+    }
+    for invalid in [0, 17, 255] {
+        trust.signature_workers = invalid;
+        assert!(head.clone().verify(&trust, START, None).is_err());
+    }
+}
+
+#[test]
+fn structural_budgets_count_metadata_but_leave_source_text_intact() {
+    let f = Fixture::new();
+    let many_elements = br#"["", "#.iter().copied().cycle().take(4_000_000).collect::<Vec<_>>();
+    assert!(Attestation::sign(&many_elements, &f.author)
+        .unwrap_err()
+        .contains("structure limit"));
+    let mut a = archive();
+    a.root
+        .sources
+        .get_mut("lib.ink")
+        .unwrap()
+        .push_str(&format!("// {}", "{{[,:\"\\".repeat(140_000)));
+    let b = serde_json::to_vec(&a).unwrap();
+    assert!(Attestation::sign(&b, &f.author).is_ok());
+}
+
+#[test]
+fn vendor_is_explicit_atomic_and_usable_by_the_offline_package_resolver() {
+    let f = Fixture::new();
+    f.publish();
+    let client = f.connect();
+    let dir = f.temp.0.join("custom-dependency-folder");
+    let receipt = client.vendor(NAME, &VersionReq::STAR, None, &dir).unwrap();
+    assert_eq!(receipt.release, f.proof.release);
+    assert_eq!(fs::read(dir.join(".ink-archive.inkpkg")).unwrap(), f.bytes);
+    assert!(client.vendor(NAME, &VersionReq::STAR, None, &dir).is_err());
+    let linked = packages::resolve("examples/packages/summary".as_ref(), Some(&dir)).unwrap();
+    assert_eq!(
+        linked.dependencies[NAME].pin().unwrap(),
+        archive().root.pin().unwrap()
+    );
+    let dep = &linked.dependencies[NAME];
+    assert_eq!(dep.sources, archive().root.sources);
+    assert!(linked
+        .compile(verified_language::modules::ModuleLimits::DEVELOPMENT)
+        .is_ok());
+    let mut reserved = archive();
+    reserved
+        .root
+        .sources
+        .insert("NUL.ink".into(), "module Reserved;".into());
+    reserved.root.manifest.files.push("NUL.ink".into());
+    reserved.root.manifest.version.patch = 1;
+    let bytes = serde_json::to_vec(&reserved).unwrap();
+    let proof = Attestation::sign(&bytes, &f.author).unwrap();
+    f.source
+        .update(
+            &f.authority,
+            START,
+            None,
+            Change::Publish(proof),
+            Some(&bytes),
+        )
+        .unwrap();
+    let bad = f.temp.0.join("incomplete");
+    assert!(f
+        .connect()
+        .vendor(NAME, &VersionReq::STAR, None, &bad)
+        .is_err());
+    assert!(!bad.exists());
+}

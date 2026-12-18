@@ -137,7 +137,9 @@ remains available without becoming the default.
 searchable examples, incremental reload, tests and source maps.
 
 [Offline packages](docs/packages.md) provide versioned dependencies, explicit exports,
-checked public interfaces and portable source archives. Use `ink module-limits`
+checked public interfaces and portable source archives.
+[Signed catalogs](docs/package-registry.md) support publisher verification,
+mirroring and revocation on storage you choose. Use `ink module-limits`
 for the source and executable limits of this build. See [sandboxing](docs/sandbox.md)
 for metered execution and [portable data](docs/portable-data.md) for schema upgrades.
 [Generation](docs/generation.md) covers named streams, constraint search and

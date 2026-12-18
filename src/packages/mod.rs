@@ -128,7 +128,7 @@ fn ident(key: &str) -> bool {
             .enumerate()
             .all(|(i, c)| c.is_ascii_alphabetic() || c == b'_' || (i > 0 && c.is_ascii_digit()))
 }
-fn valid_name(key: &str) -> bool {
+pub(crate) fn valid_name(key: &str) -> bool {
     key.len() <= 96 && key.split('.').all(ident) && !key.bytes().any(|c| c.is_ascii_uppercase())
 }
 fn source_path(key: &str) -> bool {
@@ -167,9 +167,10 @@ impl Manifest {
                 self.name
             ));
         }
+        let exported=self.exports.iter().collect::<BTreeSet<_>>();
         if self.exports.len() > ink_core::core::MAX_DECLARATIONS
             || self.exports.iter().any(|k| !ident(k))
-            || self.exports.iter().collect::<BTreeSet<_>>().len() != self.exports.len()
+            || exported.len() != self.exports.len()
         {
             return Err(format!("{}: invalid or duplicate export", self.name));
         }
@@ -184,7 +185,7 @@ impl Manifest {
         let mut used = BTreeSet::new();
         for (name, schema) in &self.schemas {
             let key = schema.key.as_ref().unwrap_or(name);
-            if !self.exports.contains(name)
+            if !exported.contains(name)
                 || !ident(key)
                 || !used.insert(key)
                 || schema.version == 0

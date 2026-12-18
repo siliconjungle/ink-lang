@@ -89,9 +89,19 @@ fn print(v: impl Serialize) -> Result<()> {
     Ok(())
 }
 pub fn command(args: &[String]) -> Result<()> {
-    let usage="ink sandbox status | inspect ARCHIVE | run ARCHIVE POLICY CALLS [--state SAVE] [--record TRACE] | replay ARCHIVE POLICY TRACE | bench ARCHIVE POLICY CALLS [--repeat N]";
+    let first = args
+        .iter()
+        .position(|s| {
+            matches!(
+                s.as_str(),
+                "--source" | "--cache" | "--trust" | "--offline" | "--token-env"
+            )
+        })
+        .unwrap_or(args.len());
+    let (args, access) = args.split_at(first);
+    let usage="ink sandbox status | inspect ARCHIVE | run ARCHIVE POLICY CALLS [--state SAVE] [--record TRACE] | replay ARCHIVE POLICY TRACE | bench ARCHIVE POLICY CALLS [--repeat N] [--trust FILE --cache DIR (--source DIR_OR_URL | --offline)]";
     let op = args.first().ok_or(usage)?.as_str();
-    if op == "status" && args.len() == 1 {
+    if op == "status" && args.len() == 1 && access.is_empty() {
         return print(
             serde_json::json!({"available":available(),"guest_sha256":available().then(guest_digest),"limits":Limits::default()}),
         );
@@ -99,9 +109,11 @@ pub fn command(args: &[String]) -> Result<()> {
     let path = args.get(1).ok_or(usage)?;
     if op == "inspect" && args.len() == 2 {
         let limits = Limits::default();
-        let (report, usage) = inspect(&read(path, limits.archive_bytes as usize)?, &limits)?;
+        let bytes = read(path, limits.archive_bytes as usize)?;
+        let provenance = crate::package_registry::gate(access, &bytes)?;
+        let (report, usage) = inspect(&bytes, &limits)?;
         return print(
-            serde_json::json!({"report":report,"usage":usage,"guest_sha256":guest_digest()}),
+            serde_json::json!({"report":report,"provenance":provenance,"usage":usage,"guest_sha256":guest_digest()}),
         );
     }
     if !matches!(op, "run" | "bench" | "replay") || args.len() < 4 {
@@ -126,6 +138,7 @@ pub fn command(args: &[String]) -> Result<()> {
     if state.is_some() && state == record {
         return Err("save and recording must be separate files".into());
     }
+    let provenance = crate::package_registry::gate(access, &bytes)?;
     let start = Instant::now();
     let mut session = Session::new(&bytes, policy)?;
     let startup_us = start.elapsed().as_micros();
@@ -192,7 +205,7 @@ pub fn command(args: &[String]) -> Result<()> {
         let mut sorted = timings.clone();
         sorted.sort_unstable();
         return print(
-            serde_json::json!({"startup_us":startup_us,"prepare":session.preparation(),
+            serde_json::json!({"provenance":provenance,"startup_us":startup_us,"prepare":session.preparation(),
             "calls":timings.len(),"median_us":sorted[sorted.len()/2],"p95_us":sorted[(sorted.len()-1)*95/100],
             "us":timings,"usage":meters,"final_save_sha256":digest(session.save())?}),
         );
@@ -213,6 +226,6 @@ pub fn command(args: &[String]) -> Result<()> {
         write(file, session.save())?;
     }
     print(
-        serde_json::json!({"replayed":op=="replay","observations":trace.observations,"usage":meters,"pending_events":session.save().pending.len()}),
+        serde_json::json!({"provenance":provenance,"replayed":op=="replay","observations":trace.observations,"usage":meters,"pending_events":session.save().pending.len()}),
     )
 }

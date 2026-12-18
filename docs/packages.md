@@ -100,4 +100,6 @@ checked program. The interface alone cannot authorize executable code.
 The lock provides reproducibility relative to known pins. An attacker can
 replace both an archive and its included pins. Verify the whole archive against
 a trusted external digest or an authenticated catalog before granting it rights.
-The local publisher does not provide remote identity, signing or moderation.
+For portable signing, hosted catalogs, mirrors and revocation, use the
+[package registry](package-registry.md). The offline workspace publisher
+retains its original behavior.

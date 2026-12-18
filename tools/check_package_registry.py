@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Local CLI and HTTP interoperability test. Publishes only to ephemeral loopback storage."""
+from hashlib import sha256
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import re
+from subprocess import run
+import sys
+from tempfile import TemporaryDirectory
+from threading import Thread
+
+ROOT = Path(__file__).resolve().parents[1]
+ENTRY = ROOT / "examples/packages/counter"
+PREFIX = "/arbitrary/deep/base/"
+HEAD = PREFIX + "catalog.json"
+
+
+def tag(data):
+    return '"' + sha256(data).hexdigest() + '"'
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def finish_request(self, code, body=b"", extra=None):
+        self.send_response(code)
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self.server.ops.append(("GET", self.path))
+        if self.path.startswith("/redirect/"):
+            return self.finish_request(302, extra={"Location": HEAD})
+        if self.path.startswith("/too-large/"):
+            self.send_response(200)
+            self.send_header("Content-Length", str(64 << 20))
+            self.end_headers()
+            return
+        if self.path.startswith("/bad/"):
+            return self.finish_request(200, b"unsigned")
+        if self.headers.get("Authorization"):
+            return self.finish_request(403)
+        data = self.server.objects.get(self.path)
+        if data is None:
+            return self.finish_request(404)
+        return self.finish_request(200, data, {"ETag": tag(data)})
+
+    def do_PUT(self):
+        self.server.ops.append(("PUT", self.path))
+        if self.path != HEAD and not re.fullmatch(PREFIX + r"objects/[a-f0-9]{64}\.inkpkg", self.path):
+            return self.finish_request(403)
+        size = int(self.headers.get("Content-Length", "-1"))
+        if not 0 < size <= 32 << 20:
+            return self.finish_request(400)
+        incoming = self.rfile.read(size)
+        old = self.server.objects.get(self.path)
+        if self.headers.get("If-None-Match") == "*":
+            if old is not None:
+                return self.finish_request(412)
+        elif old is None or self.headers.get("If-Match") != tag(old) or self.path != HEAD:
+            return self.finish_request(412)
+        if self.path == HEAD and self.server.conflict:
+            return self.finish_request(412)
+        self.server.objects[self.path] = incoming
+        return self.finish_request(201)
+
+
+# This verifier has no dependency on the Rust signer, key files or serde.
+VERIFY = r"""
+const {createPublicKey,verify}=require('node:crypto');
+const assert=require('node:assert/strict');
+const data=JSON.parse(require('node:fs').readFileSync(0,'utf8'));
+function check(prefix,body,id,sig){
+  const key=createPublicKey({key:Buffer.from('302a300506032b6570032100'+id,'hex'),format:'der',type:'spki'});
+  const message=Buffer.concat([Buffer.from('ink.'+prefix+'.v1\0'),Buffer.from(JSON.stringify(body))]);
+  const signature=Buffer.from(sig,'hex');
+  assert(verify(null,message,key,signature));
+  message[0]^=1;
+  assert(!verify(null,message,key,signature));
+}
+check('catalog',data.catalog,data.catalog.authority,data.signature);
+for(const {release,signature} of data.catalog.releases)
+    check('release',release,release.publisher,signature);
+"""
+
+
+def exercise(ink, base, server):
+    def call(*args, reject=None, raw=False):
+        output = run([ink, *map(str, args)], cwd=ROOT, capture_output=True, timeout=90)
+        if reject is not None:
+            assert output.returncode and reject in output.stderr.decode(), (args[:2], output.stderr[:240])
+            return
+        assert output.returncode == 0, (args[:2], output.stderr[:240])
+        return output.stdout.decode().strip() if raw else json.loads(output.stdout)
+
+    address = f"http://127.0.0.1:{server.server_port}"
+    mirror = address + PREFIX.rstrip("/")
+    registry, seed, author, trust = [base / key for key in ("public", "operator", "author", "trust.json")]
+    archive, proof, copy = [base / key for key in ("sample.inkpkg", "proof.json", "copy.inkpkg")]
+    root = ["--root", seed]
+    access = ["--cache", base / "publisher-cache", "--trust", trust, "--source", registry]
+    policy = ["--trust", trust, "--cache", base / "reader-cache"]
+    remote = [*policy, "--source", mirror]
+    call("package", "pack", ENTRY, "-o", archive, raw=True)
+    identity = call("registry", "keygen", seed, raw=True)
+    publisher = call("registry", "keygen", author, raw=True)
+    assert identity != publisher and len(identity) == len(publisher) == 64
+    call("registry", "init", registry, "--id", "test.scope", *root, "-o", trust)
+    call("registry", "grant", registry, "sample.counter", publisher, *root)
+    call("registry", "sign", archive, "--key", author, "-o", proof)
+    call("registry", "publish", registry, archive, "--signature", proof, *root)
+    # Arbitrary files in the working tree are never traversed during mirror.
+    (registry / "not-public.txt").write_text("omit")
+    answer = call("registry", "mirror", mirror, *access)
+    assert answer["active_objects"] == 1 and len(server.objects) == 2
+    assert [path for op, path in server.ops if op == "PUT"][-1] == HEAD
+    prior = server.objects[HEAD]
+    run(["node", "-e", VERIFY], input=prior, check=True)
+    result = call("registry", "list", "counter", *remote)
+    assert len(result["releases"]) == 1
+    digest = sha256(archive.read_bytes()).hexdigest()
+    assert result["releases"][0]["sha256"] == digest
+    opts = ["registry", "fetch", "sample.counter", "^1", "--sha256", digest]
+    object_name = PREFIX + "objects/" + digest + ".inkpkg"
+    server.objects[object_name] = b"X" + archive.read_bytes()[1:]
+    call(*opts, *remote, "-o", copy, reject="does not match")
+    assert not copy.exists()
+    server.objects[object_name] = archive.read_bytes()
+    call(*opts, *remote, "-o", copy)
+    assert copy.read_bytes() == archive.read_bytes()
+    downloaded = len(server.ops)
+    call(*opts, *policy, "--offline", "-o", base / "offline.inkpkg")
+    assert len(server.ops) == downloaded
+    for path, diagnostic in [("/too-large", "byte limit"), ("/bad", "invalid registry object"), ("/redirect", "302")]:
+        before = len(server.ops)
+        call("registry", "list", *policy, "--source", address + path, reject=diagnostic)
+        assert len(server.ops) == before + 1
+    if call("sandbox", "status")["available"]:
+        inspected = call("sandbox", "inspect", copy, *remote)
+        assert inspected["provenance"]["release"]["publisher"] == publisher
+    call("registry", "renew", registry, *root)
+    server.conflict = True
+    call("registry", "mirror", mirror, *access, reject="changed during upload")
+    assert server.objects[HEAD] == prior
+    server.conflict = False
+    call("registry", "mirror", mirror, *access)
+    call("registry", "revoke", registry, "publisher", publisher, *root)
+    assert call("registry", "mirror", mirror, *access)["active_objects"] == 0
+    call("registry", "verify", copy, *remote, reject="revoked")
+    call("registry", "verify", copy, *policy, "--offline", reject="revoked")
+    server.objects[HEAD] = prior
+    call("registry", "verify", copy, *remote, reject="rollback")
+    call("sandbox", "inspect", copy, *policy, "--offline", reject="revoked")
+    print(json.dumps(dict(independent_verification="Node Ed25519", requests=len(server.ops),
+                         content=digest, published_objects=2, revocation=True, rollback=True)))
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        raise SystemExit("usage: python3 tools/check_package_registry.py INK_BINARY")
+    with TemporaryDirectory(prefix="ink-http-") as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Handler) as host:
+        host.objects, host.ops, host.conflict = {}, [], False
+        thread = Thread(target=host.serve_forever, daemon=True)
+        thread.start()
+        try:
+            exercise(str(Path(sys.argv[1]).resolve()), Path(tmp), host)
+        finally:
+            host.shutdown()
+            thread.join()

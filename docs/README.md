@@ -4,6 +4,7 @@
 
 ## Start here
 
+- [Signed package catalogs, mirrors and revocation](package-registry.md).
 - [Trusted applications](applications.md), [device validation and deployment](application-targets.md).
 - [Development tools, language server and source maps](development-tools.md).
 - [Deterministic generation, constraint search and incremental updates](generation.md).

@@ -21,6 +21,8 @@ members = []
 exclude = ["abi", "native-support", "runtime", "planner", "core", "lowerings/rust", "lowerings/wasm", "lowerings/gpu", "lowerings/js", "build", "build/**", "reports", "reports/**"]
 
 [features]
+default = ["registry-http"]
+registry-http = ["dep:ureq", "dep:url"]
 bundled-sandbox = []
 
 [dependencies]
@@ -42,6 +44,15 @@ num-bigint = { version = "0.4", features = ["serde"] }
 num-traits = "0.2"
 
 naga = { version = "30.0.1", features = ["wgsl-in", "glsl-out", "msl-out", "hlsl-out", "spv-out"] }
+
+# Portable verifier. Transport and OS randomness stay out of the Wasm build.
+ed25519-dalek = { version = "2.2", features = ["zeroize"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+getrandom = "0.4"
+zeroize = "1.8"
+ureq = { version = "3.6", optional = true, default-features = false, features = ["rustls"] }
+url = { version = "2.5", optional = true }
 
 [profile.release]
 lto = "thin"
