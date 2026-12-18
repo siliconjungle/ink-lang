@@ -117,3 +117,18 @@ Run python3 tools/bench_sandbox.py OLD_INK NEW_INK to alternate processes.
 The script reports startup, pure calls, changes, allocation requests, fuel and
 linear memory separately. It rejects differing final save hashes. The included
 counter is intentionally small. Performance does not generalize to other programs.
+
+For lexical work, run `python3 tools/bench_bindings.py OLD_INK NEW_INK`.
+Each compiler receives the same package bytes, input and limits. The script
+checks pure results and save hashes before measuring five alternating
+sessions of 21 calls. Use `--bindings 32 40 48` with a current build to
+check the longer outer sequences. A rejected program stops the comparison.
+`tools/bench_generation.py OLD_INK NEW_INK` measures the weighted generator
+with list operations, captured callbacks and independent streams.
+
+The interpreter computes which variables a sequence of bindings needs in one
+backwards pass. It still evaluates initializers in order and charges for each
+captured value. Ink evaluation fuel and the sandbox's Wasm fuel are different
+quantities. Replaying an old recording requires its pinned guest digest.
+An upgrade of the guest can change Wasm fuel and allocation counts even
+when the source, pure results and saves are identical.

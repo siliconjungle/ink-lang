@@ -135,7 +135,11 @@ fn unwinding_validator_cannot_publish_the_candidate_vm() {
     s.invoke("add", &json!([1])).unwrap();
     let initial = s.save().clone();
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = s.invoke_validated("add", &json!([2]), |_| panic!("validator aborted"));
+        // Exercise unwind cleanup without invoking the process-wide panic
+        // reporter during a passing test run.
+        let _ = s.invoke_validated("add", &json!([2]), |_| {
+            std::panic::resume_unwind(Box::new("validator aborted"))
+        });
     }));
     assert!(outcome.is_err());
     assert_eq!(s.faults(), 1);

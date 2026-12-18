@@ -112,7 +112,15 @@ The current wire representation is fixed by the Rust/Serde definitions and
 pinned toolchain; cross-language encoders need to reproduce that encoding.
 
 Ingress is bounded to 64 MB, 32,768 top-level declarations, 128 parameters or
-record fields, 2,048,000 module structural steps and depth 32. Identifiers are ASCII
+record fields, 2,048,000 module structural steps and expression depth 32.
+At the entrance to each pure function the checked core permits up to 48
+consecutive `let` nodes. Their continuations run in one frame. Count the depth
+of an initializer, annotation or final expression as the number of leading
+bindings reached, capped at 28. That leaves at least four levels for each
+value, with all nodes charged to the structural limit. Nested sequences,
+action expressions and proof terms receive no additional depth. This limit
+counts the elaborated program, which can include compiler-generated bindings.
+Identifiers are ASCII
 letters/digits/underscore, begin with a letter or underscore, and have at most
 128 bytes. Individual string literals have at most one million UTF-8 bytes.
 These bounds control acceptance work; they are not a process-memory guarantee. Source elaboration
