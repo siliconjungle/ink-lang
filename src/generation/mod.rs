@@ -11,6 +11,10 @@ use std::{
 };
 mod algorithms;
 mod job;
+// Native CLI and the standalone Web worker use this adapter. The Wasm
+// distribution library builds the same tree without a CLI.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code, unused_imports))]
+pub(crate) mod plan;
 pub use algorithms::{Algorithms, Port, Request};
 pub use job::{Checkpoint, Delta, Job, Progress, Status};
 

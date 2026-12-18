@@ -151,8 +151,10 @@ processes and [portable data](docs/portable-data.md) for schema upgrades.
 [Package composition](docs/composition.md) checks the types and grants for
 an entire plan, keeps each package in its own sandbox and commits the
 proposed state and events together.
-[Generation](docs/generation.md) covers named streams, constraint search and
-incremental recomputation of authored and generated data.
+[Generation](docs/generation.md#generate-a-region-from-the-command-line)
+runs signed algorithms over bounded regions. Use `ink sandbox generate`
+to combine authored inputs, named streams and constraint search, then
+resume a checkpoint in a browser worker or on another machine.
 
 For the compiler and sandbox alone, the [small source checkout](docs/installation.md#build-without-the-proof-store)
 skips the proof store, proof archives and historical benchmarks.

@@ -1,4 +1,4 @@
-import {channel, copyBytes, concatenate, mib} from './channel.mjs';
+import {channel, copyBytes, concatenate, decode, mib} from './channel.mjs';
 // Embedding API. Data and grants are supplied by the application. Only the
 // trusted worker and its hash-pinned Wasm runtime have module-relative paths.
 export {memoryCheckpoints, indexedDBCheckpoints} from './checkpoints.mjs';
@@ -46,22 +46,46 @@ async function openSandbox(options, reserve) {
     for (const api of dependencies) interfaces.push(frame(api));
     return transport.send({op:'plan',plan,interfaces},concatenate(parts,length));
   }
-  async function compose(plan, members, {budget,save}={}) {
+  function archives(members, field) {
     if (!Array.isArray(members) || !members.length || members.length > 4) {
-      throw Error('Expected one to four web composition members');
+      throw Error('Expected one to four web worker members');
     }
-    await admission();
     // Preserve the exact signed bytes and member boundaries. Neither JS nor
     // the transport interprets an archive as metadata or executable code.
     const parts = [];
     let length = 0;
-    const bindings = members.map(({id, archive, policy}) => {
+    const bindings = members.map(({id, layer, archive, policy}) => {
       const part = copyBytes(archive, 16*mib-length);
       parts.push(part);
       length += part.length;
-      return {id, bytes:part.length, policy};
+      return field ? {layer, bytes:part.length, policy} : {id, bytes:part.length, policy};
     });
-    return transport.send({op:'compose', plan, bindings, budget}, concatenate(parts,length), save);
+    return {bindings, payload:concatenate(parts,length)};
+  }
+  async function compose(plan, members, {budget,save}={}) {
+    await admission();
+    const {bindings,payload} = archives(members,false);
+    return transport.send({op:'compose', plan, bindings, budget}, payload, save);
+  }
+  async function openField(plan, members) {
+    await admission();
+    const {bindings,payload} = archives(members,true);
+    return transport.send({op:'open_field', plan, bindings}, payload);
+  }
+  async function generate(plan, {budget=256, resume, sha256}={}) {
+    if ((resume === undefined) !== (sha256 === undefined)) {
+      throw Error('Supply both a generation checkpoint and its trusted digest');
+    }
+    await admission();
+    const frame = await transport.send({op:'generate', plan, budget, sha256}, undefined, resume);
+    if (!(frame instanceof Uint8Array)) throw Error('Expected a generation frame');
+    const end = frame.indexOf(10);
+    if (end < 1 || end + 1 >= frame.length) throw Error('Incomplete generation frame');
+    const receipt = decode(frame.subarray(0,end));
+    // A worker may finish after the trust head changed in another tab.
+    // Release neither generated rows nor checkpoint bytes in that case.
+    await admission();
+    return {receipt, checkpoint:frame.slice(end+1)};
   }
   const call = (command, payload, aux) => exclusive(async () => {
     await admission();
@@ -76,6 +100,8 @@ async function openSandbox(options, reserve) {
     invoke: (entry, args, validate) => exclusive(() => review({op:'propose', entry, arguments:args},validate)),
     plan: (plan, bindings, dependencies) => exclusive(() => preview(plan,bindings,dependencies)),
     compose: (plan, members, options) => exclusive(() => compose(plan, members, options)),
+    openField: (plan, members) => exclusive(() => openField(plan, members)),
+    generate: (plan, options) => exclusive(() => generate(plan, options)),
     step: (inputs, validate) => exclusive(() => review({op:'step', inputs},validate)),
     pending: member => call({op:'pending',member}),
     acknowledge: (commit, position, member) => call({op:'acknowledge', member, commit:cursor(commit), position:cursor(position)}),

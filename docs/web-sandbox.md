@@ -1,6 +1,7 @@
 # Running a metered Ink package in a worker
 
-Use one worker per active package or [composition](composition.md).
+Use one worker per active package, [composition](composition.md) or
+[procedural field](generation.md#continue-from-a-browser-or-node).
 The host provides package bytes,
 trust settings, storage and a [sandbox policy](sandbox.md). It chooses where
 bytes come from and when to refresh them. No registry, account or application
@@ -166,6 +167,18 @@ of combined state and 4 MiB of combined pending data. Standard per-package
 limits and the worker timeout also apply. Rejecting a change can require
 recompiling the affected members on the next call. See the
 [plan format and host responsibilities](composition.md).
+
+## Bounded procedural fields
+
+Call `openField(plan, members)` once to verify all archives and prepare
+the pure generators. A member has a numeric `layer`, an `archive` byte
+array and a host `policy`. Call `generate(plan, {budget, resume, sha256})`
+with new edits and demand windows. The last two options travel together
+when continuing a previous checkpoint. A pending receipt has no output.
+Check `receipt.status` before applying any rows. The binary checkpoint is
+portable to the CLI using the same compiler guest and package pins.
+The [two-layer example](generation.md#generate-a-region-from-the-command-line)
+covers the limits and trusted storage requirements.
 
 ## Explicit unsigned work
 

@@ -202,4 +202,4 @@ export async function channel({local = false, trust = null, store, timeoutMs = 3
 
   return {info, transport, exclusive, refresh, rotate, admission};
 }
-export {copyBytes, concatenate, mib};
+export {copyBytes, concatenate, decode, mib};

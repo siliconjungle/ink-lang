@@ -1,0 +1,37 @@
+{
+  "format": 1,
+  "seed": 42,
+  "sources": [0, 9],
+  "stages": [
+    {
+      "layer": 1,
+      "entry": "generate",
+      "inputs": [
+        {"layer": 0, "offset": [0, 0, 0]}
+      ]
+    },
+    {
+      "layer": 2,
+      "entry": "generate",
+      "inputs": [
+        {"layer": 0, "offset": [0, 0, 0]},
+        {"layer": 9, "offset": [0, 0, 0]},
+        {"layer": 1, "offset": [0, 0, 0]},
+        {"layer": 1, "offset": [-1, 0, 0]},
+        {"layer": 1, "offset": [0, -1, 0]}
+      ]
+    }
+  ],
+  "writes": [
+    {
+      "layer": 0,
+      "cell": [1, 0, 0],
+      "rows": [
+        {
+          "key": 28,
+          "words": [88]
+        }
+      ]
+    }
+  ]
+}

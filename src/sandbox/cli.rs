@@ -3,6 +3,7 @@
 use super::*;
 use serde::de::DeserializeOwned;
 mod compose;
+mod generate;
 use std::{
     fs,
     io::{Read, Write},
@@ -143,10 +144,13 @@ pub fn command(args: &[String]) -> Result<()> {
         })
         .unwrap_or(args.len());
     let (args, access) = args.split_at(first);
-    let usage="ink sandbox status | inspect ARCHIVE | run ARCHIVE POLICY CALLS [--state SAVE] [--record TRACE] | replay ARCHIVE POLICY TRACE | bench ARCHIVE POLICY CALLS [--repeat N] [--trust FILE --cache DIR (--source DIR_OR_URL | --offline)]";
+    let usage="ink sandbox status | inspect ARCHIVE | generate PLAN --bind LAYER ARCHIVE POLICY ... | run ARCHIVE POLICY CALLS [--state SAVE] [--record TRACE] | replay ARCHIVE POLICY TRACE | bench ARCHIVE POLICY CALLS [--repeat N] [--trust FILE --cache DIR (--source DIR_OR_URL | --offline)]";
     let op = args.first().ok_or(usage)?.as_str();
     if op == "compose" {
         return compose::command(&args[1..], access);
+    }
+    if op == "generate" {
+        return generate::command(&args[1..], access);
     }
     if op == "plan" && access.is_empty() {
         return compose::plan(&args[1..]);

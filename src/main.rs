@@ -919,6 +919,7 @@ fn run() -> LangResult<()> {
         println!("ink sandbox worker --stdio   (private binary protocol for trusted hosts)");
         println!("ink sandbox export-guest -o FILE.wasm   (for trusted release builders)");
         println!("ink sandbox doctor [--memory-mib N]   (check native worker isolation)");
+        println!("ink sandbox generate PLAN --bind LAYER ARCHIVE POLICY ... [--workers N] [--isolated] [--budget CELLS] [--resume FILE SHA256] [--save NEW_FILE] [--trust FILE --cache DIR (--source URL_OR_DIR | --offline)]");
         println!("ink sandbox compose PLAN --bind ID ARCHIVE POLICY ... [--budget LIMITS] [--input JSON [--state SAVE]] [--trust FILE --cache DIR (--source URL_OR_DIR | --offline)]");
         println!("ink sandbox plan PLAN --api ID FILE.inki ... [--dependency FILE.inki ...] [--pin NEW_PLAN]");
         println!("ink registry help  (signed catalogs, publishing, revocation, verification and mirroring)");

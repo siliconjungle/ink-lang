@@ -499,3 +499,7 @@ fn checked_frontier_skips_completed_work_and_rejects_forged_progress() {
     assert_eq!(count.load(Ordering::Relaxed), 9);
     assert_eq!(job.commit(&mut field).unwrap().len(), 9);
 }
+
+#[cfg(ink_bundled_guest)]
+#[path = "support/generation_cli.rs"]
+mod cli;

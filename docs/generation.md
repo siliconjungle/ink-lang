@@ -4,6 +4,176 @@ Use ordinary Ink modules for your algorithm. Put boundaries, resource grants and
 persistent collections in the host. A community author can supply the entire
 selection algorithm as an ordinary package with a single pure export.
 
+## Generate a region from the command line
+
+The [start plan](../examples/regions/start.json) requests twelve cells on
+layer 2. The [fill package](../examples/packages/fill/lib.ink) supplies seeded
+values on layer 1. The [mosaic package](../examples/packages/mosaic/lib.ink)
+scores four colors and rejects any forbidden value. A preferred value earns three points. Each matching neighbor earns
+two. Two matching neighbors can outweigh a preference. A hard exclusion
+always wins over a score. Authored rows on layer 0 bypass both algorithms.
+Change the packages to change these rules. The host only knows about cells,
+ordered inputs, and rows of words.
+
+Use a compiler with the bundled sandbox. For a local authoring exercise,
+start from the repository root and choose a fresh directory.
+
+~~~sh
+out=$(mktemp -d)
+ink package pack examples/packages/fill -o "$out/fill.inkpkg"
+ink package pack examples/packages/mosaic -o "$out/mosaic.inkpkg"
+
+generate_region() {
+  plan=$1
+  shift
+  ink sandbox generate "$plan" \
+    --bind 1 "$out/fill.inkpkg" examples/packages/fill/host-policy.json \
+    --bind 2 "$out/mosaic.inkpkg" examples/packages/mosaic/host-policy.json \
+    "$@"
+}
+
+generate_region examples/regions/start.json --workers 2 --budget 21 \
+  --save "$out/pause.field" > "$out/paused.json"
+pause=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["checkpoint_sha256"])' < "$out/paused.json")
+generate_region examples/regions/start.json --resume "$out/pause.field" "$pause" \
+  --save "$out/first.field" > "$out/first.json"
+first=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["checkpoint_sha256"])' < "$out/first.json")
+generate_region examples/regions/edit.json --resume "$out/first.field" "$first" \
+  --save "$out/edited.field"
+~~~
+
+The first run pauses with `output: null`. Its 21 evaluations include 19
+cells on layer 1, covering the extra neighbors read by layer 2. The second
+finishes with 31 evaluations in total. The last call writes 88 at (1, 0, 0)
+and reevaluates just four cells. Two change. The neighboring authored 77
+survives. Repeating the same edit evaluates zero cells.
+
+- `format` is 1. The seed and layer identifiers are unsigned 32-bit values.
+  Source layers are writable. Each generated stage declares a layer, a pure
+  export and an ordered list of earlier layers with signed 3D offsets.
+- Each `writes` entry replaces one source cell. Empty rows erase that cell.
+  A row is a key plus an array of unsigned 32-bit words. Duplicate cells
+  and duplicate keys within a cell are rejected. An algorithm never selects a destination or a path.
+- `demand` replaces the whole active window set. Coordinates are signed
+  32-bit values and both ends are inclusive. Omit the field to keep the
+  current windows on an edit. An empty array unloads them. Move windows to
+  explore an unbounded sequence of bounded requests. Generated rows that
+  leave the windows and their dependencies are evicted. Manage retained
+  authored input separately. `invalidate` explicitly queues a region.
+- A complete report includes every retained generated row, including the
+  upstream halo. Filter by layer and requested window for display. The
+  stable identity is `(layer, cell, key)`. Apply `changed` rows and
+  `removed` identities atomically. A pending report contains neither.
+- `--budget` counts cell evaluations for this invocation. Reported work
+  accumulates across a paused job. Finish a paused request using the same
+  parsed plan. After commit, writes, invalidations and windows may change.
+  A changed seed, source list, graph, algorithm, or compiler guest needs
+  a fresh field. Concurrency may change across resumes.
+
+### Authority and limits
+
+Only the host selects archive files, policies, trust and worker counts.
+For community code use `--isolated` on a supported desktop together with
+`--trust FILE --cache DIR` and either `--source DIR_OR_URL` or `--offline`.
+The host checks every layer against the signed catalog before compilation
+and again before publication. Policies still have to pin each archive and
+grant its pure entry. Each restricted process receives pinned bytes and
+a policy. No registry credentials cross that boundary. See
+[desktop sandboxing](desktop-sandbox.md) and [distribution](package-registry.md).
+
+Keep the returned checkpoint digest in a **separately trusted record**.
+The example reads it from a fresh receipt in a private directory. A digest
+supplied by a downloader alongside arbitrary save bytes provides no
+authentication. A checkpoint can contain authored inputs and provisional
+work. Protect it like the original data. `--save` publishes only to a new
+name in an existing directory on a filesystem supporting hard links.
+Keep the previous checkpoint and trusted receipt until both new outputs
+have been persisted. Drop a paused checkpoint to abandon that request.
+
+The CLI accepts at most eight instances across all layers, 32 MiB of
+archives and 512 MiB in aggregate guest linear memory. The separate OS
+worker limits include the host interpreter. Both front ends bound the
+field to 16,384 generated cells including dependencies, 16,384 authored
+cells, eight rows and 64 words per cell, and 32 reads per stage. These
+are host ceilings. A stricter policy can still reject a call or a reply.
+
+### Continue from a browser or Node
+
+Pass byte arrays and host policies to a [sandbox worker](web-sandbox.md).
+Here `start` and `edit` are the two JSON plans above. The host provides
+`members` as an array of `{layer, archive, policy}` objects and retains
+the checkpoint digest separately. Each archive is a `Uint8Array`.
+
+~~~js
+const worker = await createSandbox({trust, store, timeoutMs: 60000});
+try {
+  await worker.refresh(catalog);
+  await worker.openField(start, members);
+  const paused = await worker.generate(start, {budget: 21});
+  const first = await worker.generate(start, {
+    resume: paused.checkpoint, sha256: paused.receipt.checkpoint_sha256,
+  });
+  const next = await worker.generate(edit, {
+    resume: first.checkpoint, sha256: first.receipt.checkpoint_sha256,
+  });
+  if (next.receipt.status === 'complete') applyPatch(next.receipt.output);
+} finally {
+  await worker.close();
+}
+~~~
+
+The worker reuses the prepared algorithms. Every request supplies its
+own prior checkpoint. Use one worker per field graph with up to four
+members, 16 MiB of archives, 128 MiB of aggregate guest linear memory
+and one instance per member. Choose 1–256 evaluations per invocation.
+A receipt and checkpoint together must fit the 24 MiB response limit.
+A desktop checkpoint needs to fit the browser profile and use the
+same [compiler guest](installation.md). Use small budgets to keep
+interactions responsive. A timeout closes the worker. Restore the last
+accepted checkpoint in a fresh worker. The data-only reader has no
+executable field API.
+
+### Reproduce the measurements
+
+~~~sh
+python3 tools/bench_generation.py /path/to/ink --fixture mosaic --exhaustive
+python3 tools/bench_region_edits.py /path/to/ink --side 8 --workers 1
+python3 tools/bench_region_edits.py /path/to/ink --side 8 --workers 2
+~~~
+
+On an M4 Pro using Rust 1.90, release opt level 2, LTO off and 16 codegen
+units, the previous evaluator at `1cfeef7c` needed a higher call allowance
+for mosaic. To compare both revisions, pass both binary paths to the
+first script with `--call-fuel 60000000 --sessions 6 --repeats 16`.
+That override is a benchmark input. The new example uses the ordinary
+30 million fuel allowance.
+
+| Metered call | Previous median | New median | Previous median allocated | New median allocated |
+| --- | ---: | ---: | ---: | ---: |
+| Fill, 150 calls per build | 5.007 ms | 3.708 ms | 158,926 B | 100,502 B |
+| Mosaic, 480 calls per build | 22.264 ms | 12.038 ms | 951,414 B | 331,439 B |
+
+These are medians of six session medians with alternating compiler order,
+excluding startup. Fill used 25 repetitions per session at the normal grant.
+Mosaic includes an authored override. All 625 combinations of four colors
+and missing inputs agreed with an independent ranking calculation. Peak
+mosaic fuel across those combinations fell from 51,975,836 to 25,712,205.
+The language's expression and value charges are unchanged. Wasm fuel meters
+the work of the interpreter itself. Borrowed lexical captures, reused type
+annotations and direct validation of exact nested arguments reduce that work.
+
+| Cold CLI run | Full rebuild | Single edit | Evaluations |
+| --- | ---: | ---: | ---: |
+| One instance per layer | 1,357 ms | 320 ms | 144 → 4 |
+| Two instances per layer | 1,015 ms | 482 ms | 144 → 4 |
+
+Each row uses five pairs on an 8 by 8 window including dependencies beyond
+its edges. The measurements include command startup, metered compilation
+in the host process and writing a new checkpoint. Two instances helped the
+rebuild but made the small edit slower. Each edited checkpoint matched a
+fresh rebuild byte for byte. A persistent Rust or web host can reuse the
+admitted algorithms between requests.
+
 ## Try the libraries
 
 ~~~sh

@@ -9,6 +9,9 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 #[path = "authority.rs"]
 mod authority;
+#[cfg(target_arch = "wasm32")]
+#[path = "field.rs"]
+mod field;
 #[path = "graph.rs"]
 mod graph;
 use composition::{Budget, Composition, Plan};
@@ -45,6 +48,17 @@ enum Command {
         plan: Plan,
         bindings: Vec<graph::Binding>,
         budget: Option<Budget>,
+    },
+    #[cfg(target_arch = "wasm32")]
+    OpenField {
+        plan: crate::generation::plan::Plan,
+        bindings: Vec<field::Binding>,
+    },
+    #[cfg(target_arch = "wasm32")]
+    Generate {
+        plan: crate::generation::plan::Plan,
+        budget: usize,
+        sha256: Option<String>,
     },
     Propose {
         entry: String,
@@ -84,6 +98,8 @@ pub(super) struct Host {
     registry: authority::Registry,
     session: Option<Session>,
     graph: Option<Composition>,
+    #[cfg(target_arch = "wasm32")]
+    field: Option<crate::generation::plan::Prepared>,
 }
 pub(super) enum Reply {
     Json(Vec<u8>),
@@ -109,6 +125,10 @@ impl Host {
         Ok(())
     }
     fn check_input(&self, now: u64, bytes: &[u8], limits: &Limits) -> Result<Option<Receipt>> {
+        #[cfg(target_arch = "wasm32")]
+        if self.field.is_some() {
+            return Err("close the field worker before switching packages".into());
+        }
         if self.session.is_some() || self.graph.is_some() {
             return Err("one package per worker or one composition, close before switching".into());
         }
@@ -185,6 +205,10 @@ impl Host {
                     offline,
                 )?;
                 if !active {
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        self.field = None;
+                    }
                     if let Some(session) = &mut self.session {
                         session.disable();
                     }
@@ -231,6 +255,14 @@ impl Host {
                 Ok(reply)
             }
             Command::Plan { plan, interfaces } => graph::preview(plan, interfaces, payload),
+            #[cfg(target_arch = "wasm32")]
+            Command::OpenField { plan, bindings } => self.open_field(now, plan, bindings, payload),
+            #[cfg(target_arch = "wasm32")]
+            Command::Generate {
+                plan,
+                budget,
+                sha256,
+            } => self.generate(now, plan, budget, sha256, aux),
             Command::Compose {
                 plan,
                 bindings,

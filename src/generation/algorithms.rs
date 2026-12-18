@@ -1,6 +1,6 @@
 use super::*;
-use crate::sandbox::{Policy, Session};
-use serde_json::json;
+use crate::sandbox::{Outcome, Policy, Report, Session};
+use serde_json::{json, Value};
 use std::sync::Mutex;
 
 /// Ports preserve declaration order. Cells have a canonical ascending key order.
@@ -30,7 +30,8 @@ struct Algorithm {
 }
 
 /// A host callback is trusted and must be pure. Untrusted source must use
-/// `package`, which supplies no actions, state, clocks, paths or random device.
+/// `package` or `isolated_package`. Neither grants actions, mutable state,
+/// clocks, paths or a random device.
 #[derive(Default)]
 pub struct Algorithms {
     entries: BTreeMap<Layer, Algorithm>,
@@ -62,6 +63,60 @@ impl Algorithms {
         entry: &str,
         instances: usize,
     ) -> LangResult<String> {
+        self.prepare(
+            layer,
+            &policy,
+            entry,
+            instances,
+            || {
+                let session = Session::new(archive, policy.clone())?;
+                Ok((session.report().clone(), session))
+            },
+            Session::invoke,
+        )
+    }
+
+    /// Register a pure generator in restricted processes supplied by a trusted
+    /// host. The factory must return a fresh worker from a WorkerPool. It may
+    /// authenticate a signed catalog before returning the worker. No executable
+    /// path, choice of trust root or worker budget comes from the package.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn isolated_package(
+        &mut self,
+        layer: Layer,
+        archive: &[u8],
+        policy: &Policy,
+        entry: &str,
+        instances: usize,
+        mut spawn: impl FnMut() -> LangResult<crate::sandbox::process::Worker>,
+    ) -> LangResult<String> {
+        let guest = crate::sandbox::guest_digest();
+        self.prepare(
+            layer,
+            policy,
+            entry,
+            instances,
+            || {
+                let mut worker = spawn()?;
+                if worker.isolation().is_none() || worker.guest_sha256() != guest {
+                    return Err("expected an isolated worker with the same compiler guest".into());
+                }
+                let admission = worker.open(archive, policy, None)?;
+                Ok((admission.report, worker))
+            },
+            |worker, entry, args| worker.propose(entry, args)?.accept(),
+        )
+    }
+
+    fn prepare<T: Send + 'static>(
+        &mut self,
+        layer: Layer,
+        policy: &Policy,
+        entry: &str,
+        instances: usize,
+        mut open: impl FnMut() -> LangResult<(Report, T)>,
+        invoke: fn(&mut T, &str, &Value) -> LangResult<Outcome>,
+    ) -> LangResult<String> {
         if !(1..=32).contains(&instances) {
             return Err("expected 1..32 generation instances".into());
         }
@@ -71,8 +126,7 @@ impl Algorithms {
         let mut pool = vec![];
         let mut revision = String::new();
         for _ in 0..instances {
-            let session = Session::new(archive, policy.clone())?;
-            let report = session.report();
+            let (report, session) = open()?;
             if !report
                 .entries
                 .get(entry)
@@ -80,10 +134,16 @@ impl Algorithms {
             {
                 return Err("generator must be a public pure function".into());
             }
-            revision = format!(
+            let current = format!(
                 "ink-v1/{}/{}/{}",
                 report.package_sha256, report.program_sha256, entry
             );
+            if report.package_sha256 != policy.package_sha256
+                || (!pool.is_empty() && revision != current)
+            {
+                return Err("inconsistent generator admission".into());
+            }
+            revision = current;
             pool.push(Mutex::new(session));
         }
         let entry = entry.to_owned();
@@ -96,7 +156,10 @@ impl Algorithms {
                     let mut session = pool[worker]
                         .lock()
                         .map_err(|_| "generation sandbox unavailable")?;
-                    let result = session.invoke(&entry, &json!([request]))?;
+                    let result = invoke(&mut session, &entry, &json!([request]))?;
+                    if result.committed || result.version != 0 || !result.events.is_empty() {
+                        return Err("unexpected generator side effect".into());
+                    }
                     serde_json::from_value(result.result)
                         .map_err(|e| format!("invalid generation output: {e}"))
                 }),

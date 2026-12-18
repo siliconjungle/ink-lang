@@ -11,6 +11,32 @@ fn success(command: &mut Command) -> Vec<u8> {
     out.stdout
 }
 
+// The parent Cargo invocation can pin the compiler guest. Installing its
+// already-built executable is a separate operation that cannot change it.
+fn binary_install() -> Command {
+    let mut command = Command::new("python3");
+    command
+        .env_remove("INK_BUILD_GUEST_FILE")
+        .env_remove("INK_BUILD_GUEST_PIN")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/install.py"))
+        .args(["--binary", env!("CARGO_BIN_EXE_ink")]);
+    command
+}
+
+#[test]
+fn copying_a_binary_cannot_apply_a_guest_pin() {
+    for key in ["INK_BUILD_GUEST_FILE", "INK_BUILD_GUEST_PIN"] {
+        let out = binary_install()
+            .env(key, "invalid")
+            .arg("--prefix")
+            .arg(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("guest pins apply at build time"));
+    }
+}
+
 #[test]
 fn packaged_build_paths_preserve_flags_and_core_sources() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -37,16 +63,9 @@ fn compiler_and_tools_can_use_independent_proof_exports() {
     fs::create_dir(&outside).unwrap();
     for profile in ["compiler", "tools"] {
         let install = work.join(profile);
-        let mut command = Command::new("python3");
+        let mut command = binary_install();
         command
-            .arg(root.join("tools/install.py"))
-            .args([
-                "--binary",
-                env!("CARGO_BIN_EXE_ink"),
-                "--profile",
-                profile,
-                "--prefix",
-            ])
+            .args(["--profile", profile, "--prefix"])
             .arg(&install);
         if profile == "compiler" {
             command
@@ -154,15 +173,9 @@ fn relocated_install_search_and_independent_offline_replay_need_no_original_path
     }
     fs::create_dir_all(&work).unwrap();
     let original = work.join("original prefix");
-    success(
-        Command::new("python3")
-            .arg(root.join("tools/install.py"))
-            .args(["--binary", env!("CARGO_BIN_EXE_ink"), "--prefix"])
-            .arg(&original),
-    );
-    let refusal = Command::new("python3")
-        .arg(root.join("tools/install.py"))
-        .args(["--binary", env!("CARGO_BIN_EXE_ink"), "--prefix"])
+    success(binary_install().arg("--prefix").arg(&original));
+    let refusal = binary_install()
+        .arg("--prefix")
         .arg(&original)
         .output()
         .unwrap();

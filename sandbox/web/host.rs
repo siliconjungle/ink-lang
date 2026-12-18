@@ -3,6 +3,9 @@
 #![cfg(target_arch = "wasm32")]
 pub use ink_core::LangResult;
 mod bridge;
+#[allow(dead_code, unused_imports)]
+#[path = "../../src/generation/mod.rs"]
+mod generation;
 #[allow(dead_code)]
 #[path = "../../src/modules.rs"]
 mod modules;

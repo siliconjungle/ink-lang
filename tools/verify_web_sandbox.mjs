@@ -1,7 +1,7 @@
 // Native ↔ worker conformance. Private test keys are temporary and never served.
 // With --browser, only the trusted SDK files are exposed on loopback.
 import assert from 'node:assert/strict';
-import {execFileSync} from 'node:child_process';
+import {execFileSync, spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {inBrowser} from './web_worker_fixture.mjs';
@@ -18,6 +18,10 @@ const sdk = resolve(dir);
 const ink = (...args) => execFileSync(resolve(binary),args,{encoding:'utf8',timeout:90000}).trim();
 const json = path => JSON.parse(readFileSync(path));
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+function fieldBindings() {
+  return ['--bind','1',file('fill.inkpkg'),'examples/packages/fill/host-policy.json',
+    '--bind','2',file('mosaic.inkpkg'),'examples/packages/mosaic/host-policy.json'];
+}
 function fixture() {
   const counter = 'examples/packages/counter';
   const archive = file('counter.inkpkg');
@@ -66,9 +70,38 @@ function fixture() {
     preview,sourcePlan:json(plan),apis:['total','sample'].map(id=>({id,api:[...readFileSync(file(id+'.inki'))]})),
     archive:[...readFileSync(drawArchive)],policy:json(join(draw,'host-policy.json')),
     publisher:drawPublisher,native:graphRun};
+  // The two field layers have independent signers. Hold the plan, policies,
+  // archive paths and checkpoint digest outside both packages.
+  const mosaic = 'examples/packages/mosaic', pattern = file('mosaic.inkpkg');
+  ink('package','pack',mosaic,'-o',pattern);
+  ink('registry','grant',registry,'sample.mosaic',drawPublisher,...auth);
+  ink('registry','sign',pattern,'--key',drawKey,'-o',file('mosaic-proof'));
+  ink('registry','publish',registry,pattern,'--signature',file('mosaic-proof'),...auth);
+  const start = 'examples/regions/start.json', edit = 'examples/regions/edit.json';
+  const access = ['--trust',file('trust'),'--cache',file('field-cache'),'--source',registry];
+  const bindings = fieldBindings();
+  const first = JSON.parse(ink('sandbox','generate',start,...bindings,'--budget','21',
+    '--save',file('paused'),...access));
+  assert.equal(first.status,'pending');
+  assert.equal(first.output,null);
+  assert.equal(first.provenance[1].release.publisher,publisher);
+  assert.equal(first.provenance[2].release.publisher,drawPublisher);
+  const complete = JSON.parse(ink('sandbox','generate',start,...bindings,'--workers','2',
+    '--save',file('complete'),...access));
+  const edited = JSON.parse(ink('sandbox','generate',edit,...bindings,'--resume',file('complete'),
+    complete.checkpoint_sha256,'--save',file('edited'),...access));
+  const field = {start:json(start),edit:json(edit),first,complete,edited,
+    archive:[...readFileSync(pattern)],policy:json(join(mosaic,'host-policy.json')),
+    paused:[...readFileSync(file('paused'))],expected:[...readFileSync(file('complete'))],
+    expectedEdit:[...readFileSync(file('edited'))]};
   const catalog = [...readFileSync(join(registry,'catalog.json'))];
   ink('registry','revoke',registry,'publisher',publisher,...auth);
   const revoked = [...readFileSync(join(registry,'catalog.json'))];
+  const denied = spawnSync(resolve(binary),['sandbox','generate',start,...bindings,
+    '--resume',file('paused'),first.checkpoint_sha256,...access],{encoding:'utf8',timeout:30000});
+  assert.notEqual(denied.status,0);
+  assert.equal(denied.stdout,'');
+  assert.match(denied.stderr,/revoked/);
   writeFileSync(file('trust-catalog'),Uint8Array.from(revoked));
   const successor = ink('registry','keygen',file('successor'));
   ink('registry','rotate',registry,...auth,'--new-root',file('successor'),'-o',file('rotation'));
@@ -80,7 +113,7 @@ function fixture() {
     '--head',join(registry,'catalog.json'),'-o',file('updated'));
   const updated=json(file('updated'));
   assert.equal(updated.authority,successor);
-  return {generator,graph,archive:[...readFileSync(archive)],policy:json(policy),calls:json(calls),
+  return {generator,field,graph,archive:[...readFileSync(archive)],policy:json(policy),calls:json(calls),
     trust:json(file('trust')),catalog,revoked,rotation,head,updated,
     guest:status.guest_sha256,publisher,native,expected:[...readFileSync(file('expected.json'))]};
 }
@@ -179,6 +212,35 @@ async function exercise({moduleURL, fixture:f}) {
     assert((await gen.status()).version===0,'pure generator changed state');
     gen.close();
     generate.sort((a,b)=>a-b);
+    const region = await launch({trust:f.trust,store,timeoutMs:90000});
+    await region.refresh();
+    const fieldMembers = [{layer:1,archive:Uint8Array.from(source),policy:plan},
+      {layer:2,archive:Uint8Array.from(f.field.archive),policy:f.field.policy}];
+    await fails(()=>region.openField(f.field.start,[fieldMembers[0],fieldMembers[0]]),/duplicate/);
+    await fails(()=>region.openField(f.field.start,[fieldMembers[0],{...fieldMembers[1],archive:altered}]),/absent/);
+    const linked = await region.openField(f.field.start,fieldMembers);
+    assert(linked.provenance[1].release.publisher===f.publisher &&
+      linked.provenance[2].release.publisher===f.graph.publisher, 'field publishers');
+    await fails(()=>region.open(archive,f.policy),/close the field/);
+    const resume = Uint8Array.from(f.field.paused), sha256=f.field.first.checkpoint_sha256;
+    await fails(()=>region.generate(f.field.start,{resume}),/trusted digest/);
+    await fails(()=>region.generate(f.field.start,{budget:257}),/budget/);
+    await fails(()=>region.generate(f.field.start,{resume,sha256:'0'.repeat(64)}),/digest/);
+    await fails(()=>region.generate(f.field.edit,{resume,sha256}),/pending/);
+    await fails(()=>region.generate({...f.field.start,seed:3},{resume,sha256}),/plan changed/);
+    const tField = performance.now();
+    const paused = await region.generate(f.field.start,{budget:21});
+    assert(paused.receipt.output===null && paused.receipt.status==='pending' &&
+      sameBytes(paused.checkpoint,resume),'different speculative checkpoint');
+    const done = await region.generate(f.field.start,{resume,sha256});
+    assert(done.receipt.status==='complete' && done.receipt.evaluated===31 &&
+      sameBytes(done.checkpoint,f.field.expected) &&
+      stable(done.receipt.output)===stable(f.field.complete.output),'native to web field');
+    const delta = await region.generate(f.field.edit,{resume:done.checkpoint,
+      sha256:f.field.complete.checkpoint_sha256});
+    assert(sameBytes(delta.checkpoint,f.field.expectedEdit) && delta.receipt.evaluated===4 &&
+      stable(delta.receipt.output)===stable(f.field.edited.output),'web field edit');
+    const fieldMs = performance.now()-tField;
     const graph=await launch({trust:f.trust,store});
     const publicFiles=f.graph.apis.map(({id,api})=>({id,api:Uint8Array.from(api)}));
     const preflight=await graph.plan(f.graph.sourcePlan,publicFiles);
@@ -238,6 +300,10 @@ async function exercise({moduleURL, fixture:f}) {
     }),/checkpoint changed/);
     assert(sameBytes(await resumed.save(),continued),'catalog change published a graph proposal');
     assert(!(await resumed.refresh()).active,'revoked composition active');
+    await fails(()=>region.generate(f.field.start,{resume,sha256}),/checkpoint changed/);
+    assert(!(await region.refresh()).active,'revoked field active');
+    await fails(()=>region.generate(f.field.start,{resume,sha256}),/revoked|blocked/);
+    region.close();
     assert((await resumed.status('total')).disabled && (await resumed.status('sample')).disabled,
       'revocation must suspend entire plan');
     await fails(()=>resumed.recover('sample'),/revoked|blocked/);
@@ -320,6 +386,8 @@ async function exercise({moduleURL, fixture:f}) {
     return {init_ms:initialized-start, admission_inspection_open_ms:ready-initialized,
       p50_ms:timings[16],p95_ms:timings[30],rounds:timings.length,
       exact_save:save.length,exact_graph_save:graphSave.length,interface_preview:true,graph_revoke:true,guest:f.guest,revoked:true,rollback:true,limited:true,
+      fieldBytes:[...done.checkpoint],field_ms:fieldMs,field_resume:true,field_revoke:true,
+      exact_field_save:done.checkpoint.length,field_edit_cells:delta.receipt.evaluated,
       generator_cells:generate.length,generator_p50_ms:generate[6],preserved_authored_cell:true,
       rotated:true,offline_age:true,clock_rollback:true,shared_quota:true,
       checkpoints:browser?'indexeddb':'memory'};
@@ -343,7 +411,17 @@ try {
   }
   const outcome=args.length ? await inBrowser(args[1], sdk, 'sandbox.mjs', exercise, f) :
     {engine:'node',version:process.version,...await exercise({moduleURL:pathToFileURL(join(sdk,'sandbox.mjs')).href,fixture:f})};
-  console.log(JSON.stringify({...outcome,snapshot_sha256:digest(Buffer.from(f.expected))}));
+  // Import only the bytes that already matched the independently generated
+  // CLI checkpoint and its trusted hash. The temporary catalog is now revoked,
+  // so exercise explicit unsigned local author mode for the return trip.
+  const {fieldBytes,...summary}=outcome;
+  assert.equal(digest(Buffer.from(fieldBytes)), f.field.complete.checkpoint_sha256);
+  writeFileSync(file('from-worker'),Buffer.from(fieldBytes));
+  const delta=JSON.parse(ink('sandbox','generate','examples/regions/edit.json',...fieldBindings(),
+    '--resume',file('from-worker'),f.field.complete.checkpoint_sha256,'--save',file('returned')));
+  assert.deepEqual(delta.output,f.field.edited.output);
+  assert.deepEqual(readFileSync(file('returned')),Buffer.from(f.field.expectedEdit));
+  console.log(JSON.stringify({...summary,field_return:true,snapshot_sha256:digest(Buffer.from(f.expected))}));
 } finally {
   rmSync(tmp,{recursive:true,force:true});
 }

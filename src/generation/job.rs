@@ -82,9 +82,10 @@ impl Job {
             z,
             ports,
         };
-        field
-            .limits
-            .normalize(algorithms.run(stage, &request, worker)?)
+        algorithms
+            .run(stage, &request, worker)
+            .and_then(|rows| field.limits.normalize(rows))
+            .map_err(|e| format!("generation layer {} at {cell:?}: {e}", stage.layer))
     }
 
     /// Use at most `budget` cell evaluations. A cancellation completes at the
