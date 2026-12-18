@@ -1,4 +1,5 @@
 use crate::{syntax::*, LangResult};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -162,15 +163,18 @@ impl LocalKey {
         }
     }
 }
-type Env = BTreeMap<String, Value>;
+// Captured bindings borrow a live parent scope. A fresh argument, local or
+// callback binding owns its slot. Reading a value out of a scope still makes
+// an independent, charged Value. References never escape an evaluation.
+type Env<'a> = BTreeMap<&'a str, Cow<'a, Value>>;
 
 // Update the owned slot in place on later iterations. The key spelling,
 // shadowing, source evaluation order and copied-value charge stay unchanged.
-fn rebind(scope:&mut Env, name:&str, value:Value) {
+fn rebind<'a>(scope: &mut Env<'a>, name: &'a str, value: Value) {
     if let Some(slot)=scope.get_mut(name) {
-        *slot=value;
+        *slot=Cow::Owned(value);
     } else {
-        scope.insert(name.to_owned(),value);
+        scope.insert(name, Cow::Owned(value));
     }
 }
 
@@ -186,28 +190,31 @@ fn charge(fuel: &mut u64, cost: u64) -> LangResult<()> {
 // Count copied cells iteratively, including compute records/vectors and the
 // existing opaque state values. Copy costs cannot evade the execution budget.
 fn weight(value: &Value) -> u64 {
-    if !matches!(
-        value,
-        Value::List(_) | Value::Vector(_) | Value::Record(..) | Value::Opaque(_)
-    ) {
-        return 0;
+    fn nested(v: &Value) -> bool {
+        matches!(v, Value::List(_) | Value::Vector(_) | Value::Record(..) | Value::Opaque(_))
     }
-    let mut pending = vec![value];
+    if !nested(value) { return 0; }
+    // Charge every element, but only descend into values with children
+    // or opaque payloads. Flat lists and records need no work stack.
+    let mut pending = Vec::new();
     let mut opaque = Vec::new();
     let mut cost = 0u64;
-    while let Some(v) = pending.pop() {
+    let mut v = value;
+    loop {
         match v {
             Value::List(xs) | Value::Vector(xs) => {
                 cost = cost.saturating_add(xs.len() as u64);
-                pending.extend(xs);
+                pending.extend(xs.iter().filter(|x| nested(x)));
             }
             Value::Record(_, fields) => {
                 cost = cost.saturating_add(fields.len() as u64);
-                pending.extend(fields.values());
+                pending.extend(fields.values().filter(|x| nested(x)));
             }
             Value::Opaque(v) => opaque.push(v),
             _ => {}
         }
+        let Some(next) = pending.pop() else { break };
+        v = next;
     }
     while let Some(v) = opaque.pop() {
         use crate::stateful::Value as S;
@@ -237,7 +244,7 @@ fn copy_value(value: &Value, fuel: &mut u64) -> LangResult<Value> {
 }
 // Capture lexical dependencies only. Copy costs still charge the actual values
 // retained by the evaluator; unrelated prepared data does not enter a callback.
-fn copy_scope(env: &Env, body: &Expr, fuel: &mut u64) -> LangResult<Env> {
+fn copy_scope<'a>(env: &'a Env<'_>, body: &Expr, fuel: &mut u64) -> LangResult<Env<'a>> {
     let mut names = std::collections::BTreeSet::new();
     crate::analysis::visit_free(body, |n| {
         names.insert(n);
@@ -245,18 +252,32 @@ fn copy_scope(env: &Env, body: &Expr, fuel: &mut u64) -> LangResult<Env> {
     copy_names(env, names, fuel)
 }
 
-fn copy_names<'a>(
-    env: &Env,
-    names: impl IntoIterator<Item = &'a str>,
+fn copy_names<'a, 'name>(
+    env: &'a Env<'_>,
+    names: impl IntoIterator<Item = &'name str>,
     fuel: &mut u64,
-) -> LangResult<Env> {
+) -> LangResult<Env<'a>> {
     let mut captured = Env::new();
     for name in names {
-        if let Some(value) = env.get(name) {
-            captured.insert(name.to_owned(), copy_value(value, fuel)?);
+        if let Some((&key, value)) = env.get_key_value(name) {
+            charge(fuel, weight(value))?;
+            captured.insert(key, Cow::Borrowed(value.as_ref()));
         }
     }
     Ok(captured)
+}
+
+// Later lets own this scope. Retain their live slots without rebuilding
+// the map. Charge exactly the same values in the same sorted name order,
+// including the prefix charged before an insufficient-fuel error.
+fn retain_names(env: &mut Env<'_>, names: &[&str], fuel: &mut u64) -> LangResult<()> {
+    for &name in names {
+        if let Some(value) = env.get(name) {
+            charge(fuel, weight(value))?;
+        }
+    }
+    env.retain(|name, _| names.binary_search(name).is_ok());
+    Ok(())
 }
 
 /// Compute the lexical captures for a sequence of lets, last binding first.
@@ -276,7 +297,8 @@ fn binding_captures<'a>(mut e: &'a Expr, env: &Env) -> Vec<Vec<&'a str>> {
     let bound: std::collections::BTreeSet<_> = bindings.iter().map(|(n, _)| *n).collect();
     let available = |n: &str| bound.contains(n) || env.contains_key(n);
     let mut live = std::collections::BTreeSet::new();
-    crate::analysis::visit_free(e, |n| {
+    let mut visitor = crate::analysis::FreeVisitor::default();
+    visitor.visit(e, |n| {
         if available(n) {
             live.insert(n);
         }
@@ -286,7 +308,7 @@ fn binding_captures<'a>(mut e: &'a Expr, env: &Env) -> Vec<Vec<&'a str>> {
         live.remove(name);
         captures.push(live.iter().copied().collect());
         if !bindings.is_empty() {
-            crate::analysis::visit_free(initializer, |n| {
+            visitor.visit(initializer, |n| {
                 if available(n) {
                     live.insert(n);
                 }
@@ -300,7 +322,7 @@ fn binding_captures<'a>(mut e: &'a Expr, env: &Env) -> Vec<Vec<&'a str>> {
 // containing record. Charge every traversed expression and copy the result.
 fn lexical_place<'a>(e: &Expr, env: &'a Env) -> Option<&'a Value> {
     match e {
-        Expr::Var(name) => env.get(name),
+        Expr::Var(name) => env.get(name.as_str()).map(Cow::as_ref),
         Expr::Field(base, field) => match lexical_place(base, env)? {
             Value::Record(_, fields) => fields.get(field),
             Value::Vector(values) => ["x", "y", "z", "w"].iter().position(|f| *f == field)
@@ -462,7 +484,7 @@ fn evaluate_literal<const RECORD: bool>(e: &Expr, frame: Frame<'_>, fuel: &mut u
         Expr::Bool(b) => Ok(Value::Bool(*b)),
         Expr::Unit => Ok(Value::Opaque(crate::stateful::Value::Unit)),
         Expr::Var(n) if n == "None" => Ok(Value::Opaque(crate::stateful::Value::Option(None))),
-        Expr::Var(n) => copy_value(env.get(n).ok_or_else(|| format!("unbound {n}"))?, fuel),
+        Expr::Var(n) => copy_value(env.get(n.as_str()).ok_or_else(|| format!("unbound {n}"))?, fuel),
         _ => unreachable!(),
     }
 }
@@ -512,7 +534,7 @@ fn evaluate_value_constructor<const RECORD: bool>(
 // for every other expression variant at each level.
 #[derive(Clone, Copy)]
 struct Frame<'a> {
-    env: &'a Env,
+    env: &'a Env<'a>,
     types: &'a crate::check::Env,
     p: &'a Program,
     depth: usize,
@@ -576,6 +598,21 @@ fn evaluate_negation<const RECORD: bool>(e: &Expr, frame: Frame<'_>, fuel: &mut 
     }
 }
 
+// Admission checks every annotation against its initializer, including
+// through nested branches and callbacks. Reuse only that exact type.
+// Unannotated bindings still require inference in the current lexical scope.
+fn binding_type(
+    initializer: &Expr,
+    types: &crate::check::Env,
+    program: &Program,
+    annotation: Option<&Type>,
+) -> LangResult<Type> {
+    match annotation {
+        Some(t) => Ok(t.clone()),
+        None => crate::check::infer(initializer, types, program),
+    }
+}
+
 #[inline(never)]
 fn evaluate_binding<const RECORD: bool>(e: &Expr, frame: Frame<'_>, fuel: &mut u64, ty: Type) -> LangResult<Value> {
     let Frame {
@@ -586,12 +623,12 @@ fn evaluate_binding<const RECORD: bool>(e: &Expr, frame: Frame<'_>, fuel: &mut u
     } = frame;
     match e {
         Expr::Let(n, t, a, b) => {
-            let at = crate::check::infer_context(a, types, p, t.as_deref())?;
+            let at = binding_type(a, types, p, t.as_deref())?;
             let value = expr::<RECORD>(a, env, types, p, fuel, Some(&at), depth)?;
             let mut captures = binding_captures(e, env);
             let names = captures.pop().ok_or("missing binding capture set")?;
             let mut local = copy_names(env, names, fuel)?;
-            local.insert(n.clone(), value);
+            local.insert(n.as_str(), Cow::Owned(value));
             let mut ts = types.clone();
             ts.insert(n.clone(), at);
             // A sequence of lexical bindings needs one evaluator frame. Keep
@@ -607,11 +644,11 @@ fn evaluate_binding<const RECORD: bool>(e: &Expr, frame: Frame<'_>, fuel: &mut u
                 if RECORD { observed.push(tail); }
                 charge(fuel, 1)?;
                 // The binding chain was checked as a unit on entry.
-                let at = crate::check::infer_context(a, &ts, p, t.as_deref())?;
+                let at = binding_type(a, &ts, p, t.as_deref())?;
                 let value = expr::<RECORD>(a, &local, &ts, p, fuel, Some(&at), depth)?;
                 let names = captures.pop().ok_or("missing binding capture set")?;
-                local = copy_names(&local, names, fuel)?;
-                local.insert(n.clone(), value);
+                retain_names(&mut local, &names, fuel)?;
+                local.insert(n.as_str(), Cow::Owned(value));
                 ts.insert(n.clone(), at);
                 tail = b.as_ref();
             }
@@ -656,7 +693,7 @@ fn evaluate_field<const RECORD: bool>(e: &Expr, frame: Frame<'_>, fuel: &mut u64
     match e {
         Expr::Field(e, n) => {
             if let Expr::Var(en) = e.as_ref() {
-                if !env.contains_key(en)
+                if !env.contains_key(en.as_str())
                     && p.enums.get(en).is_some_and(|variants| variants.contains(n))
                 {
                     return Ok(Value::Opaque(crate::stateful::Value::Enum(
@@ -1074,7 +1111,9 @@ fn evaluate_binary<const RECORD: bool>(e: &Expr, frame: Frame<'_>, fuel: &mut u6
     } = frame;
     match e {
         Expr::Binary(op, a, b) => {
-            let operand_ty = if crate::check::is_numeric_value(&ty) {
+            let operand_ty = if op == "&&" || op == "||" {
+                Some(Type::Bool)
+            } else if crate::check::is_numeric_value(&ty) {
                 Some(ty.clone())
             } else {
                 crate::check::hint(a, types, p).or_else(|| crate::check::hint(b, types, p))
@@ -1569,6 +1608,29 @@ pub(crate) fn call_verified<const RECORD: bool>(p:&Program,name:&str,args:Vec<Va
     }
     call_at::<RECORD>(p, f, args, fuel, 0)
 }
+// Exact integer and Boolean constructors survive the public JSON
+// round trip unchanged. Extend that same check to lists and declared
+// records only when every field, tag and element is an exact match.
+// A miss always takes the original path with its original diagnostic,
+// including for opaque, floating point and locally owned values.
+fn exact_argument(value: &Value, ty: &Type, p: &Program) -> bool {
+    match (value, ty) {
+        (Value::U32(_), Type::U32) | (Value::U64(_), Type::U64)
+        | (Value::I32(_), Type::I32) | (Value::Bool(_), Type::Bool) => true,
+        (Value::List(xs), Type::List(inner)) => {
+            xs.iter().all(|x| exact_argument(x, inner, p))
+        }
+        (Value::Record(name, fields), Type::Named(expected)) if name == expected => {
+            p.records.get(name).is_some_and(|shape| {
+                shape.len() == fields.len() && shape.iter().all(|(field, t)| {
+                    fields.get(field).is_some_and(|x| exact_argument(x, t, p))
+                })
+            })
+        }
+        _ => false,
+    }
+}
+
 fn call_at<const RECORD: bool>(
     p: &Program,
     f: &Function,
@@ -1580,13 +1642,7 @@ fn call_at<const RECORD: bool>(
         return Err("argument count mismatch".into());
     }
     for (v, (_, t)) in args.iter().zip(&f.params) {
-        // These variants already enforce the exact wire range at construction.
-        // Keep the ordinary validation (and its errors) for mismatches, floats,
-        // nested values and program-dependent types.
-        if matches!((v, t),
-            (Value::U32(_), Type::U32) | (Value::U64(_), Type::U64)
-            | (Value::I32(_), Type::I32) | (Value::Bool(_), Type::Bool))
-        {
+        if exact_argument(v, t, p) {
             continue;
         }
         if !crate::local_collections::owned(t, p)
@@ -1602,7 +1658,7 @@ fn call_at<const RECORD: bool>(
     // contract ingress, lexical scopes and expression fuel independent.
     #[cfg(debug_assertions)]
     debug_assert_eq!(crate::check::infer_as(&f.body, &types, p, &f.result).as_ref(), Ok(&f.result));
-    let env: Env = f.params.iter().map(|(n, _)| n.clone()).zip(args).collect();
+    let env: Env = f.params.iter().map(|(n, _)| n.as_str()).zip(args.into_iter().map(Cow::Owned)).collect();
     if !crate::recursion::recursive(f) {
         return expr::<RECORD>(&f.body, &env, &types, p, fuel, Some(&f.result), depth);
     }
@@ -1610,10 +1666,10 @@ fn call_at<const RECORD: bool>(
 }
 
 #[inline(never)]
-fn call_recursive<const RECORD: bool>(
+fn call_recursive<'a, const RECORD: bool>(
     p: &Program,
-    f: &Function,
-    mut env: Env,
+    f: &'a Function,
+    mut env: Env<'a>,
     types: crate::check::Env,
     fuel: &mut u64,
     depth: usize,
@@ -1630,9 +1686,9 @@ fn call_recursive<const RECORD: bool>(
                 Expr::Let(n, annotation, a, b) => {
                     #[cfg(not(target_arch="wasm32"))]
                     if RECORD { observed.push(body); }
-                    let t = crate::check::infer_context(a, &ts, p, annotation.as_deref())?;
+                    let t = binding_type(a, &ts, p, annotation.as_deref())?;
                     let value = expr::<RECORD>(a, &local, &ts, p, fuel, Some(&t), depth)?;
-                    local.insert(n.clone(), value);
+                    local.insert(n.as_str(), Cow::Owned(value));
                     ts.insert(n.clone(), t);
                     body = b;
                 }
@@ -1656,8 +1712,8 @@ fn call_recursive<const RECORD: bool>(
                     env = f
                         .params
                         .iter()
-                        .map(|(n, _)| n.clone())
-                        .zip(values)
+                        .map(|(n, _)| n.as_str())
+                        .zip(values.into_iter().map(Cow::Owned))
                         .collect();
                     break;
                 }
@@ -1795,7 +1851,7 @@ fn evaluate_local<const RECORD: bool>(e: &Expr, frame: Frame<'_>, fuel: &mut u64
                         let cost=(0..size).fold(0u64,|cost,i|cost.saturating_add(1+b.with_item(begin+i,|v|weight(v.unwrap()))));
                         charge(fuel,cost)?;
                         let view=Value::Buffer(b.range_snapshot(start,count));
-                        let mut local=copy_scope(env, &a[2], fuel)?;local.insert(name.clone(),view);
+                        let mut local=copy_scope(env, &a[2], fuel)?;local.insert(name.as_str(),Cow::Owned(view));
                         let mut ts=types.clone();ts.insert(name.clone(),Type::Buffer(t.clone()));
                         return expr::<RECORD>(body,&local,&ts,p,fuel,Some(&ty),depth);
                     }

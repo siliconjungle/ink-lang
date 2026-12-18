@@ -153,36 +153,60 @@ pub fn function_dependencies(p: &Program, root: &str, limit: usize) -> LangResul
     Ok(result)
 }
 
-/// Report free uses in the lexical tree. Siblings share an immutable view of
-/// the same scope. Avoid cloning every enclosing binding at every AST edge.
-pub(crate) fn visit_free<'a>(e: &'a Expr, mut visit: impl FnMut(&'a str)) {
-    enum Task<'a> {
-        Visit(&'a Expr),
-        Enter(&'a str),
-        Exit,
-    }
-    use Task::*;
-    let mut bound = Vec::new();
-    let mut pending = vec![Visit(e)];
-    while let Some(task) = pending.pop() {
-        match task {
-            Enter(name) => bound.push(name),
-            Exit => {
-                bound.pop();
-            }
-            Visit(Expr::Var(n)) => {
-                if !bound.contains(&n.as_str()) {
-                    visit(n);
+enum FreeTask<'a> {
+    Visit(&'a Expr),
+    Enter(&'a str),
+    Exit,
+}
+
+/// Iterative lexical traversal. A binding chain can reuse the traversal
+/// stacks for all its initializers. No symbol or result outlives a visit.
+#[derive(Default)]
+pub(crate) struct FreeVisitor<'a> {
+    pending: Vec<FreeTask<'a>>,
+    bound: Vec<&'a str>,
+}
+
+impl<'a> FreeVisitor<'a> {
+    pub fn visit(&mut self, e: &'a Expr, mut visit: impl FnMut(&'a str)) {
+        use FreeTask::*;
+        let Self { pending, bound } = self;
+        pending.clear();
+        bound.clear();
+        pending.push(Visit(e));
+        while let Some(task) = pending.pop() {
+            match task {
+                Enter(name) => bound.push(name),
+                Exit => { bound.pop(); }
+                Visit(Expr::Var(n)) => {
+                    if !bound.contains(&n.as_str()) { visit(n); }
                 }
+                Visit(Expr::Let(name, _, initializer, body)) => {
+                    // Bind only after the initializer has read the outer value.
+                    pending.extend([Exit, Visit(body), Enter(name), Visit(initializer)]);
+                }
+                Visit(Expr::Lambda(name, body)) => pending.extend([Exit, Visit(body), Enter(name)]),
+                // Schedule direct children in reverse source order on the
+                // existing work stack. No temporary child vectors are needed.
+                Visit(Expr::Binary(_, a, b)) => pending.extend([Visit(b), Visit(a)]),
+                Visit(Expr::Field(x, _) | Expr::Neg(x) | Expr::Try(x)) => pending.push(Visit(x)),
+                Visit(Expr::Call(_, args)) => pending.extend(args.iter().rev().map(Visit)),
+                Visit(Expr::Method(receiver, _, args)) => {
+                    pending.extend(args.iter().rev().map(Visit));
+                    pending.push(Visit(receiver));
+                }
+                Visit(Expr::Record(_, fields)) => {
+                    pending.extend(fields.iter().rev().map(|(_, e)| Visit(e)));
+                }
+                Visit(Expr::Num(_) | Expr::Float(_) | Expr::Double(_) | Expr::Bool(_)
+                    | Expr::String(_) | Expr::Unit) => {}
             }
-            Visit(Expr::Let(name, _, initializer, body)) => {
-                // Bind only after the initializer has read the outer value.
-                pending.extend([Exit, Visit(body), Enter(name), Visit(initializer)]);
-            }
-            Visit(Expr::Lambda(name, body)) => pending.extend([Exit, Visit(body), Enter(name)]),
-            Visit(e) => pending.extend(children(e).into_iter().rev().map(Visit)),
         }
     }
+}
+
+pub(crate) fn visit_free<'a>(e: &'a Expr, visit: impl FnMut(&'a str)) {
+    FreeVisitor::default().visit(e, visit);
 }
 
 pub fn free_variables(e: &Expr) -> BTreeSet<String> {

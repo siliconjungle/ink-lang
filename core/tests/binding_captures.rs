@@ -85,7 +85,19 @@ fn free_uses_agree_with_an_independent_lexical_walk() {
             }
             Expr::Binary(_, a, b) => expected(a).union(&expected(b)).cloned().collect(),
             Expr::Call(_, xs) => xs.iter().flat_map(expected).collect(),
-            _ => unreachable!(),
+            Expr::Method(base, _, args) => {
+                let mut names = expected(base);
+                names.extend(args.iter().flat_map(expected));
+                names
+            }
+            Expr::Neg(x) | Expr::Try(x) | Expr::Field(x, _) => expected(x),
+            Expr::Record(_, fields) => fields.iter().flat_map(|(_, x)| expected(x)).collect(),
+            Expr::Num(_)
+            | Expr::Unit
+            | Expr::Bool(_)
+            | Expr::String(_)
+            | Expr::Float(_)
+            | Expr::Double(_) => BTreeSet::new(),
         }
     }
     fn term(seed: &mut u32, depth: u32) -> Expr {
@@ -94,7 +106,7 @@ fn free_uses_agree_with_an_independent_lexical_walk() {
         if depth == 0 {
             return Expr::Var(name);
         }
-        match *seed % 5 {
+        match *seed % 11 {
             0 => Expr::Lambda(name, Box::new(term(seed, depth - 1))),
             1 | 2 => Expr::Let(
                 name,
@@ -107,6 +119,16 @@ fn free_uses_agree_with_an_independent_lexical_walk() {
                 Box::new(term(seed, depth - 1)),
                 Box::new(term(seed, depth - 1)),
             ),
+            4 => Expr::Method(
+                Box::new(term(seed, depth - 1)),
+                name,
+                vec![term(seed, depth - 1)],
+            ),
+            5 => Expr::Field(Box::new(term(seed, depth - 1)), name),
+            6 => Expr::Try(Box::new(term(seed, depth - 1))),
+            7 => Expr::Neg(Box::new(term(seed, depth - 1))),
+            8 => Expr::Record(name.clone(), vec![(name, term(seed, depth - 1))]),
+            9 => Expr::Unit,
             _ => Expr::Call(
                 "f".into(),
                 vec![
@@ -117,7 +139,7 @@ fn free_uses_agree_with_an_independent_lexical_walk() {
             ),
         }
     }
-    for mut seed in 0..384 {
+    for mut seed in 0..1024 {
         let e = term(&mut seed, 6);
         assert_eq!(free_variables(&e), expected(&e));
     }
@@ -209,4 +231,75 @@ fn longest_prefix_with_nested_records_keeps_json_depth_headroom() {
         CheckedModule::from_bytes(&bytes).unwrap().bytes().unwrap(),
         bytes
     );
+}
+
+#[test]
+fn nested_records_in_callbacks_keep_lexical_scopes_and_fuel() {
+    let m = CheckedModule::from_source(
+        parse(
+            r#"
+module Nested;
+record Point {id:u32,values:List<u32>,}
+fn weigh(points:List<Point>,use_first:Bool)->List<u32>{
+    let spare:Point=Point{id:9,values:[4,5,6]};
+    let first:Point=points.at_or(0,spare);
+    let chosen:Point=choose(use_first,first,spare);
+    let spare:List<u32>=chosen.values;
+    let first:List<u32>=points.map(fn(p)=>choose(
+        (p.id==chosen.id || length(p.values)==0) && use_first,
+        spare.at_or(0,0),p.values.at_or(1,0)));
+    let chosen:List<u32>=first.map(fn(first)=>first+chosen.id);
+    return chosen;
+}
+"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let points = List(vec![
+        Record(
+            "Point".into(),
+            [
+                ("id".into(), U32(5)),
+                ("values".into(), List(vec![U32(7), U32(8)])),
+            ]
+            .into(),
+        ),
+        Record(
+            "Point".into(),
+            [("id".into(), U32(2)), ("values".into(), List(vec![]))].into(),
+        ),
+        Record(
+            "Point".into(),
+            [
+                ("id".into(), U32(3)),
+                ("values".into(), List(vec![U32(9), U32(17)])),
+            ]
+            .into(),
+        ),
+    ]);
+    // Minimum language fuel recorded on the owning reference evaluator.
+    for (args, expected, cost) in [
+        (vec![points.clone(), Bool(true)], vec![12, 12, 22], 199u64),
+        (vec![points, Bool(false)], vec![17, 9, 26], 215),
+        (vec![List(vec![]), Bool(false)], vec![], 67),
+    ] {
+        for cap in 0..cost {
+            let mut budget = cap;
+            assert!(call_checked(&m, "weigh", args.clone(), &mut budget)
+                .unwrap_err()
+                .contains("budget exhausted"));
+            // The list of records is charged together, without changing an
+            // insufficient remainder during that charge.
+            if cost > 100 && (8..20).contains(&cap) {
+                assert_eq!(budget, cap - 7);
+            }
+        }
+        let mut budget = cost;
+        assert_eq!(
+            call_checked(&m, "weigh", args, &mut budget).unwrap(),
+            List(expected.into_iter().map(U32).collect())
+        );
+        assert_eq!(budget, 0);
+    }
 }
