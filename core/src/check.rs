@@ -366,6 +366,45 @@ impl<'a> Prior<'a> {
 pub(crate) fn check_edit(p: &Program, previous: &crate::core::CheckedModule) -> LangResult<usize> {
     check_impl(p, false, Prior::new(p, previous))
 }
+// The reference and the checker share this set. Parser keywords and method
+// names have different rules and must not reserve additional function names.
+const SPECIAL_FUNCTIONS: &[&str] = &[
+    "sum",
+    "list",
+    "Int",
+    "Some",
+    "Ok",
+    "Err",
+    "checked_add",
+    "checked_sub",
+    "checked_mul",
+    "count",
+    "foldr",
+    "fold_until",
+    "foldl",
+    "choose",
+    "repeat",
+    "repeat_until",
+    "buffer",
+    "buffer_fill",
+    "parallel_map",
+    "length",
+    "vec2",
+    "vec3",
+    "vec4",
+    "quot_or",
+    "rem_or",
+];
+
+/// Built-in names that cannot be used for a top-level pure function.
+pub fn reserved_function_names() -> impl Iterator<Item = &'static str> {
+    crate::word::NAMES
+        .iter()
+        .chain(crate::primitives::NAMES)
+        .chain(SPECIAL_FUNCTIONS)
+        .copied()
+}
+
 fn check_impl(p: &Program, authoring: bool, prior: Option<Prior<'_>>) -> LangResult<usize> {
     let mut names = BTreeSet::new();
     let mut reused = 0;
@@ -374,38 +413,17 @@ fn check_impl(p: &Program, authoring: bool, prior: Option<Prior<'_>>) -> LangRes
             crate::statecheck::validate_type(t, p)?;
         }
         crate::statecheck::validate_type(&f.result, p)?;
-        if crate::word::primitive(&f.name) || crate::primitives::primitive(&f.name)
-            || [
-                "sum",
-                "list",
-                "Int",
-                "Some",
-                "Ok",
-                "Err",
-                "checked_add",
-                "checked_sub",
-                "checked_mul",
-                "count",
-                "foldr",
-                "fold_until",
-                "foldl",
-                "choose",
-                "repeat",
-                "repeat_until",
-                "buffer",
-                "buffer_fill",
-                "parallel_map",
-                "length",
-                "vec2",
-                "vec3",
-                "vec4",
-                "quot_or",
-                "rem_or",
-            ]
-            .contains(&f.name.as_str())
-            || !names.insert(f.name.clone())
+        if crate::word::primitive(&f.name)
+            || crate::primitives::primitive(&f.name)
+            || SPECIAL_FUNCTIONS.contains(&f.name.as_str())
         {
-            return Err(format!("reserved or duplicate function {}", f.name));
+            return Err(format!(
+                "reserved function name '{}'. Rename this function to avoid the built-in",
+                f.name
+            ));
+        }
+        if !names.insert(f.name.clone()) {
+            return Err(format!("duplicate function {}", f.name));
         }
         if prior.as_ref().is_some_and(|old| old.reusable(index, &f.body)) {
             reused += 1;
@@ -810,7 +828,13 @@ fn infer_method(e: &Expr, env: &Env, p: &Program, want: Option<&Type>) -> LangRe
                 return crate::local_collections::infer_method(e, env, p, want, receiver);
             }
             if let Type::Option(inner) = &receiver {
-                if n == "ok_or" && args.len() == 1 {
+                if n == "unwrap_or" {
+                    return Err("Option.unwrap_or is only available in actions. In a pure function use match value { Some(x) => x, None => fallback, }".into());
+                }
+                if n == "ok_or" {
+                    if args.len() != 1 {
+                        return Err("Option.ok_or expects one error value".into());
+                    }
                     return Ok(Type::Result(
                         inner.clone(),
                         Box::new(infer(&args[0], env, p)?),
@@ -853,17 +877,23 @@ fn infer_method(e: &Expr, env: &Env, p: &Program, want: Option<&Type>) -> LangRe
                     }
                     return Ok(output.unwrap());
                 }
-                if args.len() != 1 {
-                    return Err("variant map requires one lambda".into());
-                }
-                let Expr::Lambda(var, body) = &args[0] else {
-                    return Err("variant map requires a lambda".into());
-                };
                 let inner = match (&receiver, n.as_str()) {
                     (Type::Option(a), "map")
                     | (Type::Result(a, _), "map")
                     | (Type::Result(_, a), "map_err") => a.as_ref(),
-                    _ => return Err("unsupported variant method".into()),
+                    (Type::Option(_), _) => {
+                        return Err(format!(
+                        "unknown Option method '{n}'. Pure functions support map, fold and ok_or"
+                    ))
+                    }
+                    _ => {
+                        return Err(format!(
+                        "unknown Result method '{n}'. Pure functions support map, map_err and fold"
+                    ))
+                    }
+                };
+                let [Expr::Lambda(var, body)] = args.as_slice() else {
+                    return Err(format!("{n} expects one lambda argument"));
                 };
                 let mut local = env.clone();
                 local.insert(var.clone(), inner.clone());
@@ -944,8 +974,11 @@ fn infer_method(e: &Expr, env: &Env, p: &Program, want: Option<&Type>) -> LangRe
                 let ty = infer_context(body, &local, p, ctx)?;
                 return Ok(Type::List(Box::new(ty)));
             }
+            if !matches!(n.as_str(), "map" | "filter" | "map_indexed") {
+                return Err(format!("unsupported collection method {n}"));
+            }
             if args.len() != 1 {
-                return Err("collection method requires one lambda".into());
+                return Err(format!("{n} expects one lambda argument"));
             }
             if n == "map_indexed" {
                 let Expr::Lambda(index, inner_lambda) = &args[0] else {
@@ -964,7 +997,7 @@ fn infer_method(e: &Expr, env: &Env, p: &Program, want: Option<&Type>) -> LangRe
                 return Ok(Type::List(Box::new(infer_context(body, &local, p, ctx)?)));
             }
             let Expr::Lambda(var, body) = &args[0] else {
-                return Err("collection method requires a lambda".into());
+                return Err(format!("{n} expects a lambda argument"));
             };
             let mut local = env.clone();
             local.insert(var.clone(), (*inner).clone());

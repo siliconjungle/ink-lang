@@ -21,6 +21,80 @@ fn observed(text: &str, declaration: &str, expected: &str, which: usize, count: 
 }
 
 #[test]
+fn variant_methods_explain_the_actual_call_before_checking_callbacks() {
+    for (ty, expression, expected) in [
+        (
+            "Option<u32>",
+            "x.unwrap_or(0)",
+            "Option.unwrap_or is only available in actions",
+        ),
+        (
+            "Option<u32>",
+            "x.ok_or()",
+            "Option.ok_or expects one error value",
+        ),
+        (
+            "Option<u32>",
+            "x.map_err(1)",
+            "unknown Option method 'map_err'",
+        ),
+        (
+            "Result<u32,u32>",
+            "x.ok_or(0)",
+            "unknown Result method 'ok_or'",
+        ),
+        (
+            "Result<u32,u32>",
+            "x.map_err(0)",
+            "map_err expects one lambda",
+        ),
+        ("Option<u32>", "x.map()", "map expects one lambda"),
+        (
+            "List<u32>",
+            "x.size()",
+            "unsupported collection method size",
+        ),
+    ] {
+        let source = format!("module Test; fn f(x:{ty})->u32{{return {expression};}}");
+        let p = parse_surface(&source, []).unwrap().elaborate().unwrap();
+        let error = check::check(&p).unwrap_err();
+        assert!(error.contains(expected), "{expression}: {error}");
+        observed(&source, "f", expression, 0, 1);
+    }
+    for source in [
+        "module Test; fn f(x:Option<u32>)->u32{return match x {Some(n)=>n,None=>0,};}",
+        "module Test; query q(x:Option<u32>)->u32{return x.unwrap_or(0);}",
+        "module Test; fn f(x:Result<u32,u32>)->Result<u32,u32>{return x.map_err(fn(e)=>e+1);}",
+    ] {
+        let p = parse_surface(source, []).unwrap().elaborate().unwrap();
+        check::check(&p).unwrap();
+    }
+}
+
+#[test]
+fn reserved_function_names_match_the_checker_and_differ_from_duplicates() {
+    let mut p = parse_surface("module Test; fn identity(x:u32)->u32{return x;}", [])
+        .unwrap()
+        .elaborate()
+        .unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    for name in check::reserved_function_names() {
+        assert!(seen.insert(name), "repeat name {name}");
+        p.functions[0].name = name.into();
+        let failure = check::check(&p).unwrap_err();
+        assert!(
+            failure.contains(&format!("reserved function name '{name}'")),
+            "{failure}"
+        );
+    }
+    assert!(seen.contains("choose") && !seen.contains("unwrap_or"));
+    p.functions[0].name = "identity".into();
+    check::check(&p).unwrap();
+    p.functions.push(p.functions[0].clone());
+    assert_eq!(check::check(&p).unwrap_err(), "duplicate function identity");
+}
+
+#[test]
 fn tracks_a_whole_operand_argument_or_the_exact_repeated_occurrence() {
     observed(
         "module Test; fn f(x:u32)->Bool{return x+2;}",
