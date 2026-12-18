@@ -95,6 +95,10 @@ pub mod packages;
 pub mod sandbox;
 pub mod portable;
 pub mod render;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod graphics;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod application;
 
 pub mod representations;
 

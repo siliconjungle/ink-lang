@@ -25,12 +25,10 @@ also contains proposed features.
 [Documentation index](docs/README.md) ·
 [Current development and remaining work](docs/current-development.md)
 
-The graphics/application stack is being extended in a local development checkout.
-Its [typed graphics](docs/graphics-source.md), [application](docs/applications.md)
-and [numerical libraries](docs/numerical-libraries.md) documentation explicitly
-marks this integration scope. These pages do not mean those changes are already
-published in the pinned main packages, that the game is fully ported, or that
-the strict performance and platform-export gates have passed.
+Build a [typed application](docs/applications.md) with checked graphics and a
+generic desktop or browser host. The [platform checks](docs/application-targets.md)
+describe the exercised hardware and the remaining deployment work. For downloaded
+code, use the [restricted package host](docs/sandbox.md).
 
 ## Philosophy
 

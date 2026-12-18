@@ -41,7 +41,7 @@ semver = { version = "1", features = ["serde"] }
 num-bigint = { version = "0.4", features = ["serde"] }
 num-traits = "0.2"
 
-naga = { version = "30.0.1", features = ["wgsl-in"] }
+naga = { version = "30.0.1", features = ["wgsl-in", "glsl-out", "msl-out", "hlsl-out", "spv-out"] }
 
 [profile.release]
 lto = "thin"

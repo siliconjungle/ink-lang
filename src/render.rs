@@ -8,7 +8,7 @@ use std::{
 };
 
 #[path = "../hosts/render/schema.rs"]
-mod schema;
+pub(crate) mod schema;
 use schema::{Frame, Pass, Resource};
 
 #[derive(serde::Deserialize)]
@@ -19,6 +19,11 @@ enum FrameDescription {
 }
 
 pub fn build(module: &CheckedModule, function: &str, shader: &str, output: &Path) -> LangResult<()> {
+    let frame=checked_frame(module,function,shader)?;
+    emit(&frame,shader,output)
+}
+
+pub(crate) fn checked_frame(module:&CheckedModule,function:&str,shader:&str)->LangResult<Frame>{
     let mut rendered = eval::call_checked(module, function, vec![], &mut 200_000)?.json();
     normalize(&mut rendered);
     let mut frame = match serde_json::from_value(rendered)
@@ -38,6 +43,10 @@ pub fn build(module: &CheckedModule, function: &str, shader: &str, output: &Path
         }
     }
     check(&frame, shader)?;
+    Ok(frame)
+}
+
+pub(crate) fn emit(frame:&Frame,shader:&str,output:&Path)->LangResult<()>{
     let data = serde_json::to_string(&frame).map_err(|error| error.to_string())?;
     let shader_js = serde_json::to_string(shader).map_err(|error| error.to_string())?;
     fs::create_dir_all(output).map_err(|error| error.to_string())?;

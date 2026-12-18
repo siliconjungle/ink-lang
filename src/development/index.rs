@@ -5,6 +5,7 @@ const EXAMPLES: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/examples.r
 
 pub(super) const KEYWORDS: &[&str] = &[
     "module",
+    "graphics",
     "import",
     "as",
     "record",

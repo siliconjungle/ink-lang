@@ -223,12 +223,15 @@ fn run() -> LangResult<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     let cmd = args.first().map(String::as_str).unwrap_or("help");
     if verified_language::development::COMMANDS.contains(&cmd) { return verified_language::development::command(&args); }
+    if cmd == "build-app" { return verified_language::application::command(&args[1..]); }
+    if cmd == "emit-shader" { return verified_language::graphics::command(&args[1..]); }
     if cmd == "sandbox" { return verified_language::sandbox::command(&args[1..]); }
     if cmd == "package" { return verified_language::packages::command(&args[1..]); }
     const OPTIONS: &[&str] = &[
         "--budget",
         "--plan",
         "--shader",
+        "--graphics",
         "--registry",
         "--state-limit",
         "--planning-seconds",
@@ -921,7 +924,8 @@ fn run() -> LangResult<()> {
         println!("ink law-bitvector-obligation THEOREMS.ink LAW_NAME -o CNF.json\nExported scalar obligations remain unproved until emit-laws replays a hinted-RUP certificate.");
         println!("ink semantic-bitvector-obligation SOURCE GOAL.json [--core] [--semantics opaque-v1|fixed-words-v2|fixed-scalars-v3|fixed-scalars-v4|fixed-counts-v5] [--encoding literal-v1|shared-v2|shared-select-v3] -o CNF.json");
         println!("ink emit-semantic SOURCE [--core] -o SUBJECT.json\nink check-selection CORE.json PACKAGE.json\nExecution, lowering and core emission accept --optimise KNOWLEDGE_DIRECTORY or SNAPSHOT.json (external search) or --selection PACKAGE.json (checked replay). Optional --search-tool PATH, --search-budget N, --python PATH and --plan-cache DIRECTORY [--plan-cache-context FILE]. INK_DISTRIBUTION locates an optional installed tool bundle.");
-        println!("ink build-render SOURCE FUNCTION --shader SHADER.wgsl -o DIRECTORY\nink check-representation SOURCE REQUEST.json\nink emit-representation SOURCE REQUEST.json [--target rust|rust-packed|rust-memo|javascript|wasm32|rust-wasm|rust-wasm-packed|rust-wasm-memo|wgpu|webgpu] -o OUTPUT\nink execute-representation SOURCE REQUEST.json SCRIPT.json [--restore SNAPSHOT] [--snapshot-out SNAPSHOT] (compiles standalone Rust; requires Cargo; script supports call and portable migrate steps)");
+        println!("{}", verified_language::application::HELP);
+        println!("ink emit-shader SOURCE [--target wgsl|webgl2|spirv|msl|hlsl] -o DIRECTORY\nink build-render SOURCE FUNCTION [--graphics SOURCE | --shader SHADER.wgsl] -o DIRECTORY\nink check-representation SOURCE REQUEST.json\nink emit-representation SOURCE REQUEST.json [--target rust|rust-packed|rust-memo|javascript|wasm32|rust-wasm|rust-wasm-packed|rust-wasm-memo|wgpu|webgpu] -o OUTPUT\nink execute-representation SOURCE REQUEST.json SCRIPT.json [--restore SNAPSHOT] [--snapshot-out SNAPSHOT] (compiles standalone Rust; requires Cargo; script supports call and portable migrate steps)");
         println!("ink check-source-route CORE.json ROUTING.json\nink emit-action-model SOURCE -o MODEL.json [--projection legacy|structural-v2] (restricted whole-action transition projection)\nink emit-function-model SOURCE --functions NAME[,NAME...] -o MODEL.json [--core]");
         println!("ink emit-source-syntax SOURCE --roles ROLES.json -o EXPECTED.json\nink check-source-syntax SOURCE --roles ROLES.json --view VIEW.json (complete code-data binding only)");
         println!("ink check-action-values SOURCE --syntax-roles SYNTAX.json --value-roles VALUES.json --view VIEW.json\nink emit-action-values SOURCE ACTION ARGS.json --syntax-roles SYNTAX.json --value-roles VALUES.json --view VIEW.json -o IMAGE.json (typed value data only)");
@@ -946,6 +950,10 @@ ink train SOURCE --objective NAME --data DATA.json [--method coordinate|relaxed]
         return Err("--source-map requires build from source".into());
     }
     let mut captured_files = None;
+    let mut render_graphics = None;
+    if cmd != "build-render" && args.iter().any(|arg| arg == "--graphics") {
+        return Err("--graphics requires build-render or build-app".into());
+    }
     let mut source_types = verified_language::modules::SourceTypeNames::default();
     let mut decoded_input_identity = None;
     let mut p = if cmd == "check-core" || args.iter().any(|arg| arg == "--core") {
@@ -964,6 +972,7 @@ ink train SOURCE --objective NAME --data DATA.json [--method coordinate|relaxed]
         if capture_path.is_some() || source_map {
             captured_files = Some(loaded.files);
         }
+        if cmd == "build-render" { render_graphics = loaded.graphics; }
         source_types = loaded.type_names;
         loaded.program
     };
@@ -1655,16 +1664,24 @@ ink train SOURCE --objective NAME --data DATA.json [--method coordinate|relaxed]
         }
         "build-render" => {
             if args.iter().any(|argument| argument.starts_with("--") &&
-                !["--shader", "--core", "--termination-proofs", "--contract-proofs"].contains(&argument.as_str()))
+                !["--shader", "--graphics", "--core", "--termination-proofs", "--contract-proofs"].contains(&argument.as_str()))
             {
                 return Err("unsupported build-render option".into());
             }
             let function = args.get(2).ok_or("build-render requires a frame function")?;
-            let shader = arg_value(&args, "--shader")?.ok_or("build-render requires --shader FILE")?;
+            let shader = match (arg_value(&args, "--shader")?, arg_value(&args, "--graphics")?) {
+                (Some(_), Some(_)) => return Err("select either --graphics or --shader".into()),
+                (Some(file), None) => String::from_utf8(read_bounded(&file, 1_048_576)?)
+                    .map_err(|error| error.to_string())?,
+                (None, Some(file)) => {
+                    let imported = verified_language::modules::load(&file)?;
+                    core::CheckedModule::from_source(imported.program)?;
+                    imported.graphics.ok_or("source has no graphics declarations")?.wgsl
+                }
+                (None, None) => render_graphics.ok_or("build-render requires graphics declarations, --graphics SOURCE or --shader FILE")?.wgsl,
+            };
             let output = arg_value(&args, "-o")?.ok_or("build-render requires -o DIRECTORY")?;
             let module = core::CheckedModule::from_source(p)?;
-            let shader = String::from_utf8(read_bounded(&shader, 1_048_576)?)
-                .map_err(|error| error.to_string())?;
             verified_language::render::build(&module, function, &shader, Path::new(&output))?;
             println!("wrote portable render frame to {output}");
         }

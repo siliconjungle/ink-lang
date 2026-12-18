@@ -4,6 +4,7 @@
 
 ## Start here
 
+- [Trusted applications](applications.md), [device validation and deployment](application-targets.md).
 - [Development tools, language server and source maps](development-tools.md).
 - [Deterministic generation, constraint search and incremental updates](generation.md).
 - [Untrusted packages](sandbox.md) and [portable application records](portable-data.md).

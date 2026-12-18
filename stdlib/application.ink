@@ -15,19 +15,36 @@ record Button { button:u32, down:Bool, }
 record Wheel { x:f32, y:f32, mode:u32, }
 record Completion { token:u32, result:Result<List<u32>,String>, }
 record Fault { operation:String, message:String, }
+// Controller buttons and axes use the standard gamepad index order.
+// Connected numbers are stable for a connection, never an account identifier.
+record Controller { id:u32, connected:Bool, }
+record Control { id:u32, index:u32, value:f32, }
+record AssetStatus { name:String, resident:Bool, }
 enum Event {
     Key(Key), Pointer(Pointer), Button(Button), Wheel(Wheel), Resize(Size),
     Focus(Bool), Text(String), Completion(Completion), Fault(Fault), Close,
 }
+enum ExtendedEvent {
+    Basic(Event), Visible(Bool), PointerLocked(Bool), Controller(Controller),
+    Axis(Control), PadButton(Control), Asset(AssetStatus),
+    Device(Bool), AudioEnded(u32),
+}
 record Input { sequence:u32, dt:f32, events:List<Event>, }
+
+// The alternate step signature retains per-event monotonic seconds.
+record TimedEvent { seconds:f64, event:ExtendedEvent, }
+record TimedInput { sequence:u32, dt:f32, events:List<TimedEvent>, }
 
 record Upload { name:String, words:List<u32>, }
 record Play { id:u32, asset:String, gain:f32, looping:Bool, }
 record Store { token:u32, key:String, bytes:List<u32>, }
 record Load { token:u32, key:String, }
+record Stream { token:u32, asset:String, offset:u32, length:u32, }
+record Volume { id:u32, gain:f32, }
 enum Command {
     Upload(Upload), Title(String), PointerLock(Bool), CursorVisible(Bool), Quit,
     Play(Play), Stop(u32), Store(Store), Load(Load),
+    Stream(Stream), Prefetch(String), Release(String), Volume(Volume),
 }
 record Output { commands:List<Command>, present:Bool, }
 
@@ -52,3 +69,10 @@ fn load(token:u32,key:String)->Command { return Command.Load(Load{token:token,ke
 fn output(commands:List<Command>,present:Bool)->Output {
     return Output{commands:commands,present:present};
 }
+
+fn stream(token:u32,asset:String,offset:u32,length:u32)->Command {
+    return Command.Stream(Stream{token:token,asset:asset,offset:offset,length:length});
+}
+fn prefetch(asset:String)->Command { return Command.Prefetch(asset); }
+fn release(asset:String)->Command { return Command.Release(asset); }
+fn volume(id:u32,gain:f32)->Command { return Command.Volume(Volume{id:id,gain:gain}); }

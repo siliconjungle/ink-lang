@@ -1,9 +1,32 @@
 # Typed Ink graphics source
 
-Development integration: the capabilities described here are implemented locally
-and have bounded validation. They are not yet a coherent published package
-release or full Rigamaroll/Studio acceptance. See
-[current development](current-development.md) and [application hosts](applications.md).
+## Published source path
+
+The distribution accepts `graphics { ... }` blocks in trusted modules. Its
+front end translates graphics type names, resource declarations, result
+attributes and module-qualified calls to WGSL. Naga parses and validates the
+complete module. CPU declarations are checked separately. Shader names must
+be unique across the linked shader graph. The manifest records original and
+generated line origins and a hash of the WGSL.
+
+```sh
+ink emit-shader examples/graphics/field.ink --target wgsl -o build/field-shader
+ink build-render examples/graphics/application.ink frame -o build/swatch-render
+```
+
+Emission targets are `wgsl`, `webgl2`, `spirv`, `msl` and `hlsl`. WebGL2 has a
+smaller feature set. Its read-only u32 storage path uses integer textures and
+bounds-checked fetches. Unsupported translations fail the selected build.
+For a separate shader module pass `--graphics SOURCE` to `build-render` or
+`build-app`. Raw `--shader SHADER.wgsl` also remains available. See
+[applications](applications.md) and [target checks](application-targets.md).
+
+## Earlier experimental graphics branch
+
+The remaining design and experiments below refer to the separate development
+branch. Only the published path above is covered by the current distribution
+tests. In particular, the additional graph judgments and experimental lowering
+flags below are outside this release.
 
 Graphics code uses ordinary named Ink functions, records, variables and expressions
 inside an explicit `graphics` region. That region selects the native graphics

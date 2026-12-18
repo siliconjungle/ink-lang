@@ -101,6 +101,8 @@ pub struct Declaration {
     pub end: usize,
 }
 pub struct Loaded {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub graphics: Option<crate::graphics::Program>,
     pub package_exports: Option<BTreeSet<String>>,
     /// Authored cell roots. Their one-key executable table is private to lowering.
     pub value_states: BTreeSet<String>,
@@ -158,14 +160,14 @@ fn has_nominal_type(program: &Program, name: &str) -> bool {
         || program.ids.iter().any(|id| id == name)
 }
 #[derive(Clone)]
-struct Token {
-    start: usize,
-    end: usize,
-    text: String,
+pub(crate) struct Token {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) text: String,
 }
 // Only dependency headers and qualified names are recognized here; the core parser
 // owns the language grammar. Strings/comments are preserved verbatim.
-fn tokens(s: &str, limit: usize) -> LangResult<Vec<Token>> {
+pub(crate) fn tokens(s: &str, limit: usize) -> LangResult<Vec<Token>> {
     let bytes = s.as_bytes();
     let mut i = 0;
     let mut out = vec![];
@@ -243,6 +245,9 @@ struct Import {
 }
 #[derive(Clone)]
 struct Node {
+    original: Option<String>,
+    graphics: Vec<std::ops::Range<usize>>,
+    token_count: usize,
     path: PathBuf,
     text: String,
     module: String,
@@ -256,7 +261,63 @@ struct Node {
     declarations: Vec<Declaration>,
 }
 fn header(path: PathBuf, text: String, token_limit: usize) -> LangResult<Node> {
-    let ts = tokens(&text, token_limit.min(MAX_SOURCE_TOKENS))?;
+    let mut ts = tokens(&text, token_limit.min(MAX_SOURCE_TOKENS))?;
+    let token_count = ts.len();
+    let mut graphics = Vec::new();
+    let mut nesting = 0i64;
+    let mut open = None;
+    for (index, t) in ts.iter().enumerate() {
+        match t.text.as_str() {
+            "{" => {
+                if nesting == 0
+                    && index > 0
+                    && ts[index - 1].text == "graphics"
+                    && index > 1
+                    && matches!(ts[index - 2].text.as_str(), ";" | "}")
+                {
+                    open = Some(index - 1);
+                }
+                nesting += 1;
+            }
+            "}" => {
+                nesting -= 1;
+                if nesting == 0 {
+                    if let Some(first) = open.take() {
+                        graphics.push(ts[first].start..t.end);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if open.is_some() {
+        return Err("unclosed graphics region".into());
+    }
+    let (text, original) = if graphics.is_empty() {
+        (text, None)
+    } else {
+        let mut bytes = text.as_bytes().to_owned();
+        for span in &graphics {
+            for b in &mut bytes[span.clone()] {
+                if *b != b'\n' && *b != b'\r' {
+                    *b = b' ';
+                }
+            }
+        }
+        let mut regions = graphics.iter().peekable();
+        ts.retain(|token| {
+            while regions.peek().is_some_and(|span| token.start >= span.end) {
+                regions.next();
+            }
+            !regions
+                .peek()
+                .is_some_and(|span| span.contains(&token.start))
+        });
+        (
+            String::from_utf8(bytes).map_err(|e| e.to_string())?,
+            Some(text),
+        )
+    };
     let mut at = 0;
     if ts.first().map(|t| t.text.as_str()) != Some("module") {
         return Err("expected module declaration".into());
@@ -391,6 +452,9 @@ fn header(path: PathBuf, text: String, token_limit: usize) -> LangResult<Node> {
         return Err("import namespace conflicts with a declaration".into());
     }
     Ok(Node {
+        original,
+        graphics,
+        token_count,
         path,
         text,
         module,
@@ -683,6 +747,7 @@ pub const STANDARD: &[(&str, &str)] = &[
     ("std:generation", include_str!("../stdlib/generation.ink")),
     ("std:lists", include_str!("../stdlib/lists.ink")),
     ("std:render", include_str!("../stdlib/render.ink")),
+    ("std:graphics", include_str!("../stdlib/graphics.ink")),
     ("std:application", include_str!("../stdlib/application.ink")),
     ("std:text", include_str!("../knowledge/libraries/text.ink")),
     ("std:math", include_str!("../knowledge/libraries/math.ink")),
@@ -797,7 +862,9 @@ impl ParseCache {
     fn header(&mut self, path: &Path, text: String, remaining: usize) -> LangResult<Node> {
         self.seen.insert(path.to_owned());
         if let Some(node) = self.headers.get(path) {
-            if node.text == text && node.tokens.len() <= remaining {
+            if node.original.as_ref().unwrap_or(&node.text) == &text
+                && node.token_count <= remaining
+            {
                 self.stats.reused_headers += 1;
                 return Ok(node.clone());
             }
@@ -911,7 +978,12 @@ impl Loader<'_> {
                         ));
                     }
                 }
-                self.token_count += node.tokens.len();
+                self.token_count += node.token_count;
+                if !node.graphics.is_empty()
+                    && (cfg!(target_arch = "wasm32") || self.sources.sealed())
+                {
+                    return Err("graphics require a trusted application source graph".into());
+                }
                 node.module = self.sources.identity(&path, &node.module)?;
                 if let Some(prior) = self.modules.insert(node.module.clone(), path.clone()) {
                     return Err(format!(
@@ -1257,6 +1329,25 @@ fn load_impl(
         total: 0,
     };
     loader.visit(path)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let graphics = crate::graphics::compile(loader.nodes.iter().filter_map(|node| {
+        let source = node.original.as_ref()?;
+        Some(crate::graphics::Unit {
+            path: &node.path,
+            source,
+            regions: &node.graphics,
+            aliases: node
+                .imports
+                .iter()
+                .zip(&node.deps)
+                .filter_map(|(import, index)| {
+                    (!loader.nodes[*index].graphics.is_empty())
+                        .then_some((import.alias.as_str(), loader.nodes[*index].module.as_str()))
+                })
+                .collect(),
+            module: &node.module,
+        })
+    }))?;
     let mut surface = loader.program(0)?;
     let program = &mut surface.program;
     if program.module.contains('.') {
@@ -1407,15 +1498,18 @@ fn load_impl(
                 type_names.insert(&node.module, name, linked);
             }
         }
+        let source = node.original.unwrap_or(node.text);
         files.push(SourceFile {
             declarations: node.declarations,
             path: node.path,
             module: node.module,
-            sha256: format!("{:x}", Sha256::digest(node.text.as_bytes())),
-            source: node.text,
+            sha256: format!("{:x}", Sha256::digest(source.as_bytes())),
+            source,
         });
     }
     Ok(Loaded {
+        #[cfg(not(target_arch = "wasm32"))]
+        graphics,
         package_exports: None,
         value_states,
         program,
@@ -1431,7 +1525,33 @@ pub(crate) fn outline(
     path: &Path,
     source: &str,
 ) -> LangResult<(String, Vec<Declaration>, BTreeMap<String, String>)> {
-    let node = header(path.to_owned(), source.to_owned(), MAX_SOURCE_TOKENS)?;
+    let mut node = header(path.to_owned(), source.to_owned(), MAX_SOURCE_TOKENS)?;
+    // Keep graphics symbols discoverable without putting them in the CPU
+    // linker's namespace. Only index module-scope declarations.
+    for region in &node.graphics {
+        let words = tokens(&source[region.clone()], MAX_SOURCE_TOKENS)?;
+        let mut depth = 0usize;
+        for pair in words.windows(2) {
+            let keyword = &pair[0].text;
+            match keyword.as_str() {
+                "{" => depth += 1,
+                "}" => depth = depth.saturating_sub(1),
+                "fn" | "record" | "struct" | "const" | "alias" | "uniform" | "storage"
+                | "texture" | "sampler" if depth == 1 && identifier(&pair[1].text) => {
+                    let name = &pair[1];
+                    node.declarations.push(Declaration {
+                        kind: keyword.clone(),
+                        name: name.text.clone(),
+                        linked: name.text.clone(),
+                        start: region.start + name.start,
+                        end: region.start + name.end,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    node.declarations.sort_by_key(|d| d.start);
     Ok((
         node.module,
         node.declarations,

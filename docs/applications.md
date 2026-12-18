@@ -1,9 +1,8 @@
 # One Ink application
 
-Development integration: this interface is implemented in the local graphics
-checkout and is not yet a complete published game/Studio release. See
-[current development](current-development.md) for package status and remaining
-acceptance gates. The commands below require that development compiler.
+Use `ink build-app` for trusted source. It generates a host executable or a
+browser bundle. The generated program can call platform APIs. Run downloaded
+extensions through the [sandbox](sandbox.md) with separate grants.
 
 `std:application` is an ordinary Ink library defining typed inputs and external
 effect commands. `std:render` describes the render graph, and `graphics { ... }`
@@ -11,15 +10,14 @@ contains checked vertex and fragment functions. Configuration, model transitions
 input interpretation and the choice of commands belong to Ink source.
 
 The complete small example is
-`examples/graphics/application.ink` in the development checkout.
+`examples/graphics/application.ink` in this repository.
 It uses the existing record, payload enum, state, query, change, function, match
 and fold syntax. Importing this library does not add executable core primitives.
 
-The current application entry binding consumes `app.Output.commands`. Its selected
-step must not declare core event emissions: an event-consuming application bridge
-is still pending, and builds reject that unsupported binding before creating an
-output bundle. Other exported state actions retain their ordinary outbox and
-acknowledgement APIs for explicit state clients.
+The second fixture, `examples/graphics/field.ink`, generates 4,096 words of
+seeded data on each step. It then draws a 512×512 two-pass frame. Both fixtures
+emit typed events. The application host acknowledges delivery before applying
+the returned commands.
 
 ```ink
 import "std:application" as app;
@@ -37,14 +35,24 @@ change step(input:app.Input)->app.Output writes(Session) {
 Build into a fresh directory:
 
 ```sh
-ink build-app application.ink configuration step --frame frame --target all -o bundle
+ink build-app examples/graphics/application.ink configuration step --frame frame --target all -o build/swatch
+ink build-app examples/graphics/field.ink configuration step --frame frame --target web --web-cpu wasm32 --web-transfer words -o build/field
+python3 -m http.server 8000 --bind 127.0.0.1 --directory build/field/web
 ```
 
 Targets are `web` (WebGPU and WebGL2), `native` (the selected Cargo host target),
 or `all`. `--web-cpu javascript|wasm32` explicitly selects the browser CPU
 implementation; JavaScript remains the default. The Wasm option uses the same
 checked state compiler and shared ABI codecs, preserving wide integers and exact
-float payloads. It does not run a profitability probe or claim a performance win.
+float payloads. Wasm builds require the Rust target `wasm32-unknown-unknown`.
+The default `--web-transfer json` encodes the response as JSON. An explicit
+`--web-transfer words` with Wasm moves upload arrays as little-endian u32 blocks
+and retains the same command order and checkpoint encoding. Choose
+`--web-graphics both|webgpu|webgl2` to control the emitted graphics paths.
+When both are included, opening the page with `?api=webgl2` or `?api=webgpu`
+selects the corresponding path. Automatic mode requests WebGPU first and
+uses WebGL2 if no adapter is available. WebGPU requires a secure context.
+`--shader FILE` supplies raw WGSL as an alternative to the typed shader source.
 `--graphics SOURCE` allows graphics to come from another checked source
 graph. Shared source paths must contain identical bytes in the CPU and graphics
 captures. `--cargo PATH` selects the Cargo entry point. Native generation uses a
@@ -60,7 +68,20 @@ These adapters contain platform API calls; they do not contain game behavior.
 ## Ordered transitions and effects
 
 `Input` contains a sequence number, elapsed seconds and an ordered event list.
-The model action commits before its returned commands execute, in list order.
+An alternate `TimedInput` includes a monotonic timestamp and `ExtendedEvent` per
+event. This adds visibility, pointer lock, controller connect, axis and button
+changes, asset residency notifications, audio completion and device availability.
+The application owns elapsed-time clamping, repeat handling and filtering.
+
+A committed model action exposes its outbox in commit and position order.
+The browser adapter dispatches a cancelable `ink-event` on the canvas or invokes
+an injected `onEvent` receiver. Declining delivery holds the pending commands.
+The caller can retry via `await app.retry()` without advancing the model again.
+The native window host writes the events as JSON lines. Embedders can use
+the generated model and supply a receiver. Make durable consumers idempotent
+by application, commit and position. A checkpoint preserves unacknowledged
+events. It does not journal pending external commands. State commits and
+external effects are separate durability boundaries.
 `Quit` terminates command processing and prevents presentation. A closed browser
 application rejects further steps. Native replay stops at the same command.
 Input interpretation, key-repeat policy, camera motion, game progression and the
@@ -71,7 +92,7 @@ Events cover keys, pointer position or relative motion, buttons, wheel, logical
 size, focus, text, effect completions, faults and close. Commands cover named
 buffer uploads, title, pointer lock, cursor visibility, quit, audio play/stop and
 keyed store/load. Their complete types are in
-`stdlib/application.ink` in that same development checkout.
+`stdlib/application.ink` in this repository.
 `upload_floats(name, values)` is itself written in Ink: it maps the existing exact
 `f32_bits` operation over the values and calls `upload`. It preserves signed zero,
 subnormals and explicit exceptional payloads. The host uploads little-endian word
@@ -88,38 +109,29 @@ before consuming another input. Unpresented ticks are paced; queued events and
 the elapsed clock remain intact. This is resource lifecycle handling, not an
 automatic placement or profitability decision.
 
-## Validation and current limits
+## Resource contracts
 
-The selected step action currently has no consumer for the executable core's
-event outbox. Emitting step entries are rejected; commands returned through
-`app.Output` are a separate ordered host protocol. Standalone state modules still
-support events and acknowledgement. Per-event timestamps, visibility/occlusion,
-pointer-capture acknowledgement, gamepad parity, source-selected frame graphs,
-complete audio behavior, persistence/recovery and all platform gates remain
-unfinished. Input elapsed time is supplied raw; application code owns its clamp
-and mode-clock policy.
+- Browser entry points are `createModel`, `replay` and `createApplication` in
+  `web/application.mjs`. Supply `live: false` for manual steps and `snapshot`
+  for a state checkpoint. Close each instance. The native executable also
+  supports offline model, render and recovery replays.
+- `Play`, `Stop` and `Volume` use voice IDs. Assets are PCM16 mono or stereo WAV.
+  The browser resumes audio on a user gesture. Native audio uses a bounded
+  mixer. A missing or denied device is an operational fault.
+- `Store` and `Load` use bounded application-local keys and values up to
+  256 KiB. Two checksummed generations in IndexedDB or the local application
+  directory allow recovery. A recovery warning accompanies the previous
+  generation. Use the separate [portable records](portable-data.md) API for
+  versioned extension data and migrations.
+- `Stream` fetches 1 to 262,144 bytes from a declared asset and checks covering
+  64 KiB chunk hashes. The browser supports HTTP ranges and verifies full-file
+  responses when a server ignores ranges. `Prefetch` and `Release` affect its
+  evictable cache. Native bytes are embedded in the executable. Releasing
+  cached bytes leaves active render buffers and playing voices valid.
+- The renderer retains the latest buffer words and recreates device resources
+  from them on loss. Skipping presentation still flushes transfers. Run the
+  generated native feature `application-proof` on hardware to check the
+  negative control, live staging buffers and exact final contents.
 
-The generated native executable accepts `--replay INPUT.json FRESH_OUTPUT_DIR`.
-It executes model transitions and GPU buffer/render commands, saves exact RGBA
-readbacks and a portable state snapshot, and records other effects without
-executing them. Replay does not verify windows, audio, storage or physical input.
-The repository validation tool `compare_application_replays.mjs` compares native
-and JavaScript transitions and snapshots against independently generated fixture
-outputs and checks native pixels byte for byte. Browser validation checks actual
-canvas pixels on each selected API separately.
-
-The opt-in generated Cargo feature `application-proof` enables a hardware test
-for non-presenting upload lifetime. It first demonstrates retained native staging
-buffers in a bounded negative control, then checks live buffer counts across
-repeated flushes and reads back the final buffer exactly. The feature is absent
-from normal builds. These checks do not establish game performance.
-
-This is a foundation, not full application acceptance. Complete Rigamaroll and
-Studio host migration, durable save/recovery behavior, audio/input parity,
-context/device recovery, full Windows/macOS/browser validation and strict game
-performance gates remain required. The native state adapter constructs typed input from the host event packet and
-returns typed output directly. Upload words bypass JSON serialization; small
-external effects still use their portable wire values. Input construction, word
-encoding and whole-life costs still require measurement before game adoption. No conformance result admits a faster representation, CPU/GPU move,
-numerical rewrite or learned rendering change. Those require separate checked
-correctness/applicability and comparable offline profitability evidence.
+See [application targets](application-targets.md) for reproducible fixture
+commands, measured scope, compatibility and open platform checks.

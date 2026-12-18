@@ -1,0 +1,475 @@
+//! Assemble named, trusted application entries and immutable assets. User packages
+//! execute through the separate metered host, never through a native build.
+use crate::{
+    core::{ActionKind, CheckedModule, Type},
+    eval, graphics, modules, render, runtime, state_native, LangResult,
+};
+use render::schema::{Frame, Resource};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+pub const HELP:&str="ink build-app SOURCE CONFIGURATION STEP --frame FUNCTION [--graphics SOURCE | --shader FILE] [--target web|native|all] [--web-cpu javascript|wasm32] [--web-transfer json|words] [--web-graphics both|webgpu|webgl2] [--cargo PATH] -o FRESH_DIRECTORY";
+struct Request<'a> {
+    source: &'a Path,
+    config: &'a str,
+    step: &'a str,
+    frame: &'a str,
+    graphics: Option<&'a Path>,
+    shader: Option<&'a Path>,
+    web: bool,
+    native: bool,
+    cpu: &'a str,
+    transfer: &'a str,
+    graphics_api: &'a str,
+    output: &'a Path,
+    cargo: String,
+}
+impl<'a> Request<'a> {
+    fn parse(args: &'a [String]) -> LangResult<Self> {
+        let [source, config, step, rest @ ..] = args else {
+            return Err(HELP.into());
+        };
+        let mut options = BTreeMap::new();
+        for pair in rest.chunks(2) {
+            let [key, value] = pair else {
+                return Err(HELP.into());
+            };
+            if !matches!(
+                key.as_str(),
+                "--frame"
+                    | "--graphics"
+                    | "--shader"
+                    | "--target"
+                    | "--web-cpu"
+                    | "--web-transfer"
+                    | "--web-graphics"
+                    | "--cargo"
+                    | "-o"
+            ) || options.insert(key.as_str(), value.as_str()).is_some()
+            {
+                return Err(format!("unknown or repeated argument {key}\n{HELP}"));
+            }
+        }
+        let get = |name: &str| options.get(name).copied();
+        let target = get("--target").unwrap_or("all");
+        let cpu = get("--web-cpu").unwrap_or("javascript");
+        let transfer = get("--web-transfer").unwrap_or("json");
+        let graphics_api = get("--web-graphics").unwrap_or("both");
+        if !matches!(target, "native" | "web" | "all")
+            || !matches!(transfer, "json" | "words")
+            || get("--web-transfer").is_some() && (cpu != "wasm32" || target == "native")
+            || !matches!(cpu, "javascript" | "wasm32")
+            || !matches!(graphics_api, "both" | "webgpu" | "webgl2")
+            || get("--shader").is_some() && get("--graphics").is_some()
+            || target == "native" && (get("--web-cpu").is_some() || get("--web-graphics").is_some())
+        {
+            return Err(HELP.into());
+        }
+        Ok(Self {
+            source: Path::new(source),
+            config,
+            step,
+            frame: get("--frame").ok_or(HELP)?,
+            graphics: get("--graphics").map(Path::new),
+            shader: get("--shader").map(Path::new),
+            web: target != "native",
+            native: target != "web",
+            cpu,
+            transfer,
+            graphics_api,
+            output: Path::new(get("-o").ok_or(HELP)?),
+            cargo: get("--cargo")
+                .map(String::from)
+                .or_else(|| std::env::var("INK_CARGO").ok())
+                .unwrap_or("cargo".into()),
+        })
+    }
+}
+struct Staging(Option<PathBuf>);
+impl Staging {
+    fn start(output: &Path) -> LangResult<Self> {
+        if output.file_name().is_none() || fs::symlink_metadata(output).is_ok() {
+            return Err("build-app requires a fresh output directory".into());
+        }
+        let parent = output.parent().unwrap_or(Path::new("."));
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        for _ in 0..64 {
+            let path = parent.join(format!(
+                ".ink-build-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self(Some(path))),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Err("cannot reserve staging directory".into())
+    }
+    fn finish(mut self, output: &Path) -> LangResult<()> {
+        if fs::symlink_metadata(output).is_ok() {
+            return Err("application output appeared during build".into());
+        }
+        fs::rename(self.0.as_ref().unwrap(), output).map_err(|e| e.to_string())?;
+        self.0 = None;
+        Ok(())
+    }
+}
+impl Drop for Staging {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Size {
+    width: u32,
+    height: u32,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Asset {
+    name: String,
+    path: PathBuf,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Configuration {
+    id: String,
+    title: String,
+    size: Size,
+    render_size: Size,
+    buffers: Vec<Asset>,
+    audio: Vec<Asset>,
+}
+struct Files {
+    manifest: Vec<Value>,
+    data: BTreeMap<String, Vec<u8>>,
+}
+fn read_asset(path: &Path, limit: usize) -> LangResult<Vec<u8>> {
+    if !path.is_file() {
+        return Err(format!("expected asset file {}", path.display()));
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|f| f.take(1 + limit as u64).read_to_end(&mut bytes))
+        .map_err(|e| e.to_string())?;
+    if bytes.is_empty() || bytes.len() > limit {
+        return Err(format!("empty or oversized asset {}", path.display()));
+    }
+    Ok(bytes)
+}
+fn identifier(s: &str) -> bool {
+    (1..=96).contains(&s.len())
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        && !s.contains("..")
+}
+fn assets(root: &Path, c: &Configuration) -> LangResult<Files> {
+    if !identifier(&c.id)
+        || c.title.len() > 1024
+        || c.title.chars().any(char::is_control)
+        || [&c.size, &c.render_size].iter().any(|s| {
+            s.width == 0
+                || s.height == 0
+                || s.width > 16384
+                || s.height > 16384
+                || s.width * s.height > 33_554_432
+        })
+        || c.buffers.len() + c.audio.len() > 1024
+    {
+        return Err("invalid application id, title, dimensions or asset count".into());
+    }
+    let mut seen = BTreeSet::new();
+    let mut files = Files {
+        manifest: vec![],
+        data: BTreeMap::new(),
+    };
+    let mut remaining = 512 * 1024 * 1024;
+    for (kind, list) in [("buffer", &c.buffers), ("audio", &c.audio)] {
+        for asset in list {
+            if !identifier(&asset.name) || !seen.insert(&asset.name) || asset.path.is_absolute() {
+                return Err(format!(
+                    "invalid or duplicate application asset {}",
+                    asset.name
+                ));
+            }
+            let path = fs::canonicalize(root.join(&asset.path))
+                .map_err(|e| format!("asset {}: {e}", asset.name))?;
+            if !path.starts_with(root) {
+                return Err("application asset escapes source directory".into());
+            }
+            let bytes = read_asset(&path, remaining.min(128 * 1024 * 1024))?;
+            if kind == "buffer" && bytes.len() % 4 != 0 {
+                return Err(format!(
+                    "{} must be a whole number of little-endian words",
+                    asset.name
+                ));
+            }
+            if kind == "audio" {
+                runtime::application::validate_audio(&bytes)
+                    .map_err(|e| format!("audio {}: {e}", asset.name))?;
+            }
+            remaining -= bytes.len();
+            let hash = format!("{:x}", Sha256::digest(&bytes));
+            let chunks: Vec<_> = bytes
+                .chunks(65_536)
+                .map(|part| format!("{:x}", Sha256::digest(part)))
+                .collect();
+            files.manifest.push(json!({"name":asset.name,"kind":kind,"size":bytes.len(),"sha256":hash,"chunks":chunks}));
+            files.data.entry(hash).or_insert(bytes);
+        }
+    }
+    Ok(files)
+}
+fn validate_buffers(frame: &Frame, graphics: &graphics::Program, files: &Files) -> LangResult<()> {
+    let mut layouts = naga::proc::Layouter::default();
+    layouts
+        .update(graphics.module.to_ctx())
+        .map_err(|e| e.to_string())?;
+    for frame in std::iter::once(frame).chain(frame.fallback.as_deref()) {
+        for pass in &frame.passes {
+            if pass.attachments.iter().any(|a| a.clear_parameter.is_some()) {
+                return Err("application passes require literal clear values".into());
+            }
+            for binding in &pass.bindings {
+                if binding.resource == Resource::FloatTexture {
+                    continue;
+                }
+                let asset = files
+                    .manifest
+                    .iter()
+                    .find(|a| a["name"] == binding.source && a["kind"] == "buffer")
+                    .ok_or_else(|| format!("missing buffer asset {}", binding.source))?;
+                let bytes = asset["size"].as_u64().unwrap();
+                if binding.resource == Resource::Uniform && bytes > 65_536 {
+                    return Err("uniform buffer exceeds portable limit".into());
+                }
+                for (handle, variable) in graphics.module.global_variables.iter() {
+                    if variable
+                        .binding
+                        .as_ref()
+                        .is_none_or(|b| b.group != 0 || b.binding != binding.slot)
+                    {
+                        continue;
+                    }
+                    let active = graphics
+                        .module
+                        .entry_points
+                        .iter()
+                        .enumerate()
+                        .any(|(i, e)| {
+                            (e.name == pass.vertex || e.name == pass.fragment)
+                                && !graphics.info.get_entry_point(i)[handle].is_empty()
+                        });
+                    if active && bytes < u64::from(layouts[variable.ty].size) {
+                        return Err(format!(
+                            "buffer {} is shorter than the shader layout",
+                            binding.source
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+fn write(dir: &Path, name: &str, bytes: impl AsRef<[u8]>) -> LangResult<()> {
+    fs::write(dir.join(name), bytes).map_err(|e| format!("{name}: {e}"))
+}
+fn captures<'a>(files: impl Iterator<Item = &'a modules::SourceFile>) -> LangResult<Vec<Value>> {
+    let mut views = BTreeMap::new();
+    let mut ids = vec![];
+    for file in files {
+        if let Some(prior) = views.insert(&file.path, &file.source) {
+            if prior != &file.source {
+                return Err("CPU and graphics dependencies changed during capture".into());
+            }
+            continue;
+        }
+        ids.push(json!({"module":file.module,"sha256":file.sha256}));
+    }
+    Ok(ids)
+}
+fn named(files: &[modules::SourceFile], name: &str) -> LangResult<String> {
+    files
+        .iter()
+        .find(|f| f.path == Path::new("std:application"))
+        .and_then(|f| f.declarations.iter().find(|d| d.name == name))
+        .map(|d| d.linked.clone())
+        .ok_or_else(|| format!("missing std:application.{name}"))
+}
+fn verify_entries(
+    module: &CheckedModule,
+    files: &[modules::SourceFile],
+    req: &Request,
+) -> LangResult<bool> {
+    let program = module.program();
+    let action = program
+        .actions
+        .iter()
+        .find(|a| a.name == req.step)
+        .ok_or("missing application step action")?;
+    let one = |n| named(files, n).map(Type::Named);
+    let timed = action
+        .params
+        .first()
+        .is_some_and(|(_, t)| Some(t) == one("TimedInput").ok().as_ref());
+    if action.params.len() != 1
+        || action.kind != ActionKind::Change
+        || !timed && action.params[0].1 != one("Input")?
+        || action.result != one("Output")?
+    {
+        return Err(
+            "application step must be change(app.Input or app.TimedInput) -> app.Output".into(),
+        );
+    }
+    let config = program
+        .functions
+        .iter()
+        .find(|f| f.name == req.config)
+        .ok_or("missing application configuration function")?;
+    if !config.params.is_empty() || config.result != one("Configuration")? {
+        return Err("application configuration must be fn() -> app.Configuration".into());
+    }
+    Ok(timed)
+}
+pub fn command(args: &[String]) -> LangResult<()> {
+    let req = Request::parse(args)?;
+    let loaded = modules::load(req.source)?;
+    let module = CheckedModule::from_source(loaded.program)?;
+    let timed = verify_entries(&module, &loaded.files, &req)?;
+    let config: Configuration = serde_json::from_value(
+        eval::call_checked(&module, req.config, vec![], &mut 2_000_000)?.json(),
+    )
+    .map_err(|e| format!("application configuration: {e}"))?;
+    let canonical = fs::canonicalize(req.source).map_err(|e| e.to_string())?;
+    let files = assets(
+        canonical.parent().ok_or("missing source directory")?,
+        &config,
+    )?;
+    let external = req.graphics.map(modules::load).transpose()?;
+    if let Some(ext) = &external {
+        CheckedModule::from_source(ext.program.clone())?;
+    }
+    let raw = req
+        .shader
+        .map(|path| -> LangResult<_> {
+            graphics::validate(
+                String::from_utf8(read_asset(path, 16_000_000)?).map_err(|e| e.to_string())?,
+                vec![],
+            )
+        })
+        .transpose()?;
+    let shader = raw
+        .as_ref()
+        .or_else(|| {
+            if let Some(ext) = &external {
+                ext.graphics.as_ref()
+            } else {
+                loaded.graphics.as_ref()
+            }
+        })
+        .ok_or("application needs a graphics block, --graphics SOURCE or --shader FILE")?;
+    let sources = captures(
+        loaded
+            .files
+            .iter()
+            .chain(external.iter().flat_map(|m| m.files.iter())),
+    )?;
+    let frame = render::checked_frame(&module, req.frame, &shader.wgsl)?;
+    validate_buffers(&frame, shader, &files)?;
+    let selected: BTreeSet<String> = std::iter::once(&frame)
+        .chain(frame.fallback.as_deref())
+        .flat_map(|f| f.passes.iter())
+        .flat_map(|pass| [pass.vertex.clone(), pass.fragment.clone()])
+        .collect();
+    let glsl = if req.web && req.graphics_api != "webgpu" {
+        Some(shader.glsl(Some(&selected))?)
+    } else {
+        None
+    };
+    let manifest = json!({"schema":1,"id":config.id,"title":config.title,"size":config.size,"render_size":config.render_size,"assets":files.manifest,
+        "step":req.step,"configuration":req.config,"timed":timed,"frame":frame,"frame_entry":req.frame,"native":req.native,
+        "web_cpu":req.web.then_some(req.cpu),"web_transfer":req.web.then_some(req.transfer),"web_graphics":req.web.then_some(req.graphics_api),"sources":sources,"core_sha256":module.identity()?,
+        "shader_sha256":shader.identity(),"shader_origins":shader.origins});
+    let stage = Staging::start(req.output)?;
+    let out = stage.0.as_ref().unwrap();
+    let descriptor = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
+    write(out, "app.json", &descriptor)?;
+    let art = out.join("render");
+    render::emit(&frame, &shader.wgsl, &art)?;
+    let assets_dir = out.join("assets");
+    fs::create_dir(&assets_dir).map_err(|e| e.to_string())?;
+    for (hash, bytes) in &files.data {
+        write(&assets_dir, hash, bytes)?;
+    }
+    if req.web {
+        let web = out.join("web");
+        fs::create_dir(&web).map_err(|e| e.to_string())?;
+        runtime::application::emit_web(&web)?;
+        write(
+            &web,
+            "manifest.mjs",
+            format!("export default {descriptor};\n"),
+        )?;
+        write(
+            &web,
+            "stages.mjs",
+            format!("export default {};\n", glsl.unwrap_or(Value::Null)),
+        )?;
+        fs::copy(art.join("render.mjs"), web.join("render.mjs")).map_err(|e| e.to_string())?;
+        fs::create_dir(web.join("assets")).map_err(|e| e.to_string())?;
+        for hash in files.data.keys() {
+            let path = web.join("assets").join(hash);
+            fs::hard_link(assets_dir.join(hash), &path)
+                .or_else(|_| fs::copy(assets_dir.join(hash), path).map(|_| ()))
+                .map_err(|e| e.to_string())?;
+        }
+        if req.cpu == "javascript" {
+            write(
+                &web,
+                "model.mjs",
+                crate::javascript::lower(&module)?.javascript,
+            )?;
+        } else {
+            let project = out.join("wasm");
+            let model =
+                state_native::project_checked(&module, state_native::TableStorage::Ordered)?;
+            runtime::emit_rust_project(&model, &project)?;
+            if req.transfer == "words" {
+                runtime::application::word_uploads(&project, req.step)?;
+            }
+            runtime::application::emit_wasm(&project, &web, &req.cargo)?;
+        }
+    }
+    if req.native {
+        let project = out.join("native");
+        let mut model =
+            state_native::project_checked(&module, state_native::TableStorage::Ordered)?;
+        model
+            .source
+            .push_str(&loaded.type_names.rust_exports(module.program()));
+        runtime::emit_rust_project(&model, &project)?;
+        runtime::application::emit_native(out, req.step, timed, &req.cargo)?;
+    }
+    stage.finish(req.output)?;
+    println!(
+        "wrote application {} to {}",
+        config.id,
+        req.output.display()
+    );
+    Ok(())
+}

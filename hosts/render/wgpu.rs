@@ -54,8 +54,8 @@ impl RenderFrame {
         let limit = device.limits().max_texture_dimension_2d;
         let fits = |frame: &Frame| frame.textures.iter().all(|texture| size.into_iter().zip(texture.scales())
             .all(|(dimension, scale)| dimension <= limit / scale));
-        if !fits(&frame) && let Some(fallback) = frame.fallback.take() {
-            frame = *fallback;
+        if !fits(&frame) {
+            if let Some(fallback) = frame.fallback.take() { frame = *fallback; }
         }
         if size.contains(&0) || size.iter().any(|dimension| *dimension > limit) || !fits(&frame) {
             return Err("render frame textures exceed device limits".into());
