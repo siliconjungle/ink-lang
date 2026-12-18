@@ -7,8 +7,10 @@ use super::{
 };
 use crate::modules::{Incremental, ModuleLimits, Sources};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     io::{BufRead, Write},
+    sync::OnceLock,
 };
 
 fn decode(uri: &str) -> LangResult<PathBuf> {
@@ -52,6 +54,7 @@ fn uri(path: &Path) -> String {
     }
     uri
 }
+#[cfg(test)]
 fn position(text: &str, pos: usize) -> Value {
     let prefix = &text[..pos];
     json!({"line":prefix.bytes().filter(|b|*b==b'\n').count(),"character":prefix.rsplit('\n').next().unwrap_or("").encode_utf16().count()})
@@ -119,6 +122,8 @@ fn at(text: &str, cursor: usize) -> (Option<&str>, &str) {
         .map(|prefix| &prefix[prefix.trim_end_matches(identifier).len()..]);
     (qualifier, &text[start..end])
 }
+mod bindings;
+mod calls;
 fn symbol_kind(kind: &str) -> u32 {
     match kind {
         "record" => 23,
@@ -133,14 +138,18 @@ fn completion_kind(kind: &str) -> u32 {
     match kind {
         "record" => 22,
         "enum" => 13,
-        "state" | "keep" => 6,
+        "state" | "keep" | "local" | "parameter" => 6,
+        "field" => 5,
         "event" => 23,
         "type" | "id" => 7,
         _ => 3,
     }
 }
-fn range(text: &str, s: &Symbol) -> Value {
-    json!({"start":position(text,s.start),"end":position(text,s.end)})
+fn range(s: &Symbol) -> Value {
+    let line = s.line - 1;
+    let start = s.utf16_column;
+    json!({"start":{"line":line,"character":start},
+        "end":{"line":line,"character":start+s.name.encode_utf16().count()}})
 }
 fn read(reader: &mut impl BufRead) -> LangResult<Option<Value>> {
     let mut size = None;
@@ -197,6 +206,9 @@ struct Server {
     versions: BTreeMap<PathBuf, i64>,
     published: BTreeSet<PathBuf>,
     cache: BTreeMap<PathBuf, Incremental>,
+    // Each entry belongs to exactly one open overlay version. On-disk
+    // imports still pass through the workspace path checks on every read.
+    outlines: BTreeMap<PathBuf, OnceLock<index::Outline>>,
     shutdown: bool,
 }
 impl Server {
@@ -215,6 +227,7 @@ impl Server {
         json!({"serverInfo":{"name":"Ink","version":env!("CARGO_PKG_VERSION")},"capabilities":{
             "positionEncoding":"utf-16","textDocumentSync":{"openClose":true,"change":2,"save":true},
             "completionProvider":{"triggerCharacters":[".","\""]},"definitionProvider":true,"hoverProvider":true,
+            "signatureHelpProvider":{"triggerCharacters":["(",","]},
             "documentSymbolProvider":true,"workspaceSymbolProvider":true}})
     }
     fn document(params: &Value) -> LangResult<PathBuf> {
@@ -243,6 +256,7 @@ impl Server {
                     return Err("editor file exceeds limit".into());
                 }
                 self.sources.documents.insert(path.clone(), source.into());
+                self.outlines.insert(path.clone(), OnceLock::new());
                 self.versions.insert(path, version);
             }
             "textDocument/didChange" => {
@@ -261,11 +275,13 @@ impl Server {
                         .ok_or("missing changes")?,
                 )?;
                 self.sources.documents.insert(path.clone(), text);
+                self.outlines.insert(path.clone(), OnceLock::new());
                 self.versions.insert(path, version);
             }
             "textDocument/didClose" => {
                 self.sources.documents.remove(&path);
                 self.versions.remove(&path);
+                self.outlines.remove(&path);
                 self.cache.remove(&path);
             }
             _ => {}
@@ -333,15 +349,19 @@ impl Server {
         }
         Ok(())
     }
+    fn outline(&self, path: &Path, text: &str) -> &index::Outline {
+        self.outlines[path].get_or_init(|| index::symbols(path, text).unwrap_or_default())
+    }
     fn workspace(&self, query: &str) -> Value {
         let mut results = vec![];
+        let query = query.to_lowercase();
         for (file, text) in &self.sources.documents {
-            if let Ok((items, _)) = index::symbols(file, text) {
-                for s in items {
-                    if s.name.to_lowercase().contains(&query.to_lowercase()) {
-                        results.push(json!({"name":s.name,"kind":symbol_kind(&s.kind),"containerName":s.module,
-                            "location":{"uri":uri(file),"range":range(text,&s)}}));
-                    }
+            for s in &self.outline(file, text).0 {
+                if s.name.to_lowercase().contains(&query) {
+                    results.push(
+                        json!({"name":s.name,"kind":symbol_kind(&s.kind),"containerName":s.module,
+                        "location":{"uri":uri(file),"range":range(s)}}),
+                    );
                 }
             }
         }
@@ -357,34 +377,92 @@ impl Server {
             .documents
             .get(&file)
             .ok_or("document not open")?;
-        let (mut items, aliases) = index::symbols(&file, text).unwrap_or_default();
+        let (declarations, aliases) = self.outline(&file, text);
+        let mut items = Cow::Borrowed(declarations.as_slice());
         if method == "textDocument/documentSymbol" {
             return Ok(json!(items.iter().map(|s|{
-                let r=range(text,s);
+                let r=range(s);
                 json!({"name":s.name,"detail":s.signature,"kind":symbol_kind(&s.kind),"range":r,"selectionRange":r})
             }).collect::<Vec<_>>()));
         }
         let cursor = offset(text, &params["position"])?;
-        let (qualifier, sought) = at(text, cursor);
+        let call = if method == "textDocument/signatureHelp" {
+            let Some(call) = calls::active(text, cursor) else {
+                return Ok(Value::Null);
+            };
+            Some(call)
+        } else {
+            None
+        };
+        let (qualifier, sought) = at(text, call.map_or(cursor, |c| c.0));
+        let locals = bindings::locals(&items, text, cursor);
+        if !locals.is_empty() {
+            let shadowed = locals
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<BTreeSet<_>>();
+            let items = items.to_mut();
+            items.retain(|s| !shadowed.contains(s.name.as_str()));
+            items.extend(locals);
+        }
         let mut location = None;
-        if let Some(alias) = qualifier {
-            items.clear();
+        let member = qualifier.filter(|alias| !aliases.contains_key(*alias));
+        let explicit = member
+            .and_then(|name| bindings::type_name(&items, name))
+            .map(str::to_owned);
+        let (namespace, record) = if let Some(ty) = explicit.as_deref() {
+            match ty.split_once('.') {
+                Some((alias, record)) => (Some(alias), Some(record)),
+                None => (None, Some(ty)),
+            }
+        } else {
+            (qualifier, None)
+        };
+        if let Some(alias) = namespace {
+            items = Cow::Borrowed(&[]);
             if let Some(path) = aliases.get(alias) {
                 if let Some(standard) = index::standard().get(path) {
-                    items = standard.clone();
+                    items = Cow::Borrowed(standard.as_slice());
                 } else if let Ok(path) = self.sources.resolve(Some(&file), Path::new(path)) {
                     let external = self
                         .sources
                         .read(&path, ModuleLimits::DEVELOPMENT.file_bytes)?;
-                    items = index::symbols(&path, &external)?.0;
+                    items = Cow::Owned(index::symbols(&path, &external)?.0);
                     // A private state from another module cannot be imported.
-                    items.retain(|s| {
+                    items.to_mut().retain(|s| {
                         s.kind != "state"
                             || !external[..s.start].trim_end().ends_with("private state")
                     });
                     location = Some((path, external));
                 }
             }
+        }
+        if let Some(record) = record {
+            let contents = if let Some((_, remote)) = &location {
+                Some(remote.as_str())
+            } else if let Some(id) = namespace.and_then(|a| aliases.get(a)) {
+                modules::standard(id)
+            } else if namespace.is_none() {
+                Some(text.as_str())
+            } else {
+                None
+            };
+            items = Cow::Owned(
+                contents
+                    .map(|s| bindings::fields(&items, record, s))
+                    .unwrap_or_default(),
+            );
+        }
+        let matching = || calls::lookup(member, explicit.as_deref(), sought);
+        if let Some((_, argument)) = call {
+            if let Some(found) = items.iter().find(|s| s.name == sought) {
+                return Ok(calls::source(found, argument));
+            }
+            return Ok(if qualifier.is_some() && member.is_none() {
+                Value::Null
+            } else {
+                calls::builtin(matching(), argument)
+            });
         }
         if method == "textDocument/completion" {
             let before = text[..cursor]
@@ -411,12 +489,32 @@ impl Server {
                         .iter()
                         .map(|name| json!({"label":name,"kind":14})),
                 );
-                result.extend(index::builtins().map(|name| json!({"label":name,"kind":3})));
+                result.extend(
+                    signatures::entries()
+                        .iter()
+                        .map(|item| calls::completion(item)),
+                );
                 result.extend(aliases.keys().map(|name| json!({"label":name,"kind":9})));
+            } else if let Some(receiver) = member {
+                result.extend(
+                    calls::lookup(Some(receiver), explicit.as_deref(), "").map(calls::completion),
+                );
             }
             return Ok(json!({"isIncomplete":false,"items":result}));
         }
         let Some(found) = items.iter().find(|s| s.name == sought) else {
+            if method == "textDocument/hover"
+                && !sought.is_empty()
+                && (qualifier.is_none() || member.is_some())
+            {
+                let body = matching()
+                    .map(|item| item.hover())
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                if !body.is_empty() {
+                    return Ok(json!({"contents":{"kind":"plaintext","value":body}}));
+                }
+            }
             return Ok(Value::Null);
         };
         if method == "textDocument/hover" {
@@ -424,11 +522,11 @@ impl Server {
                 json!({"contents":{"kind":"plaintext","value":format!("{}\n{}\n{}",found.module,found.signature,found.documentation)}}),
             );
         }
-        if let Some((path, text)) = location {
-            return Ok(json!({"uri":uri(&path),"range":range(&text,found)}));
+        if let Some((path, _)) = location {
+            return Ok(json!({"uri":uri(&path),"range":range(found)}));
         }
-        if qualifier.is_none() {
-            return Ok(json!({"uri":uri(&file),"range":range(text,found)}));
+        if qualifier.is_none() || found.path == file {
+            return Ok(json!({"uri":uri(&file),"range":range(found)}));
         }
         // Standard library source is embedded. Only return a file location
         // when the open checkout contains the identical library.
@@ -447,7 +545,7 @@ impl Server {
                                 .as_deref()
                                 == Ok(builtin)
                             {
-                                return Ok(json!({"uri":uri(&path),"range":range(builtin,found)}));
+                                return Ok(json!({"uri":uri(&path),"range":range(found)}));
                             }
                         }
                     }
@@ -496,6 +594,7 @@ pub(super) fn serve(mut input: impl BufRead, mut out: impl Write) -> LangResult<
                     continue;
                 }
                 "textDocument/hover"
+                | "textDocument/signatureHelp"
                 | "textDocument/completion"
                 | "textDocument/definition"
                 | "textDocument/documentSymbol"

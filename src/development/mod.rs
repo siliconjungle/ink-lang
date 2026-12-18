@@ -10,6 +10,7 @@ pub mod index;
 pub mod live;
 mod lsp;
 pub mod maps;
+mod signatures;
 mod targets;
 mod tests;
 

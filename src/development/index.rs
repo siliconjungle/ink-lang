@@ -42,31 +42,6 @@ pub(super) const KEYWORDS: &[&str] = &[
     "task",
     "learn",
 ];
-const TYPES: &[&str] = &[
-    "u32", "u64", "i32", "f32", "f64", "Bool", "String", "Int", "List", "Buffer", "Map", "Option",
-    "Result", "Table",
-];
-const BUILTINS: &[&str] = &[
-    "choose",
-    "Some",
-    "None",
-    "Ok",
-    "Err",
-    "sum",
-    "count",
-    "length",
-    "repeat",
-    "repeat_until",
-    "foldl",
-    "foldr",
-    "fold_until",
-    "parallel_map",
-    "quot_or",
-    "rem_or",
-    "buffer",
-    "buffer_fill",
-];
-
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Symbol {
     pub name: String,
@@ -77,16 +52,33 @@ pub struct Symbol {
     pub module: String,
     pub line: usize,
     pub column: usize,
+    /// Zero-based UTF-16 offset within the line for editor clients.
+    pub utf16_column: usize,
     pub start: usize,
     pub end: usize,
 }
-pub(super) fn symbols(
-    path: &Path,
-    source: &str,
-) -> LangResult<(Vec<Symbol>, BTreeMap<String, String>)> {
+pub(super) type Outline = (Vec<Symbol>, BTreeMap<String, String>);
+
+pub(super) fn symbols(path: &Path, source: &str) -> LangResult<Outline> {
     let (module, decls, imports) = modules::outline(path, source)?;
     let mut result = vec![];
+    // The outline is ordered by byte offset. Advance the source coordinates
+    // once, even if all declarations share a line.
+    let (mut line, mut column, mut utf16_column, mut seen) = (1, 1, 0, 0);
+    let mut line_offset = 0;
     for d in decls {
+        for (offset, ch) in source[seen..d.start].char_indices() {
+            if ch == '\n' {
+                line_offset = seen + offset + 1;
+                line += 1;
+                column = 1;
+                utf16_column = 0;
+            } else {
+                column += 1;
+                utf16_column += ch.len_utf16();
+            }
+        }
+        seen = d.start;
         let before = &source[..d.start];
         let keyword = before
             .trim_end()
@@ -94,8 +86,12 @@ pub(super) fn symbols(
             .map(str::len)
             .unwrap_or(d.start);
         let mut doc = Vec::new();
-        let line_start = source[..keyword].rfind('\n').map(|x| x + 1).unwrap_or(0);
-        if source[line_start..keyword].trim().is_empty() {
+        let line_start = if line_offset <= keyword {
+            line_offset
+        } else {
+            source[..keyword].rfind('\n').map(|x| x + 1).unwrap_or(0)
+        };
+        if source[line_start..keyword].trim_start().is_empty() {
             for line in source[..line_start].lines().rev() {
                 let Some(text) = line.trim_start().strip_prefix("//") else {
                     break;
@@ -122,8 +118,9 @@ pub(super) fn symbols(
             documentation: doc.join("\n"),
             module: module.clone(),
             path: path.to_owned(),
-            line: before.bytes().filter(|&b| b == b'\n').count() + 1,
-            column: before.rsplit('\n').next().unwrap_or("").chars().count() + 1,
+            line,
+            column,
+            utf16_column,
             start: d.start,
             end: d.end,
         });
@@ -144,15 +141,6 @@ pub(super) fn standard() -> &'static BTreeMap<String, Vec<Symbol>> {
             .collect()
     })
 }
-pub(super) fn builtins() -> impl Iterator<Item = &'static str> {
-    BUILTINS
-        .iter()
-        .chain(crate::word::NAMES)
-        .chain(crate::primitives::NAMES)
-        .chain(TYPES)
-        .copied()
-}
-
 fn matches(text: &str, query: &str) -> bool {
     query.is_empty() || text.to_lowercase().contains(query)
 }
@@ -168,12 +156,13 @@ pub fn reference(query: &str) -> Value {
             })
         })
         .collect::<Vec<_>>();
-    let builtins: Vec<_> = builtins()
-        .filter(|name| matches(name, &query))
-        .map(|name| {
-            let signature = crate::primitives::signature(name, None).ok();
-            json!({"name":name,"signature":signature})
-        })
+    let builtins: Vec<_> = signatures::entries()
+        .iter()
+        .filter(|s| s.matches(&query))
+        .collect();
+    let methods: Vec<_> = signatures::methods()
+        .iter()
+        .filter(|s| s.matches(&query))
         .collect();
     let keywords: Vec<_> = KEYWORDS.iter().filter(|k| matches(k, &query)).collect();
     let syntax = include_str!("../../docs/source-syntax.md");
@@ -182,7 +171,7 @@ pub fn reference(query: &str) -> Value {
         .filter(|section| matches(section, &query))
         .collect::<Vec<_>>();
     json!({"format":1,"keywords":keywords,"builtins":builtins,"standard":symbols,
-        "syntax":sections,"types":TYPES,"limits":{"development":modules::ModuleLimits::DEVELOPMENT,
+        "syntax":sections,"types":signatures::TYPES,"methods":methods,"limits":{"development":modules::ModuleLimits::DEVELOPMENT,
         "restricted":modules::ModuleLimits::RESTRICTED}})
 }
 pub fn examples(query: &str) -> Value {

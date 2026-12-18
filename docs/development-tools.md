@@ -21,9 +21,17 @@ ink dev examples/generation.ink
 * `reference` returns JSON with surface syntax sections, type and keyword names,
   fixed primitives, standard library declarations, source signatures, docs and
   locations. Search is a case-insensitive substring match. The reference is
-  built from the same embedded modules the compiler imports. For overloaded
-  primitives the default signature can be partial. Consult the numeric guide
-  and run the checker to resolve a particular overload.
+  built from the same embedded modules the compiler imports. Every built-in
+  name has `kind` and `overloads`. Each form supplies a label, ordered
+  parameters with names and types, result and documentation. The legacy
+  `signature` field is just the original fixed-primitive default and can be
+  null. Prefer `overloads` for editor or agent use. The numeric families are
+  generated from the core tables. Generic forms retain their type variables
+  and constraints. Run the checker on the actual use to resolve them.
+* Search `methods` by name, receiver pattern or documentation. For example,
+  `ink reference put_many` shows the arguments, return type and direct
+  `receiver_access` of the table operation. Only checked effects establish
+  the complete permission request. A signature cannot grant access.
 * `reference SEARCH --package PATH` accepts a package directory, checked archive
   or exported interface. It lists public APIs, including pinned dependencies
   for a package tree. An interface alone is documentation and cannot grant
@@ -52,16 +60,46 @@ Run `ink lsp --stdio` for a subset of
 Configure a client to use this command for `.ink` files. The server uses
 Content-Length framing, incremental UTF-16 edits, per-document versions,
 unsaved file overlays, diagnostics, document and open-workspace symbols,
-completion, hover and definition. Imports in the editor are restricted to
+completion, hover, signature help and definition. Imports in the editor are restricted to
 local Ink files inside the opened roots. Supplying an unsaved buffer does
 not write the file.
 
 Start a line with `import "` for standard modules, or type an imported alias
 followed by a dot for declarations. Source declarations can be suggested even
-while a body is being edited. Local variables, type-directed field completion,
-renaming and arbitrary registry traversal are outside this first protocol.
+while a body is being edited. Explicitly typed parameters and local bindings
+provide fields on local and imported records and narrow the available
+collection methods. Locals inside a completed block leave the suggestions.
+Argument help handles built-ins, methods and source callables including
+imported declarations. Nested calls, lambdas, strings, comments and list
+or record literals do not shift the enclosing argument number. These
+are lexical hints. An unresolved receiver may show several candidate
+methods. Alias expansion, arbitrary expression type inference, rename
+and registry traversal are outside this protocol.
 A standard module can jump to disk when its checked-out source matches the
 embedded text. The compiler always resolves `std:` modules from its own build.
+
+### Editor measurements
+
+Run `python3 tools/bench_editor_protocol.py target/release/ink` to time
+requests through the real stdio transport. The fixture opens an unsaved
+document with 2,048 declarations and non-BMP comments. It checks every
+symbol position, the last declaration's hover and a workspace lookup.
+The timer includes response transmission and excludes Python JSON parsing.
+
+On an M4 Pro, release opt level 2, 16 codegen units and LTO off, the medians
+of five alternating runs with 11 warm samples per request were as follows.
+The change indexes source coordinates in one pass and retains outlines
+only for the lifetime of an open document version.
+
+| Operation | Before, ms | After, ms |
+| --- | ---: | ---: |
+| Open through first diagnostic | 13.810 | 14.500 |
+| Document symbols | 52.664 | 15.375 |
+| Hover at last declaration | 14.552 | 0.161 |
+| Workspace lookup | 14.481 | 0.087 |
+
+This measures repeated editor reads. The initial open still includes a
+complete check. A change or close drops the old document index.
 
 ## Live evaluation and replay
 

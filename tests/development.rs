@@ -408,3 +408,232 @@ fn real_maps_resolve_imported_javascript_rust_gpu_and_wasm_when_enabled() {
             .all(|e| e["generated"][0] == 0 && e["generated"][1].as_u64().unwrap() < size));
     }
 }
+
+#[test]
+fn reference_overloads_are_complete_and_numeric_signatures_typecheck() {
+    use verified_language::{primitives, word};
+    let catalog = development::index::reference("");
+    let entries = catalog["builtins"].as_array().unwrap();
+    let methods = catalog["methods"].as_array().unwrap();
+    for entry in entries.iter().chain(methods) {
+        let overloads = entry["overloads"].as_array().unwrap();
+        assert!(!overloads.is_empty(), "{entry}");
+        for sig in overloads {
+            assert!(sig["label"]
+                .as_str()
+                .unwrap()
+                .contains(entry["name"].as_str().unwrap()));
+            assert!(!sig["result"].as_str().unwrap().is_empty());
+            for p in sig["parameters"].as_array().unwrap() {
+                assert!(!p["name"].as_str().unwrap().is_empty());
+                assert!(!p["type"].as_str().unwrap().is_empty());
+            }
+        }
+    }
+    let mut source = "module BuiltinCheck;\n".to_owned();
+    let mut i = 0;
+    for name in primitives::NAMES.iter().chain(word::NAMES) {
+        let found = entries
+            .iter()
+            .filter(|e| e["name"] == *name)
+            .collect::<Vec<_>>();
+        assert_eq!(found.len(), 1, "{name}");
+        let expected = if primitives::floating_operation(name) {
+            2
+        } else if primitives::bit_count(name)
+            || word::primitive(name) && word::conversion(name).is_none()
+        {
+            3
+        } else {
+            1
+        };
+        let forms = found[0]["overloads"].as_array().unwrap();
+        assert_eq!(forms.len(), expected, "{name}");
+        for sig in forms {
+            let parameters = sig["parameters"].as_array().unwrap();
+            let defs = parameters
+                .iter()
+                .enumerate()
+                .map(|(i, p)| format!("p{i}:{}", p["type"].as_str().unwrap()))
+                .collect::<Vec<_>>()
+                .join(",");
+            let args = (0..parameters.len())
+                .map(|i| format!("p{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let return_type = sig["result"].as_str().unwrap();
+            source.push_str(&format!(
+                "fn sample{i}({defs})->{return_type}{{return {name}({args});}}\n"
+            ));
+            i += 1;
+        }
+    }
+    let path = dir("signatures").join("table.ink");
+    let mut sources = Overlays::default();
+    sources.documents.insert(path.clone(), source);
+    let checked = modules::load_from(path, &sources, ModuleLimits::DEVELOPMENT).unwrap();
+    assert_eq!(checked.program.functions.len(), i);
+    for item in methods.iter().filter(|m| m["receiver"] == "Table<K, V>") {
+        let name = item["name"].as_str().unwrap();
+        assert_eq!(
+            item["receiver_access"],
+            if [
+                "get",
+                "contains",
+                "keys",
+                "values",
+                "sum_by",
+                "count_where",
+                "intersect_keys",
+                "shared_keys"
+            ]
+            .contains(&name)
+            {
+                "read"
+            } else {
+                "write"
+            }
+        );
+    }
+    let writes = development::index::reference("write permission");
+    assert!(writes["methods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["name"] == "replace"));
+    assert!(methods
+        .iter()
+        .any(|m| m["name"] == "map_parallel" && m["overloads"][0]["result"] == "Buffer<T>"));
+}
+
+#[test]
+fn lsp_builtin_overloads_and_imported_parameter_help() {
+    let dir = dir("argument-help");
+    let uri = format!("file://{}", dir.to_string_lossy().replace(' ', "%20"));
+    let file = format!("{uri}/main.ink");
+    let text="module Main;\nimport \"std:random\" as rng;\nfn f(x:u32)->u32{return rotate_left(x, 7);}\nfn g()->u32{return rng.word_v1(rotate_left(4,2), 8);}\nfn h(xs:List<u32>)->u32{return xs.at_or(0, 18);}";
+    let request = |id: u32, op: &str, needle: &str| {
+        let prefix = &text[..text.find(needle).unwrap() + needle.len()];
+        let line = prefix.matches('\n').count();
+        let character = prefix.rsplit('\n').next().unwrap().encode_utf16().count();
+        json!({"id":id,"method":format!("textDocument/{op}"),"params":{"textDocument":{"uri":file},"position":{"line":line,"character":character}}})
+    };
+    let replies = protocol(vec![
+        json!({"id":1,"method":"initialize","params":{"rootUri":uri}}),
+        json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":file,"version":1,"languageId":"ink","text":text}}}),
+        request(2, "signatureHelp", "rotate_left(x, "),
+        request(3, "signatureHelp", "rotate_left(4,2), "),
+        request(4, "hover", "return rotate_le"),
+        request(5, "completion", "return rotate_le"),
+        request(6, "signatureHelp", "xs.at_or(0, "),
+        request(7, "signatureHelp", "return rotate"),
+        json!({"id":8,"method":"shutdown","params":null}),
+        json!({"method":"exit"}),
+    ]);
+    let result = |i: u32| &replies.iter().find(|r| r["id"] == i).unwrap()["result"];
+    assert_eq!(
+        result(1)["capabilities"]["signatureHelpProvider"]["triggerCharacters"],
+        json!(["(", ","])
+    );
+    assert_eq!(result(2)["activeParameter"], 1);
+    assert_eq!(result(2)["signatures"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        result(2)["signatures"][0]["parameters"][1]["label"],
+        "count: u32"
+    );
+    assert_eq!(result(3)["activeParameter"], 1);
+    assert_eq!(
+        result(3)["signatures"][0]["parameters"][1]["label"],
+        "counter:u32"
+    );
+    assert!(result(4)["contents"]["value"]
+        .as_str()
+        .unwrap()
+        .contains("rotate_left(value: i32, count: u32)"));
+    let item = result(5)["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["label"] == "repeat_until")
+        .unwrap();
+    assert!(item["documentation"]
+        .as_str()
+        .unwrap()
+        .contains("fn(u32, A) -> A"));
+    assert!(result(6)["signatures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|i| i["label"].as_str().unwrap().starts_with("List<T>.at_or")));
+    assert!(result(7).is_null());
+}
+
+#[test]
+fn lsp_local_scope_record_fields_and_outline_expiry() {
+    let root = dir("local-fields");
+    let uri = format!("file://{}", root.to_string_lossy().replace(' ', "%20"));
+    let doc = format!("{uri}/a.ink");
+    fs::write(
+        root.join("b.ink"),
+        "module B;\nrecord V { /*🖋*/ is_enabled:Bool, pos:List<u32>, }",
+    )
+    .unwrap();
+    let src="module A;\nimport \"b.ink\" as b;\nrecord R { age:u32, name:String, }\nfn pick(r:R, remote:b.V, xs:List<u32>)->u32 {\nlet copy:R=r;\nif remote.is_enabled {let hidden:u32=7;return hidden;}\nreturn copy.age+xs.at_or(0,0);\n}";
+    let at = |id: usize, method: &str, s: &str| {
+        let n = src.find(s).unwrap() + s.len();
+        let before = &src[..n];
+        let pos = json!({"line":before.matches('\n').count(),"character":before.rsplit('\n').next().unwrap().encode_utf16().count()});
+        json!({"id":id,"method":format!("textDocument/{method}"),"params":{"textDocument":{"uri":doc},"position":pos}})
+    };
+    let replies = protocol(vec![
+        json!({"id":1,"method":"initialize","params":{"rootUri":uri}}),
+        json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":doc,"version":1,"languageId":"ink","text":src}}}),
+        at(2, "completion", "remote."),
+        at(3, "definition", "remote.is_"),
+        at(4, "completion", "copy."),
+        at(5, "definition", "copy.ag"),
+        at(6, "completion", "xs."),
+        at(7, "completion", "return copy"),
+        at(8, "definition", "return cop"),
+        at(9, "documentSymbol", "module "),
+        json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":doc,"version":2},"contentChanges":[{"text":"module A;\n/*🖋*/ fn revised()->u32{return 42;}"}]}}),
+        at(10, "documentSymbol", "module "),
+        json!({"id":11,"method":"shutdown","params":null}),
+        json!({"method":"exit"}),
+    ]);
+    let result = |i: usize| &replies.iter().find(|r| r["id"] == i).unwrap()["result"];
+    let labels = |i| {
+        result(i)["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["label"].as_str().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(labels(2), ["is_enabled", "pos"]);
+    assert_eq!(result(3)["uri"], format!("{uri}/b.ink"));
+    assert_eq!(
+        result(3)["range"]["start"],
+        json!({"line":1,"character":"record V { /*🖋*/ ".encode_utf16().count()})
+    );
+    assert_eq!(labels(4), ["age", "name"]);
+    assert_eq!(result(5)["uri"], doc);
+    assert_eq!(
+        result(5)["range"]["start"],
+        json!({"line":2,"character":11})
+    );
+    assert!(
+        labels(6).contains(&"map") && !labels(6).contains(&"put") && !labels(6).contains(&"push")
+    );
+    assert!(
+        labels(7).contains(&"copy") && labels(7).contains(&"xs") && !labels(7).contains(&"hidden")
+    );
+    assert_eq!(result(8)["range"]["start"], json!({"line":4,"character":4}));
+    assert_eq!(result(9).as_array().unwrap().len(), 2);
+    assert_eq!(result(10).as_array().unwrap().len(), 1);
+    assert_eq!(result(10)[0]["name"], "revised");
+    assert_eq!(
+        result(10)[0]["range"]["start"],
+        json!({"line":1,"character":"/*🖋*/ fn ".encode_utf16().count()})
+    );
+}
