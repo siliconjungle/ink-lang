@@ -136,8 +136,8 @@ fn generate(archive: &[u8], policy: Policy) -> Result<Field, String> {
   It can pause and resume in memory across frames. A cancellation flag is
   checked at batch boundaries. Clear it to resume or drop the job to abort.
   A new edit, window, invalidation, revision or competing commit makes stale
-  jobs ineligible. To restart after process exit, restore inputs and revisions
-  and issue a fresh demand.
+  jobs ineligible. An optional checkpoint preserves a partial job across
+  processes. Hosts can also recreate the field from inputs and revisions.
 * A field-scoped identity is the full layer, signed cell and authored row key.
   Preserve those keys across edits. Commit reports sorted inserts, updates and
   removals. Persist edits and user changes separately from reproducible output.
@@ -153,3 +153,78 @@ edits and comparison with a complete rebuild. Run
 `cargo run --locked --release --example generation_bench` to time a 96 by 96
 output window and its read dependencies. The benchmark checks the entire
 collection after every edit outside the timer and compares final digests.
+
+### Durable pause and restart
+
+~~~rust
+use verified_language::generation::{Algorithms, Checkpoint, Field, Job, Limits};
+use verified_language::LangResult;
+
+fn pause(field: &Field, job: &Job) -> LangResult<Checkpoint> {
+    job.checkpoint(field, 8 << 20)
+}
+
+fn restart(bytes: &[u8], trusted_digest: &[u8; 32], approved: &Algorithms)
+    -> LangResult<(Field, Job)>
+{
+    Job::resume(bytes, trusted_digest, 8 << 20, Limits::default(), approved)
+}
+~~~
+
+Persist the bytes in storage of your choice. Bind the returned SHA-256
+digest to a **separately trusted** record with the save generation, instance
+and content policy. Switch the record only after the bytes are durable.
+Recover the previous record on a failed write. An embedded or user-supplied
+checksum alone cannot authenticate a generated result. For an untrusted
+import, load only validated inputs and regenerate. Protect private content
+in the checkpoint with the same policy as the main save.
+
+Before resuming, recheck package authorization and register the algorithms
+again. The format includes the seed, source layers, ordered stages, taps,
+revisions, authored rows, demanded cells including halos, accepted results,
+dirty flags and speculative changes. It carries no code, VM state, worker
+identity, resource policy or storage address. The supplied byte and field
+limits can be stricter than the original limits. An unknown version, bad
+digest, unavailable or changed revision, inconsistent dependency, invalid
+frontier or excess budget rejects the load. This applies even to completed
+stages. A host should still enforce the active policy before publication.
+
+Version 1 starts with `INKGEN`, a zero byte and a version byte of 1. Counts,
+keys, lengths, layer IDs, coordinate bits, seed and payload words are
+little-endian U32. Revisions use length-prefixed UTF-8. Stages retain their
+declared topological order. Addresses, cells, source layers and row keys use
+their canonical ascending order. Each demanded cell carries one flag byte
+for dirty, accepted rows and provisional rows. An empty provisional
+collection expresses removal. The decoder derives the remaining work in
+stage and cell order using the completed evaluation count and changed
+parents. It never invokes a generator while restoring.
+
+The returned field still exposes only accepted data. Call `advance` on its
+paired job with any supported worker count and a new evaluation budget, then
+`commit` when complete. A new edit makes a recovered job stale. For a field
+with no active transaction, use `field.start().checkpoint(&field, cap)`.
+To abandon provisional work on recovery, drop the job and start a new one.
+
+~~~sh
+cargo test --locked --release --test generation_jobs
+cargo run --locked --release --example checkpoint_bench
+cargo run --locked --release --example checkpoint_bench -- --metered
+~~~
+
+On an M4 Pro, release opt level 2, LTO off, 16 codegen units, one worker,
+checkpoint at 75% of evaluations. Values are medians of run medians in
+milliseconds. The trusted test uses five runs of 21 samples. The metered
+test uses three runs of five samples. Both exclude admission and storage
+I/O, use one warmup and compare the full field digest and edit list.
+
+| Workload | Checkpoint bytes | Rebuild | Encode | Restore only | Restore and finish |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 18,820 cells, two trusted stages | 470,728 | 11.635 | 2.480 | 6.428 | 11.088 |
+| 64 cells, metered fill package | 1,809 | 633.908 | 0.016 | 0.021 | 159.140 |
+
+The initial decoder repeated downstream traversal in a second pass and
+took 10.877 ms on the larger field. Reconstructing the queue while reading
+reduced that cost. Skipping duplicate scheduling when a layer is already
+fully dirty also reduced a fresh build from 15.239 to 11.635 ms. When
+callbacks are cheap, encoding and restoring a large field can cost more
+than rebuilding it. Checkpoint for durability or to preserve expensive work.

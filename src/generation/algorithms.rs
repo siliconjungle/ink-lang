@@ -104,12 +104,7 @@ impl Algorithms {
         );
         Ok(revision)
     }
-    pub(super) fn schedule(
-        &self,
-        stage: &Stage,
-        available: usize,
-        workers: usize,
-    ) -> LangResult<(usize, usize)> {
+    fn get(&self, stage: &Stage) -> LangResult<&Algorithm> {
         let algorithm = self
             .entries
             .get(&stage.layer)
@@ -117,6 +112,18 @@ impl Algorithms {
         if algorithm.revision != stage.revision {
             return Err("generation revision mismatch".into());
         }
+        Ok(algorithm)
+    }
+    pub(super) fn check_revision(&self, stage: &Stage) -> LangResult<()> {
+        self.get(stage).map(|_| ())
+    }
+    pub(super) fn schedule(
+        &self,
+        stage: &Stage,
+        available: usize,
+        workers: usize,
+    ) -> LangResult<(usize, usize)> {
+        let algorithm = self.get(stage)?;
         // No thread creation on a single-threaded Wasm host. An untrusted
         // instance gets at most one invocation before the next cancel check.
         let workers = if cfg!(target_family = "wasm") {
@@ -139,13 +146,7 @@ impl Algorithms {
         request: &Request<'_>,
         worker: usize,
     ) -> LangResult<Vec<Row>> {
-        let algorithm = self
-            .entries
-            .get(&stage.layer)
-            .ok_or("unregistered generation stage")?;
-        if algorithm.revision != stage.revision {
-            return Err("generation revision mismatch".into());
-        }
+        let algorithm = self.get(stage)?;
         (algorithm.callback)(worker, request)
     }
 }

@@ -12,7 +12,7 @@ use std::{
 mod algorithms;
 mod job;
 pub use algorithms::{Algorithms, Port, Request};
-pub use job::{Delta, Job, Progress, Status};
+pub use job::{Checkpoint, Delta, Job, Progress, Status};
 
 pub type Cell = [i32; 3];
 pub type Layer = u32;
@@ -123,6 +123,7 @@ fn translated(cell: Cell, offset: Cell, reverse: bool) -> Option<Cell> {
 
 type Queue = Vec<BTreeSet<Cell>>;
 type Data = BTreeMap<Address, Vec<Row>>;
+type Consumers = BTreeMap<Layer, Vec<(usize, Cell)>>;
 /// Stable row identities are scoped to one field. Input layers are writable
 /// only by the host. Each generated layer is owned by exactly one stage.
 pub struct Field {
@@ -130,7 +131,7 @@ pub struct Field {
     sources: BTreeSet<Layer>,
     stages: Vec<Stage>,
     index: BTreeMap<Layer, usize>,
-    consumers: BTreeMap<Layer, Vec<(usize, Cell)>>,
+    consumers: Consumers,
     limits: Limits,
     required: Queue,
     dirty: Queue,
@@ -150,7 +151,7 @@ impl Field {
             return Err("expected 1..128 generation stages".into());
         }
         let mut index = BTreeMap::new();
-        let mut consumers: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        let mut consumers = Consumers::new();
         for (i, s) in stages.iter().enumerate() {
             if s.revision.is_empty() || s.inputs.len() > 256 {
                 return Err("invalid generation revision or read limit".into());
@@ -267,14 +268,16 @@ impl Field {
         Ok(removed)
     }
 
-    fn downstream<T>(&self, address: Address, mut mark: T)
-    where
-        T: FnMut(usize, Cell),
-    {
-        for &(i, offset) in self.consumers.get(&address.layer).into_iter().flatten() {
+    fn enqueue(address: Address, consumers: &Consumers, required: &Queue, pending: &mut Queue) {
+        for &(i, offset) in consumers.get(&address.layer).into_iter().flatten() {
+            // Pending cells are a subset of the current demand. Equal counts
+            // mean every possible reader is already scheduled.
+            if pending[i].len() == required[i].len() {
+                continue;
+            }
             if let Some(cell) = translated(address.cell, offset, true) {
-                if self.required[i].contains(&cell) {
-                    mark(i, cell);
+                if required[i].contains(&cell) {
+                    pending[i].insert(cell);
                 }
             }
         }
@@ -305,11 +308,7 @@ impl Field {
                 self.dirty[i].insert(address.cell);
             }
         } else {
-            let mut touched = vec![];
-            self.downstream(address, |i, p| touched.push((i, p)));
-            for (i, p) in touched {
-                self.dirty[i].insert(p);
-            }
+            Self::enqueue(address, &self.consumers, &self.required, &mut self.dirty);
         }
     }
     pub fn invalidate(&mut self, layer: Layer, region: Region) -> LangResult<()> {

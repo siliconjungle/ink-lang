@@ -255,11 +255,247 @@ fn restricted_pure_package_cannot_change_coordinates_and_preserves_authored_inpu
     let mut g = Field::new(9, [0], vec![s], Limits::default()).unwrap();
     g.demand(&[(1, window(-2, 2))]).unwrap();
     g.write(address(0, 1), vec![row(77)]).unwrap();
-    assert_eq!(complete(&mut g, &a, 2).1.len(), 5);
+    let mut job = g.start();
+    let stop = AtomicBool::new(false);
+    assert_eq!(job.advance(&g, &a, 3, 2, &stop).unwrap().evaluated, 3);
+    let pause = job.checkpoint(&g, CAP).unwrap();
+    drop(a);
+    drop(job);
+    drop(g);
+    // Re-authorize against current policy. No worker state crosses the boundary.
+    let mut a = Algorithms::default();
+    let policy: Policy =
+        serde_json::from_str(include_str!("../examples/packages/fill/host-policy.json")).unwrap();
+    a.package(1, &bytes, policy, "generate", 1).unwrap();
+    let (mut g, mut job) = restart(&pause, &a);
+    assert_eq!(
+        job.advance(&g, &a, 2, 1, &stop).unwrap().status,
+        Status::Complete
+    );
+    assert_eq!(job.commit(&mut g).unwrap().len(), 5);
     assert_eq!(g.rows(address(1, 1)), &[row(77)]);
     assert!(g.rows(address(1, -1))[0].words[0] < 4);
     let earlier = values(&g);
     g.invalidate(0, window(-2, 2)).unwrap();
     assert_eq!(complete(&mut g, &a, 1).0.changed, 0);
     assert_eq!(earlier, values(&g));
+}
+
+const CAP: usize = 1 << 20;
+fn restart(p: &Checkpoint, a: &Algorithms) -> (Field, Job) {
+    let (field, job) = Job::resume(&p.bytes, &p.sha256, CAP, Limits::default(), a).unwrap();
+    let encoded = job.checkpoint(&field, CAP).unwrap();
+    assert_eq!(encoded.bytes, p.bytes);
+    assert_eq!(encoded.sha256, p.sha256);
+    (field, job)
+}
+
+#[test]
+fn every_pause_point_and_edit_reconstruct_the_exact_frontier() {
+    let a = algorithms();
+    let no = AtomicBool::new(false);
+    let mut baseline = graph();
+    let (work, changes) = complete(&mut baseline, &a, 1);
+    let mut g = graph();
+    for budget in 0..=work.evaluated {
+        let mut j = g.start();
+        let before = j.advance(&g, &a, budget, 1, &no).unwrap();
+        let saved = j.checkpoint(&g, CAP).unwrap();
+        let (mut field, mut restored) = restart(&saved, &a);
+        assert!(values(&field).is_empty());
+        assert_eq!(restored.advance(&field, &a, 0, 2, &no).unwrap(), before);
+        assert_eq!(
+            restored.advance(&field, &a, usize::MAX, 4, &no).unwrap(),
+            work
+        );
+        assert_eq!(restored.commit(&mut field).unwrap(), changes);
+        assert_eq!(values(&field), values(&baseline));
+        assert!(j.commit(&mut field).is_err());
+    }
+    complete(&mut g, &a, 1);
+    for cycle in 1..=24 {
+        // Some rows disappear, others compare equal. Queue propagation
+        // changes between stages and a pause never publishes either kind.
+        for x in 0..11 {
+            let new = vec![row((x * cycle) as u32)];
+            g.write(address(0, x), new.clone()).unwrap();
+            baseline.write(address(0, x), new).unwrap();
+        }
+        let visible = values(&g);
+        let (expected, delta) = complete(&mut baseline, &a, 1);
+        let mut j = g.start();
+        loop {
+            let progress = j.advance(&g, &a, 3, 4, &no).unwrap();
+            (g, j) = restart(&j.checkpoint(&g, CAP).unwrap(), &a);
+            assert_eq!(values(&g), visible);
+            if progress.status == Status::Complete {
+                assert_eq!(progress, expected);
+                break;
+            }
+        }
+        assert_eq!(j.commit(&mut g).unwrap(), delta);
+        assert_eq!(values(&g), values(&baseline));
+    }
+}
+
+#[test]
+fn checkpoint_requires_external_pin_fresh_algorithms_and_host_limits() {
+    use sha2::{Digest, Sha256};
+    let mut g = graph();
+    g.write(address(0, -1), vec![row(41)]).unwrap();
+    let a = algorithms();
+    let mut j = g.start();
+    j.advance(&g, &a, 90, 2, &AtomicBool::new(false)).unwrap();
+    let p = j.checkpoint(&g, CAP).unwrap();
+    let n = p.bytes.len();
+    assert!(j.checkpoint(&g, n - 1).is_err());
+    assert_eq!(j.checkpoint(&g, n).unwrap().sha256, p.sha256);
+    assert!(Job::resume(&p.bytes, &p.sha256, n - 1, Limits::default(), &a).is_err());
+    assert!(Job::resume(&p.bytes, &[0; 32], CAP, Limits::default(), &a).is_err());
+    let mut wrong = algorithms();
+    wrong.trusted(1, "v2", |_| panic!("restore must not run generators"));
+    assert!(Job::resume(&p.bytes, &p.sha256, CAP, Limits::default(), &wrong).is_err());
+    assert!(Job::resume(
+        &p.bytes,
+        &p.sha256,
+        CAP,
+        Limits::default(),
+        &Algorithms::default()
+    )
+    .is_err());
+    for limits in [
+        Limits {
+            cells: 129,
+            ..Limits::default()
+        },
+        Limits {
+            input_cells: 0,
+            ..Limits::default()
+        },
+        Limits {
+            words_per_cell: 0,
+            ..Limits::default()
+        },
+        Limits {
+            rows_per_cell: 0,
+            ..Limits::default()
+        },
+    ] {
+        assert!(Job::resume(&p.bytes, &p.sha256, CAP, limits, &a).is_err());
+    }
+    // Even with a matching digest the format, ordering and lengths must hold.
+    let bad = |bytes: &[u8]| {
+        assert!(Job::resume(
+            bytes,
+            &Sha256::digest(bytes).into(),
+            CAP,
+            Limits::default(),
+            &a
+        )
+        .is_err())
+    };
+    for end in (0..n).step_by(53).chain([n - 1]) {
+        bad(&p.bytes[..end]);
+    }
+    let mut corrupt = p.bytes.clone();
+    corrupt.push(0);
+    bad(&corrupt);
+    let mut corrupt = p.bytes.clone();
+    corrupt[7] = 0xff;
+    bad(&corrupt);
+    let mut corrupt = p.bytes.clone();
+    corrupt[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+    bad(&corrupt);
+    g.invalidate(1, window(0, 1)).unwrap();
+    assert!(j.checkpoint(&g, CAP).is_err());
+}
+
+#[test]
+fn resume_in_a_new_process() {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+    const PIN: &str = "INK_TEST_CHILD_GENERATION_PIN";
+    let a = algorithms();
+    let no = AtomicBool::new(false);
+    if let Ok(pin) = std::env::var(PIN) {
+        let sha256: [u8; 32] = serde_json::from_str(&pin).unwrap();
+        let mut bytes = vec![];
+        std::io::stdin()
+            .take(CAP as u64)
+            .read_to_end(&mut bytes)
+            .unwrap();
+        let (mut field, mut job) =
+            Job::resume(&bytes, &sha256, CAP, Limits::default(), &a).unwrap();
+        assert_eq!(job.advance(&field, &a, 0, 4, &no).unwrap().evaluated, 68);
+        let mut pristine = graph();
+        let (work, delta) = complete(&mut pristine, &a, 1);
+        assert_eq!(job.advance(&field, &a, usize::MAX, 4, &no).unwrap(), work);
+        assert_eq!(job.commit(&mut field).unwrap(), delta);
+        println!("child resumed {} evaluations", work.evaluated - 68);
+        return;
+    }
+    let g = graph();
+    let mut j = g.start();
+    j.advance(&g, &a, 68, 1, &no).unwrap();
+    let p = j.checkpoint(&g, CAP).unwrap();
+    drop(j);
+    drop(g);
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "resume_in_a_new_process", "--show-output"])
+        .env(PIN, serde_json::to_string(&p.sha256).unwrap())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&p.bytes).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let report = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && report.contains("child resumed 62 evaluations"),
+        "{report}"
+    );
+}
+
+#[test]
+fn checked_frontier_skips_completed_work_and_rejects_forged_progress() {
+    use sha2::{Digest, Sha256};
+    use std::sync::{atomic::AtomicUsize, Arc};
+    let count = Arc::new(AtomicUsize::new(0));
+    let mut a = Algorithms::default();
+    let calls = count.clone();
+    a.trusted(3, "v1", move |r| {
+        calls.fetch_add(1, Ordering::Relaxed);
+        Ok(vec![row(r.x)])
+    });
+    let mut field = Field::new(37, [], vec![stage(3, &[])], Limits::default()).unwrap();
+    field.demand(&[(3, window(0, 8))]).unwrap();
+    let mut j = field.start();
+    let cancel = AtomicBool::new(false);
+    j.advance(&field, &a, 5, 1, &cancel).unwrap();
+    cancel.store(true, Ordering::Release);
+    assert_eq!(
+        j.advance(&field, &a, 5, 1, &cancel).unwrap().status,
+        Status::Cancelled
+    );
+    let p = j.checkpoint(&field, CAP).unwrap();
+    assert_eq!(count.load(Ordering::Relaxed), 5);
+    // Golden v1 header + seed + empty source list + one stage with 2 bytes
+    // of revision and no taps + empty input list.
+    assert_eq!(&p.bytes[..8], b"INKGEN\0\x01");
+    assert_eq!(&p.bytes[38..42], &5u32.to_le_bytes());
+    for forged in [0u32, 4, 10, u32::MAX] {
+        let mut data = p.bytes.clone();
+        data[38..42].copy_from_slice(&forged.to_le_bytes());
+        let checksum = Sha256::digest(&data).into();
+        assert!(Job::resume(&data, &checksum, CAP, Limits::default(), &a).is_err());
+    }
+    let (mut field, mut job) = restart(&p, &a);
+    assert_eq!(count.load(Ordering::Relaxed), 5);
+    cancel.store(false, Ordering::Release);
+    assert_eq!(
+        job.advance(&field, &a, 4, 1, &cancel).unwrap().status,
+        Status::Complete
+    );
+    assert_eq!(count.load(Ordering::Relaxed), 9);
+    assert_eq!(job.commit(&mut field).unwrap().len(), 9);
 }

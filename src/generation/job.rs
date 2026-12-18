@@ -1,4 +1,6 @@
 use super::*;
+mod checkpoint;
+pub use checkpoint::Checkpoint;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -156,9 +158,7 @@ impl Job {
                 };
                 if rows != field.rows(address) {
                     self.patch.insert(address, rows);
-                    field.downstream(address, |index, cell| {
-                        self.queue[index].insert(cell);
-                    });
+                    Field::enqueue(address, &field.consumers, &field.required, &mut self.queue);
                 }
             }
         }
