@@ -787,11 +787,9 @@ impl Context {
 }
 /// Arithmetic has one portable quiet NaN; transport and negation preserve bits.
 pub fn canonical_f32_bits(value: f32) -> u32 {
-    if value.is_nan() {
-        0x7fc00000
-    } else {
-        value.to_bits()
-    }
+    // A bit test preserves the canonical result through inlined arithmetic.
+    let bits = value.to_bits();
+    if bits & 0x7fff_ffff > 0x7f80_0000 { 0x7fc0_0000 } else { bits }
 }
 /// Fixed binary32 operations over raw 32-bit words.
 pub fn f32_primitive(op: &str, a: u64, b: u64) -> LangResult<Term> {
