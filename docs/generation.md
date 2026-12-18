@@ -178,6 +178,54 @@ rebuild but made the small edit slower. Each edited checkpoint matched a
 fresh rebuild byte for byte. A persistent Rust or web host can reuse the
 admitted algorithms between requests.
 
+### Reuse a region from Rust
+
+An interactive host can keep the admitted processes alive and submit the
+next edit with the last accepted checkpoint. [Workers::verified](desktop-sandbox.md#keep-a-region-open-for-editing)
+takes a catalog client, plan and per-layer archive and policy. It binds
+one OS process per instance to a shared pool and principal. It checks
+catalog freshness before dispatch, before review and on return. Dropping
+a session releases its processes. Replacing it never resets the pool.
+
+Start with one worker per layer and put the session on a background thread.
+Pass a cancellation flag to `generate`. Check `output.rows`, including
+upstream cells, and `output.removed` against the host's rules. A rejected
+proposal leaves your previous checkpoint usable. The host decides which
+checkpoint to supply next. A pending checkpoint resumes only the original
+request. After a fault, create a new session with current authority and
+resume from your last trusted save.
+
+The [field worker example](../examples/field_worker.rs) uses `Workers::local`
+for the two unsigned example packages. It checks coverage, unique addresses,
+authored rows, excluded colors and removals. Run from the repository root
+with a bundled sandbox build and an absolute path to the matching CLI.
+
+~~~sh
+cargo run --locked --release --features bundled-sandbox --example field_worker -- /path/to/ink 1 9
+cargo run --locked --release --features bundled-sandbox --example field_worker -- /path/to/ink 2 9
+~~~
+
+The two numbers select workers per layer and measured pairs. The example
+alternates order after a warm-up. Each trial starts with identical saved
+bytes from the same 144-cell field. One authored edit evaluates four cells.
+Both paths include validation and encoding in memory. The fresh path also
+launches, compiles and closes its processes. The retained path pays for
+initial admission once, outside the edit timer. These are medians from
+nine pairs per configuration on one M4 Pro with Rust 1.90.0 and the same
+compiler guest on both operating systems.
+
+| Host | Workers per layer | Fresh edit | Retained edit |
+| --- | ---: | ---: | ---: |
+| macOS arm64 | 1 | 494.4 ms | 26.9 ms |
+| macOS arm64 | 2 | 923.4 ms | 26.3 ms |
+| Ubuntu arm64 VM | 1 | 473.1 ms | 26.6 ms |
+| Ubuntu arm64 VM | 2 | 906.2 ms | 26.8 ms |
+
+Each measured proposal matched the other execution mode byte for byte.
+Every edited checkpoint matched a clean rebuild, including across hosts.
+This exercise excludes disk persistence, signed catalog checks, rendering
+and queue time. Doubling the processes offered little benefit for this edit.
+
 ## Try the libraries
 
 ~~~sh

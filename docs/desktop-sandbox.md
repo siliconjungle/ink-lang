@@ -86,6 +86,50 @@ configuration mistakes. Continue to authenticate the installed CLI itself.
 Keep the guest's independent memory, fuel, allocation and effect limits.
 Size the host for its own buffers, I/O threads and OS overhead as well.
 
+## Keep a region open for editing
+
+Use [the isolated generation API](generation.md#reuse-a-region-from-rust)
+for an editor that repeatedly runs the same pure algorithms over a moving
+window. Pass a shared worker pool, the host's principal, the absolute path
+to the installed CLI, a connected registry client and host-approved members.
+A member holds an archive and a policy for exactly one layer.
+
+~~~no_run
+use std::{collections::BTreeMap, path::Path, sync::atomic::AtomicBool};
+use verified_language::{
+    generation::isolated::{Accepted, Member, Receipt, Workers},
+    package_registry::Client,
+    sandbox::process::WorkerPool,
+};
+
+fn generate(
+    pool: &WorkerPool, principal: u64, cli: &Path, catalog: &Client<'_>,
+    members: BTreeMap<u32, Member<'_>>, start: &[u8], edit: &[u8],
+    cancel: &AtomicBool, validate: impl Fn(&Receipt<'_>) -> Result<(), String>,
+) -> Result<Accepted, String> {
+    let workers = Workers::new(pool, principal, cli);
+    let mut session = workers.verified(catalog, start, members)?;
+    let first = session.generate(start, 64, None, cancel, &validate)?;
+    let next = session.generate(edit, 64, Some(first.resume()), cancel, &validate)?;
+    Ok(next)
+}
+~~~
+
+The two [example requests](../examples/regions/start.json) fit in 64
+evaluations each. For larger plans, a batch can return a pending receipt.
+Check `receipt.output` in the review. If it is absent, keep the checkpoint
+private and resume the same plan until complete. The callback can reject
+any proposal. It must leave external state untouched. Cancellation or
+a catalog change during review can still stop delivery. Commit the new
+field and its trusted digest only after success.
+
+The coordinator checks the signed catalog and all package identities.
+The restricted child receives an already selected archive and grant. It
+runs in local mode with no registry access. Refresh the host cache on your
+own schedule. A changed cache checkpoint or expired admission requires a
+new session. An offline process learns of a revocation through a refresh.
+Choose an acceptable maximum age for offline use.
+
 ## Running the example
 
 Install the Rust Wasm target and build the two binaries from the same checkout.

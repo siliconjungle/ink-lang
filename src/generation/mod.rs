@@ -10,6 +10,8 @@ use std::{
     sync::Arc,
 };
 mod algorithms;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod isolated;
 mod job;
 // Native CLI and the standalone Web worker use this adapter. The Wasm
 // distribution library builds the same tree without a CLI.

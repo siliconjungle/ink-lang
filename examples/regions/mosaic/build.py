@@ -17,7 +17,11 @@ def b64(data):
 
 
 def pack(data):
-    return b64(gzip.compress(data, compresslevel=9, mtime=0))
+    # Python 3.11 and 3.12 can inherit zlib's platform code. Pin the gzip
+    # OS byte to "unknown" to match newer Python on every build host.
+    stream = bytearray(gzip.compress(data, compresslevel=9, mtime=0))
+    stream[9] = 255
+    return b64(stream)
 
 
 def literal(data):

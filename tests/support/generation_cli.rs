@@ -293,3 +293,278 @@ fn isolated_field_resumes_an_in_process_checkpoint_without_changing_output() {
     assert_eq!(resumed["output"], expected["output"]);
     assert_eq!(resumed["checkpoint_sha256"], expected["checkpoint_sha256"]);
 }
+
+// A session shares a real pool and a single host-assigned principal for all
+// instances, including admissions that fail or are later dropped.
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        target_endian = "little",
+        target_pointer_width = "64"
+    ),
+    target_os = "macos",
+    windows
+))]
+mod sessions {
+    use super::*;
+    use std::{
+        collections::BTreeMap,
+        path::Path,
+        sync::atomic::{AtomicBool, Ordering},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+    use verified_language::{
+        generation::isolated::{Member, Session, Workers},
+        package_registry::{Client, Directory, Trust},
+        sandbox::process::{Quota, WorkerPool},
+    };
+
+    fn members<'a>(h: &Host, archives: &'a [Vec<u8>; 2]) -> BTreeMap<u32, Member<'a>> {
+        ["fill", "mosaic"]
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let policy =
+                    serde_json::from_slice(&fs::read(h.file(&format!("{name}.json"))).unwrap())
+                        .unwrap();
+                (
+                    i as u32 + 1,
+                    Member {
+                        archive: &archives[i],
+                        policy,
+                    },
+                )
+            })
+            .collect()
+    }
+    fn pool() -> WorkerPool {
+        let quota = Quota {
+            starts: 4,
+            ..Quota::default()
+        };
+        WorkerPool::new(quota, quota).unwrap()
+    }
+    fn registry(args: &[&str]) -> String {
+        let out = Command::new(EXE)
+            .arg("registry")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().into()
+    }
+    fn now() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "requires live restricted worker launch"
+    )]
+    fn warmed_sessions_preserve_checkpoints_on_cancel_rejection_and_reuse() {
+        fn sendable<T: Send>() {}
+        sendable::<Session>();
+        let h = Host::new();
+        let archives = ["fill", "mosaic"].map(|n| fs::read(h.file(n)).unwrap());
+        let start = fs::read(START).unwrap();
+        let edit = fs::read(EDIT).unwrap();
+        let pool = pool();
+        let mut workers = Workers::new(&pool, 47, Path::new(EXE));
+        workers.per_layer = 5;
+        assert!(workers.local(&start, members(&h, &archives)).is_err());
+        workers.per_layer = 2;
+        assert!(workers
+            .local(&vec![b' '; (2 << 20) + 1], members(&h, &archives))
+            .is_err());
+        assert_eq!(pool.remaining(47).unwrap().0.starts, 4);
+        let mut session = workers.local(&start, members(&h, &archives)).unwrap();
+        let reserved = pool.remaining(47).unwrap();
+        assert_eq!(reserved.0.starts, 0);
+        assert_eq!(reserved.1.starts, 0);
+        assert_eq!(reserved.0.workers, 0);
+        let cancel = AtomicBool::new(false);
+        let partial = session
+            .generate(&start, 21, None, &cancel, |r| {
+                assert!(r.isolated && r.provenance.is_none() && r.output.is_none());
+                assert_eq!(r.status, "pending");
+                assert_eq!(r.evaluated, 21);
+                Ok(())
+            })
+            .unwrap();
+        let denied = session.generate(&edit, 64, Some(partial.resume()), &cancel, |_| panic!());
+        assert!(denied.err().unwrap().contains("pending"));
+        let mut changed = partial.checkpoint.clone();
+        changed[0] ^= 1;
+        let denied = session.generate(
+            &start,
+            64,
+            Some((&changed, &partial.checkpoint_sha256)),
+            &cancel,
+            |_| panic!(),
+        );
+        assert!(denied.err().unwrap().contains("digest"));
+        let deny = session.generate(&start, 64, Some(partial.resume()), &cancel, |r| {
+            assert_eq!(r.output.as_ref().unwrap().rows.len(), 31);
+            Err("host rejected a proposed field".into())
+        });
+        assert!(deny.err().unwrap().contains("host rejected"));
+        let first = session
+            .generate(&start, 64, Some(partial.resume()), &cancel, |r| {
+                assert_eq!(r.workers_per_stage, 2);
+                Ok(())
+            })
+            .unwrap();
+        let expected = h.run(START, &["--workers", "2", "--isolated"], "fresh");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&first.receipt).unwrap(),
+            expected
+        );
+        assert_eq!(first.checkpoint, fs::read(h.file("fresh")).unwrap());
+        let deny = session.generate(&edit, 64, Some(first.resume()), &cancel, |r| {
+            assert_eq!(r.evaluated, 4);
+            cancel.store(true, Ordering::Release);
+            Ok(())
+        });
+        assert!(deny.err().unwrap().contains("cancelled"));
+        let before = pool.remaining(47).unwrap().0.exchanges;
+        assert!(session
+            .generate(&edit, 64, None, &cancel, |_| panic!())
+            .is_err());
+        assert_eq!(before, pool.remaining(47).unwrap().0.exchanges);
+        cancel.store(false, Ordering::Release);
+        let next = session
+            .generate(&edit, 64, Some(first.resume()), &cancel, |r| {
+                let output = r.output.as_ref().unwrap();
+                assert_eq!(r.evaluated, 4);
+                assert_eq!(output.removed.len(), 2);
+                assert!(output.rows.iter().any(|v| v.words == [88] && v.changed));
+                Ok(())
+            })
+            .unwrap();
+        let noop = session
+            .generate(&edit, 64, Some(next.resume()), &cancel, |r| {
+                assert_eq!(r.evaluated, 0);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(noop.checkpoint, next.checkpoint);
+        h.run(
+            EDIT,
+            &["--resume", &h.file("fresh"), &first.checkpoint_sha256],
+            "edited",
+        );
+        assert_eq!(next.checkpoint, fs::read(h.file("edited")).unwrap());
+        drop(session);
+        let remaining = pool.remaining(47).unwrap();
+        assert_eq!(remaining.0.workers, 4);
+        assert_eq!(remaining.0.starts, 0);
+        assert!(workers.local(&start, members(&h, &archives)).is_err());
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "requires live restricted worker launch"
+    )]
+    fn signed_session_rechecks_revocation_during_review_and_before_dispatch() {
+        let h = Host::new();
+        let archives = ["fill", "mosaic"].map(|n| fs::read(h.file(n)).unwrap());
+        let start = fs::read(START).unwrap();
+        let (origin, root, trust) = (h.file("origin"), h.file("operator"), h.file("trust"));
+        registry(&["keygen", &root]);
+        registry(&[
+            "init",
+            &origin,
+            "--id",
+            "example.procedural",
+            "--root",
+            &root,
+            "-o",
+            &trust,
+        ]);
+        let mut publishers = vec![];
+        for name in ["fill", "mosaic"] {
+            let key = h.file(&format!("{name}.key"));
+            let who = registry(&["keygen", &key]);
+            let sig = h.file(&format!("{name}.signature"));
+            registry(&[
+                "grant",
+                &origin,
+                &format!("sample.{name}"),
+                &who,
+                "--root",
+                &root,
+            ]);
+            registry(&["sign", &h.file(name), "--key", &key, "-o", &sig]);
+            registry(&[
+                "publish",
+                &origin,
+                &h.file(name),
+                "--signature",
+                &sig,
+                "--root",
+                &root,
+            ]);
+            publishers.push(who);
+        }
+        let cache = h.0.join("cache");
+        let source = Directory::open(Path::new(&origin)).unwrap();
+        let policy: Trust = serde_json::from_slice(&fs::read(trust).unwrap()).unwrap();
+        let connect = || Client::connect(Some(&source), &policy, &cache, now()).unwrap();
+        let pool = pool();
+        let workers = Workers::new(&pool, 7, Path::new(EXE));
+        // Even a bad second signature must prevent starting the first worker.
+        let mut invalid = archives.clone();
+        invalid[1].push(b' ');
+        assert!(workers
+            .verified(&connect(), &start, members(&h, &invalid))
+            .is_err());
+        assert_eq!(pool.remaining(7).unwrap().0.starts, 4);
+        let mut session = workers
+            .verified(&connect(), &start, members(&h, &archives))
+            .unwrap();
+        let cancel = AtomicBool::new(false);
+        let partial = session
+            .generate(&start, 21, None, &cancel, |r| {
+                let receipts = r.provenance.as_ref().unwrap();
+                for (i, publisher) in publishers.iter().enumerate() {
+                    assert_eq!(&receipts[&(i + 1).to_string()].release.publisher, publisher);
+                }
+                Ok(())
+            })
+            .unwrap();
+        let denied = session.generate(&start, 64, Some(partial.resume()), &cancel, |r| {
+            assert_eq!(r.status, "complete");
+            registry(&[
+                "revoke",
+                &origin,
+                "publisher",
+                &publishers[1],
+                "--root",
+                &root,
+            ]);
+            let fresh = connect();
+            assert!(fresh.verify_archive(&archives[1]).is_err());
+            assert!(fresh.verify_archive(&archives[0]).is_ok());
+            Ok(())
+        });
+        assert!(denied.err().unwrap().contains("checkpoint changed"));
+        let before = pool.remaining(7).unwrap();
+        let denied = session.generate(&start, 64, Some(partial.resume()), &cancel, |_| panic!());
+        assert!(denied.err().unwrap().contains("checkpoint changed"));
+        assert_eq!(pool.remaining(7).unwrap(), before);
+        assert!(workers
+            .verified(&connect(), &start, members(&h, &archives))
+            .is_err());
+        assert_eq!(pool.remaining(7).unwrap(), before);
+    }
+}

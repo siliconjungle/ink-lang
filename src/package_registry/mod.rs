@@ -28,6 +28,8 @@ pub use cli::command;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use cli::{gate, gate_batch};
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) use local::AdmissionWindow;
+#[cfg(not(target_arch = "wasm32"))]
 pub use local::{
     adopt_rotation, mirror, refresh_checkpoint, Client, Directory, KeyFile, Source, Target,
 };

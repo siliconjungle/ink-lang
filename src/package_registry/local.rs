@@ -405,16 +405,58 @@ pub fn adopt_rotation(
     Ok(policy)
 }
 
-/// Local checkpoints are scoped to the pinned authority and registry ID, never
-/// to the source URL. Switching mirrors therefore retains rollback protection.
-pub struct Client<'a> {
-    source: Option<&'a dyn Source>,
+// A warmed native host only needs the original expiry and the recipient's
+// cache checkpoint. Keep the transport, credentials and publisher data out
+// of the worker processes. Copying this window never resets its timers.
+#[derive(Clone)]
+pub(crate) struct AdmissionWindow {
     cache: Directory,
-    catalog: VerifiedCatalog,
+    issued: u64,
     deadline: u64,
     observed: u64,
     started: std::time::Instant,
     checkpoint_hash: String,
+}
+impl AdmissionWindow {
+    fn ensure_fresh(&self, now: u64) -> LangResult<()> {
+        self.check_clock(now)?;
+        let current = read(&self.cache.0.join("checkpoint.json"), MAX_CATALOG)?;
+        if fingerprint(&current) != self.checkpoint_hash {
+            return Err("registry checkpoint changed, refresh before admission".into());
+        }
+        Ok(())
+    }
+    fn check_clock(&self, now: u64) -> LangResult<()> {
+        if now < self.observed
+            || now < self.issued
+            || now >= self.deadline
+            || self
+                .observed
+                .saturating_add(self.started.elapsed().as_secs())
+                >= self.deadline
+        {
+            return Err("registry admission window has expired".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn current(&self) -> LangResult<u64> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_secs();
+        clock_floor(&self.cache, now)?;
+        self.ensure_fresh(now)?;
+        Ok(now)
+    }
+}
+
+/// Local checkpoints are scoped to the pinned authority and registry ID, never
+/// to the source URL. Switching mirrors therefore retains rollback protection.
+pub struct Client<'a> {
+    source: Option<&'a dyn Source>,
+    catalog: VerifiedCatalog,
+    window: AdmissionWindow,
 }
 impl<'a> Client<'a> {
     pub fn connect(
@@ -470,14 +512,18 @@ impl<'a> Client<'a> {
         let deadline = c
             .expires
             .min(c.issued.saturating_add(trust.max_age_seconds));
-        let client = Self {
-            source,
+        let window = AdmissionWindow {
             cache,
-            catalog,
+            issued: c.issued,
             deadline,
             observed: now,
             started,
             checkpoint_hash,
+        };
+        let client = Self {
+            source,
+            catalog,
+            window,
         };
         // The writer lock still covers the checkpoint that was just hashed.
         client.check_clock(now)?;
@@ -486,35 +532,23 @@ impl<'a> Client<'a> {
     /// The supplied wall time can only shorten an admission. A retained client
     /// also checks monotonic elapsed time and a shared on-disk checkpoint.
     pub fn ensure_fresh(&self, now: u64) -> LangResult<()> {
-        self.check_clock(now)?;
-        let current = read(&self.cache.0.join("checkpoint.json"), MAX_CATALOG)?;
-        if fingerprint(&current) != self.checkpoint_hash {
-            return Err("registry checkpoint changed, refresh before admission".into());
-        }
-        Ok(())
+        self.window.ensure_fresh(now)
     }
     pub(super) fn check_clock(&self, now: u64) -> LangResult<()> {
-        if now < self.observed
-            || now < self.catalog.snapshot().catalog.issued
-            || now >= self.deadline
-            || self
-                .observed
-                .saturating_add(self.started.elapsed().as_secs())
-                >= self.deadline
-        {
-            return Err("registry admission window has expired".into());
-        }
-        Ok(())
+        self.window.check_clock(now)
+    }
+    pub(crate) fn window(&self) -> AdmissionWindow {
+        self.window.clone()
     }
     pub fn verify_archive(&self, bytes: &[u8]) -> LangResult<Receipt> {
         let receipt = self.catalog.verify_archive(bytes)?;
-        self.ensure_fresh(self.observed)?;
+        self.ensure_fresh(self.window.observed)?;
         Ok(receipt)
     }
     /// Check transport provenance for either format. This never authorizes execution.
     pub fn verify_object(&self, bytes: &[u8]) -> LangResult<Receipt> {
         let receipt = self.catalog.verify_object(bytes)?;
-        self.ensure_fresh(self.observed)?;
+        self.ensure_fresh(self.window.observed)?;
         Ok(receipt)
     }
     /// Release typed data only if the same checkpoint is still current.
@@ -525,7 +559,7 @@ impl<'a> Client<'a> {
         pin: Option<&str>,
     ) -> LangResult<data::VerifiedData> {
         let data = profile.open(&self.catalog, bytes, pin)?;
-        self.ensure_fresh(self.observed)?;
+        self.ensure_fresh(self.window.observed)?;
         Ok(data)
     }
     /// Read-only point-in-time metadata. Recheck freshness before committing a change.
@@ -552,7 +586,7 @@ impl<'a> Client<'a> {
         pin: Option<&str>,
     ) -> LangResult<(Vec<u8>, Receipt)> {
         let value = self.fetch_inner(name, version, pin)?;
-        self.ensure_fresh(self.observed)?;
+        self.ensure_fresh(self.window.observed)?;
         Ok(value)
     }
     fn fetch_inner(
@@ -574,7 +608,7 @@ impl<'a> Client<'a> {
         };
         let hash = &a.release.sha256;
         let limit = a.release.bytes as usize;
-        if let Some(bytes) = self.cache.archive(hash, limit)? {
+        if let Some(bytes) = self.window.cache.archive(hash, limit)? {
             let receipt = self.catalog.verify_object(&bytes)?;
             return Ok((bytes, receipt));
         }
@@ -586,7 +620,7 @@ impl<'a> Client<'a> {
             return Err("downloaded archive does not match signed release".into());
         }
         let receipt = self.catalog.verify_object(&bytes)?;
-        self.cache.put_archive(hash, &bytes)?;
+        self.window.cache.put_archive(hash, &bytes)?;
         Ok((bytes, receipt))
     }
 }
@@ -594,7 +628,7 @@ impl<'a> Client<'a> {
 /// Replicate only signed public objects, followed by the exact authenticated
 /// catalog. This never walks or uploads a local directory recursively.
 pub fn mirror(client: &Client<'_>, target: &dyn Target) -> LangResult<usize> {
-    client.ensure_fresh(client.observed)?;
+    client.ensure_fresh(client.window.observed)?;
     let old = target.catalog()?;
     let current = client.catalog.snapshot();
     let policy = Trust::new(
@@ -627,7 +661,7 @@ pub fn mirror(client: &Client<'_>, target: &dyn Target) -> LangResult<usize> {
         }
         written += 1;
     }
-    client.ensure_fresh(client.observed)?;
+    client.ensure_fresh(client.window.observed)?;
     let bytes = current.to_bytes()?;
     if old.as_deref() != Some(&bytes) {
         target.put_catalog(old.as_deref(), &bytes)?;
@@ -712,7 +746,7 @@ impl Client<'_> {
             fresh(&stage.join(".ink-receipt.json"))?
                 .write_all(&report)
                 .map_err(failure)?;
-            self.ensure_fresh(self.observed)?;
+            self.ensure_fresh(self.window.observed)?;
             if output.try_exists().map_err(failure)? {
                 return Err("vendor destination changed".into());
             }

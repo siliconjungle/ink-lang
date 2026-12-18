@@ -179,32 +179,35 @@ pub(crate) struct Generation {
 }
 
 #[derive(Serialize)]
-struct Generated<'a> {
-    id: Identity,
-    words: &'a [u32],
-    changed: bool,
+/// One retained row, including the stable layer, cell and key.
+pub struct Generated<'a> {
+    pub id: Identity,
+    pub words: &'a [u32],
+    pub changed: bool,
 }
 #[derive(Serialize)]
-struct Output<'a> {
-    rows: Vec<Generated<'a>>,
-    removed: Vec<Identity>,
+/// Complete retained rows (including upstream cells) and removed identities.
+pub struct Output<'a> {
+    pub rows: Vec<Generated<'a>>,
+    pub removed: Vec<Identity>,
 }
 
 #[derive(Serialize)]
-struct Receipt<'a> {
-    format: u32,
-    graph_sha256: String,
-    request_sha256: String,
-    guest_sha256: String,
-    provenance: &'a Provenance,
-    checkpoint_sha256: Option<String>,
-    isolated: bool,
-    workers_per_stage: usize,
-    status: &'static str,
-    demanded: usize,
-    evaluated: usize,
-    changed_cells: usize,
-    output: Option<Output<'a>>,
+/// Host-visible proposal. Pending work has no output, including no removals.
+pub struct Receipt<'a> {
+    pub format: u32,
+    pub graph_sha256: String,
+    pub request_sha256: String,
+    pub guest_sha256: String,
+    pub provenance: &'a Option<BTreeMap<String, crate::package_registry::Receipt>>,
+    pub checkpoint_sha256: Option<String>,
+    pub isolated: bool,
+    pub workers_per_stage: usize,
+    pub status: &'static str,
+    pub demanded: usize,
+    pub evaluated: usize,
+    pub changed_cells: usize,
+    pub output: Option<Output<'a>>,
 }
 
 impl Prepared {
@@ -216,6 +219,20 @@ impl Prepared {
         budget: usize,
         resume: Option<(&[u8], &str)>,
         save: bool,
+    ) -> Result<Generation> {
+        self.run(plan, budget, resume, save, &AtomicBool::new(false), |_| {
+            Ok(())
+        })
+    }
+
+    pub(super) fn run(
+        &self,
+        plan: Plan,
+        budget: usize,
+        resume: Option<(&[u8], &str)>,
+        save: bool,
+        cancel: &AtomicBool,
+        review: impl FnOnce(&Receipt<'_>) -> Result<()>,
     ) -> Result<Generation> {
         if !(1..=LIMITS.cells).contains(&budget) {
             return Err("invalid generation budget".into());
@@ -238,13 +255,7 @@ impl Prepared {
             &graph,
             &request,
         )?;
-        let progress = job.advance(
-            &field,
-            &self.algorithms,
-            budget,
-            self.workers,
-            &AtomicBool::new(false),
-        )?;
+        let progress = job.advance(&field, &self.algorithms, budget, self.workers, cancel)?;
         let (output, checkpoint) = match progress.status {
             Status::Complete => {
                 let mut changed = BTreeSet::new();
@@ -315,6 +326,7 @@ impl Prepared {
         if bytes.len() > 48 << 20 {
             return Err("generation report exceeds host limit".into());
         }
+        review(&receipt)?;
         Ok(Generation {
             receipt: bytes,
             checkpoint,

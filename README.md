@@ -155,6 +155,8 @@ proposed state and events together.
 runs signed algorithms over bounded regions. Use `ink sandbox generate`
 to combine authored inputs, named streams and constraint search, then
 resume a checkpoint in a browser worker or on another machine.
+[Rust hosts](docs/generation.md#reuse-a-region-from-rust) can keep restricted
+workers alive between edits and review the proposed changes before saving.
 The [offline Mosaic example](examples/regions/mosaic/README.md) lets you
 edit two Ink generators, inspect the affected cells and export a project
 that the CLI can rebuild.
