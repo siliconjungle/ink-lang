@@ -524,13 +524,16 @@ impl Client<'_> {
         let archive: Archive = decode(&bytes, MAX_ARCHIVE)?;
         archive.validate(ModuleLimits::DEVELOPMENT)?;
         let stage = dir.join(format!(".ink-{}-vendor", hex(&random::<16>()?)));
-        let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&stage)
+                .map_err(failure)?;
         }
-        builder.create(&stage).map_err(failure)?;
+        #[cfg(not(unix))]
+        fs::create_dir(&stage).map_err(failure)?;
         let outcome = (|| {
             for unit in std::iter::once(&archive.root).chain(archive.dependencies.values()) {
                 let m = &unit.manifest;
