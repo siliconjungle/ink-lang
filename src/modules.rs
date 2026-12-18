@@ -930,6 +930,13 @@ impl ParseCache {
         Ok(parsed)
     }
 }
+type Replacements = Vec<(usize, usize, usize, usize)>;
+struct Expanded {
+    text: String,
+    imports: BTreeSet<String>,
+    aliases: BTreeSet<String>,
+    mapping: Replacements,
+}
 struct Loader<'a> {
     sources: &'a dyn Sources,
     cache: Option<&'a std::cell::RefCell<ParseCache>>,
@@ -1060,7 +1067,7 @@ impl Loader<'_> {
         }
         Ok(())
     }
-    fn program(&self, index: usize) -> LangResult<SurfaceProgram> {
+    fn expand(&self, index: usize) -> LangResult<Expanded> {
         let node = &self.nodes[index];
         let mut replacements: Vec<(usize, usize, String)> = node
             .imports
@@ -1144,6 +1151,11 @@ impl Loader<'_> {
             end = finish;
         }
         text.push_str(&node.text[end..]);
+        Ok(Expanded { text, imports: imported_records, aliases, mapping })
+    }
+    fn program(&self, index: usize) -> LangResult<SurfaceProgram> {
+        let node = &self.nodes[index];
+        let Expanded { text, imports: imported_records, aliases, mapping } = self.expand(index)?;
         let mut parsed = if let Some(cache) = self.cache {
             cache
                 .borrow_mut()
@@ -1239,6 +1251,14 @@ impl Loader<'_> {
         Ok(parsed)
     }
 }
+fn original_byte(mapping: &[(usize, usize, usize, usize)], n: usize) -> Option<usize> {
+    let i = mapping.partition_point(|&(begin, ..)| begin <= n);
+    if i == 0 {
+        return Some(n);
+    }
+    let (_, end, original, finish) = mapping[i - 1];
+    if n < end { Some(original) } else { finish.checked_add(n - end) }
+}
 fn source_diagnostic(
     node: &Node,
     mapping: &[(usize, usize, usize, usize)],
@@ -1251,18 +1271,7 @@ fn source_diagnostic(
     let Some(offset) = token
         .parse::<usize>()
         .ok()
-        .and_then(|n| {
-            let i = mapping.partition_point(|&(begin, ..)| begin <= n);
-            if i == 0 {
-                return Some(n);
-            }
-            let (_, end, original, finish) = mapping[i - 1];
-            if n < end {
-                Some(original)
-            } else {
-                finish.checked_add(n - end)
-            }
-        })
+        .and_then(|n| original_byte(mapping, n))
         .filter(|&n| n <= node.text.len())
     else {
         return format!("{}: {error}", node.path.display());
@@ -1270,19 +1279,22 @@ fn source_diagnostic(
     positioned_diagnostic(node, offset, message)
 }
 fn positioned_diagnostic(node: &Node, offset: usize, message: &str) -> String {
-    let offset = (0..=offset)
+    let source = node.original.as_deref().unwrap_or(&node.text);
+    let offset = (0..=offset.min(source.len()))
         .rev()
-        .find(|n| node.text.is_char_boundary(*n))
+        .find(|n| source.is_char_boundary(*n))
         .unwrap_or(0);
-    let before = &node.text[..offset];
+    let before = &source[..offset];
     let line = before.bytes().filter(|b| *b == b'\n').count() + 1;
     let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
-    let excerpt = node.text[offset..].split('\n').next().unwrap_or("");
+    let excerpt = source[offset..].split('\n').next().unwrap_or("");
     format!(
         "{}:{line}:{column}: {message}\n  {excerpt}",
         node.path.display()
     )
 }
+#[path = "modules/diagnostic.rs"]
+mod diagnostic;
 // The semantic checker remains authoritative. On failure, repeat its public
 // function inference only to identify a declaration that produced that same
 // error. This does not accept, repair or alter the linked program.
@@ -1505,7 +1517,7 @@ fn load_impl(
         .elaborate()
         .map_err(|e| format!("{}: {e}", loader.nodes[0].path.display()))?;
     admit(&program).map_err(|mut e| {
-        let origin = function_error_origin(&loader, &program, &e);
+        let site = diagnostic::locate(&loader, &program, &e);
         for (node, symbols) in loader.nodes.iter().zip(&loader.linked).skip(1) {
             for (original, linked) in symbols {
                 if e.contains(linked) {
@@ -1513,11 +1525,8 @@ fn load_impl(
                 }
             }
         }
-        if let Some((node, offset)) = origin {
-            positioned_diagnostic(node, offset, &e)
-        } else {
-            format!("{}: {e}", loader.nodes[0].path.display())
-        }
+        site.map(|origin| origin.format(&e))
+            .unwrap_or_else(|| format!("{}: {e}", loader.nodes[0].path.display()))
     })?;
     let mut type_names = SourceTypeNames::default();
     let mut files = Vec::with_capacity(loader.nodes.len());

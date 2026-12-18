@@ -30,14 +30,35 @@ pub fn diagnostic(error: &str, root: Option<&Path>) -> Value {
     let first = error.lines().next().unwrap_or(error);
     let mut path = root.map(|p| p.to_string_lossy().into_owned());
     let (mut line, mut column) = (None::<usize>, None::<usize>);
+    let (mut end_line, mut end_column) = (None::<usize>, None::<usize>);
     let mut message = first;
     for (i, _) in first.match_indices(':') {
         let mut parts = first[i + 1..].splitn(3, ':');
         let (Some(l), Some(c), Some(text)) = (parts.next(), parts.next(), parts.next()) else {
             continue;
         };
+        let (c, end, text) = if let Some((start, last_line)) = c.split_once('-') {
+            let Some((last_col, message)) = text.split_once(':') else {
+                continue;
+            };
+            let (Ok(last_line), Ok(last_col)) =
+                (last_line.parse::<usize>(), last_col.parse::<usize>())
+            else {
+                continue;
+            };
+            (start, Some((last_line, last_col)), message)
+        } else {
+            (c, None, text)
+        };
         if let (Ok(l), Ok(c)) = (l.parse::<usize>(), c.parse::<usize>()) {
             if l > 0 && c > 0 {
+                if let Some((last_line, last_col)) = end {
+                    if last_col == 0 || (last_line, last_col) <= (l, c) {
+                        continue;
+                    }
+                    end_line = Some(last_line);
+                    end_column = Some(last_col);
+                }
                 path = Some(first[..i].to_owned());
                 line = Some(l);
                 column = Some(c);
@@ -55,6 +76,7 @@ pub fn diagnostic(error: &str, root: Option<&Path>) -> Value {
         }
     }
     json!({"severity":"error","code":"ink.check","path":path,"line":line,"column":column,
+        "end_line":end_line,"end_column":end_column,
         "message":message,"details":error})
 }
 pub fn check(path: &Path) -> LangResult<Value> {

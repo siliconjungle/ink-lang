@@ -9,7 +9,7 @@ import tempfile
 import time
 
 
-def exchange(server, method, params, request=None):
+def exchange(server, method, params, request=None, *, diagnostics=False):
     frame = dict(jsonrpc="2.0", method=method, params=params)
     if request is not None:
         frame["id"] = request
@@ -27,6 +27,8 @@ def exchange(server, method, params, request=None):
     response = json.loads(raw)
     if request is None:
         assert response["method"] == "textDocument/publishDiagnostics"
+        if diagnostics:
+            return elapsed, response["params"]
         assert not response["params"]["diagnostics"], response
         return elapsed
     assert response["id"] == request and "error" not in response, response
@@ -68,11 +70,50 @@ def measure(server, root, count, rounds):
                 open_ns=load, median_ns={k: statistics.median(v) for k, v in timings.items()})
 
 
+def measure_edits(server, root, count, rounds):
+    """Alternate one type error with its repair in a live editor buffer."""
+    exchange(server, "initialize", dict(rootUri=root.as_uri()), 1)
+    path = root / "live.ink"
+    file = dict(uri=path.as_uri())
+    prefix = 'fn target()->u32{let label="🖋";let ok=false;return '
+    heading = "module Edits;\n" + "".join(
+        f"fn value{i}()->u32{{return {i};}}\n" for i in range(count - 1))
+    def body(expr):
+        return heading + prefix + expr + ";}"
+    start = len(prefix.encode("utf-16-le")) // 2
+    wanted = {"start": dict(line=count, character=start),
+              "end": dict(line=count, character=start + 5)}
+    exchange(server, "textDocument/didOpen",
+             dict(textDocument=dict(file, version=1, text=body("0"), languageId="ink")))
+    errors, fixes = [], []
+    precise = 0
+    for i in range(rounds + 1):
+        for failed, version, expr in [(True, 2 + 2*i, "false"), (False, 3 + 2*i, str(i+1))]:
+            params = dict(textDocument=dict(file, version=version), contentChanges=[dict(text=body(expr))])
+            elapsed, result = exchange(server, "textDocument/didChange", params, diagnostics=True)
+            assert result["version"] == version and result["uri"] == file["uri"], result
+            issues = result["diagnostics"]
+            if failed:
+                assert len(issues) == 1 and issues[0]["message"] == "expected U32, got Bool", issues
+                assert issues[0]["range"]["start"]["line"] == count, issues
+            else:
+                assert not issues, issues
+            if i:
+                (errors if failed else fixes).append(elapsed)
+                precise += int(failed and issues[0]["range"] == wanted)
+    exchange(server, "shutdown", None, 2)
+    exchange(server, "exit", None)
+    assert server.wait(timeout=20) == 0
+    return dict(declarations=count, samples=rounds, exact_utf16_spans=precise,
+                error_median_ns=statistics.median(errors), repair_median_ns=statistics.median(fixes))
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("ink", type=Path)
     cli.add_argument("--declarations", type=int, default=2048)
     cli.add_argument("--rounds", type=int, default=11)
+    cli.add_argument("--edits", action="store_true", help="alternate a type error and repair")
     args = cli.parse_args()
     if min(args.declarations, args.rounds) <= 0:
         cli.error("use positive declaration and round counts")
@@ -80,7 +121,8 @@ def main():
         with subprocess.Popen([args.ink.resolve(), "lsp", "--stdio"], stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE) as server:
             try:
-                report = measure(server, Path(folder).resolve(), args.declarations, args.rounds)
+                bench = measure_edits if args.edits else measure
+                report = bench(server, Path(folder).resolve(), args.declarations, args.rounds)
             finally:
                 if server.poll() is None:
                     server.kill()

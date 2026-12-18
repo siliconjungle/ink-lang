@@ -231,10 +231,17 @@ fn check_json_uses_original_module_and_position() {
     let d = &result["diagnostics"][0];
     assert_eq!(d["path"], json!(root.join("bad.ink")));
     assert_eq!(d["line"], 3);
-    assert_eq!(d["column"], 1);
+    assert_eq!(d["column"], 25);
+    assert_eq!(d["end_line"], 3);
+    assert_eq!(d["end_column"], 30);
     let other = development::diagnostic("std:words:12:8: example: further detail", None);
     assert_eq!(other["path"], "std:words");
     assert_eq!(other["message"], "example: further detail");
+    let other = development::diagnostic("std:words:12:8-13:9: example: extra detail", None);
+    assert_eq!(other["path"], "std:words");
+    assert_eq!(other["end_line"], 13);
+    assert_eq!(other["end_column"], 9);
+    assert_eq!(other["message"], "example: extra detail");
 }
 
 #[test]
@@ -340,6 +347,92 @@ fn protocol(requests: Vec<Value>) -> Vec<Value> {
     }
     results
 }
+#[test]
+fn multiline_import_locations_preserve_original_spelling_and_scalar_columns() {
+    let root = dir("semantic-spans");
+    fs::write(
+        root.join("base.ink"),
+        "module Base; fn flag(x:u32)->Bool{return x>0;}",
+    )
+    .unwrap();
+    let file = root.join("source.ink");
+    fs::write(
+        &file,
+        "module Root; import \"consumer.ink\" as c; fn run()->u32{return c.answer();}",
+    )
+    .unwrap();
+    let consumer = root.join("consumer.ink");
+    let header = "module Consumer;\r\nimport \"base.ink\" as b;\r\n";
+    let prefix = "fn answer()->u32{let ok=b.flag(1);return ";
+    fs::write(
+        &consumer,
+        format!("{header}{prefix}b.flag(\r\n    2\r\n  );}}"),
+    )
+    .unwrap();
+    let (ok, result) = cli(&["check", file.to_str().unwrap(), "--json"]);
+    assert!(!ok);
+    let d = &result["diagnostics"][0];
+    assert_eq!(d["path"], json!(consumer));
+    assert_eq!(d["line"], 3, "{d}");
+    assert_eq!(d["column"], prefix.chars().count() + 1);
+    assert_eq!(d["end_line"], 5);
+    assert_eq!(d["end_column"], 4);
+    assert!(!d["details"].as_str().unwrap().contains("ink_m"));
+    let prefix = "fn answer()->u32{let title=\"🚀界\";let other=false;return ";
+    fs::write(&consumer, format!("{header}{prefix}false;}}")).unwrap();
+    let (ok, result) = cli(&["check", file.to_str().unwrap(), "--json"]);
+    assert!(!ok);
+    let d = &result["diagnostics"][0];
+    assert_eq!(d["column"], prefix.chars().count() + 1, "{d}");
+    assert_eq!(d["end_column"], prefix.chars().count() + 6);
+    let prefix = "change report()->u32 emits(updated){emit updated(";
+    fs::write(
+        &consumer,
+        format!(
+            "{header}fn answer()->u32{{return 1;}}\nevent updated:u32;\n{prefix}false);return 1;}}"
+        ),
+    )
+    .unwrap();
+    let (ok, result) = cli(&["check", file.to_str().unwrap(), "--json"]);
+    assert!(!ok);
+    let d = &result["diagnostics"][0];
+    assert_eq!(d["path"], json!(consumer));
+    assert_eq!(d["line"], 5, "{d}");
+    assert_eq!(d["column"], prefix.chars().count() + 1);
+    assert_eq!(d["end_column"], prefix.chars().count() + 6);
+}
+
+#[test]
+fn lsp_selects_the_failing_occurrence_in_the_unsaved_utf16_buffer() {
+    let folder = dir("lsp-utf16-spans");
+    let as_uri = |p: &Path| format!("file://{}", p.to_string_lossy().replace(' ', "%20"));
+    let file = folder.join("main.ink");
+    fs::write(&file, "module Saved; fn f()->u32{return 5;}").unwrap();
+    let prefix = "fn f()->u32{let title=\"🎨\";let valid=false;return ";
+    let text = format!("module Live;\n{prefix}false;}}");
+    let uri = as_uri(&file);
+    let replies = protocol(vec![
+        json!({"id":1,"method":"initialize","params":{"rootUri":as_uri(&folder)}}),
+        json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"version":11,"text":text,"languageId":"ink"}}}),
+        json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":12},"contentChanges":[{"text":format!("module Live;\n{prefix}42;}}")}]}}),
+        json!({"id":2,"method":"shutdown","params":null}),
+        json!({"method":"exit"}),
+    ]);
+    let diagnostics = |v| {
+        replies
+            .iter()
+            .find(|r| r["params"]["version"] == json!(v) && r["params"]["uri"] == uri)
+            .unwrap()["params"]["diagnostics"]
+            .clone()
+    };
+    let start = prefix.encode_utf16().count();
+    assert_eq!(
+        diagnostics(11)[0]["range"],
+        json!({"start":{"line":1,"character":start},"end":{"line":1,"character":start+5}})
+    );
+    assert_eq!(diagnostics(12), json!([]));
+}
+
 #[test]
 fn lsp_diagnostics_edits_alias_completion_hover_and_locations() {
     let folder = dir("lsp with spaces");

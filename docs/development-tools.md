@@ -40,8 +40,9 @@ ink dev examples/generation.ink
 * `check SOURCE --json` returns a versioned result on stdout, including the core
   identity and source hashes on success. Failures return a nonzero exit status
   and a diagnostic with code, message, details, path and, where known, one-based
-  line and Unicode scalar column. A missing location is null. Some semantic
-  errors resolve to the declaration rather than a narrower expression.
+  `line` and Unicode scalar `column`. `end_line` and `end_column` give the
+  one-based exclusive end when a complete expression is available. A missing
+  location is null. The accompanying text retains the declaration for context.
 * `test [PATH]` finds `*.test.ink` and `*_test.ink` files in sorted order. It
   skips directory symlinks, hidden directories, build output, vendor and
   node_modules. A named file is checked directly. Each root declaration named
@@ -52,6 +53,51 @@ ink dev examples/generation.ink
 * `targets` calls the literal Rust, JavaScript, Wasm and GPU lowerings. Its
   report includes emitted source sizes and the GPU manifest's capabilities
   and fallback reasons. Native linking and device execution are separate tests.
+
+## Recovering an expression from an error
+
+For example, consider a module that exports this function on line 3.
+
+~~~ink
+fn answer()->u32{return false;}
+~~~
+
+Checking a client that imports it reports the **original module path**,
+line 3, columns 25 through 29, with exclusive end column 30. This selects
+the five characters of `false`. A language server client receives zero-based
+UTF-16 coordinates for the current buffer. With non-BMP characters before
+the error, the UTF-16 column can differ from the CLI's scalar column.
+
+After a semantic failure, the compiler repeats the ordinary check and
+requires the same error. It follows the failing expression through the
+enclosing function, query, change or keep, then looks for corresponding
+source spans in the original file. Imported qualifiers are mapped back
+through the expansion table. Identical expressions are disambiguated by
+their occurrence in the declaration. Parentheses do not introduce extra
+occurrences. An unavailable or ambiguous match falls back to a broader
+location. Errors during elaboration, generated expressions and structural
+limits can still have only a declaration or file location.
+
+The probe neither repairs terms nor changes their type. The serialized
+program, optimization inputs and save format contain no diagnostic addresses.
+For a restricted package, recovery consumes the same compilation budget as
+the failing check. Tight limits can end compilation before location recovery.
+
+Run the editor round-trip benchmark to check both latency and exact selection.
+It alternates an invalid final expression with a repair. The same literal
+appears twice and a non-BMP character precedes it on the same line.
+
+~~~sh
+python3 tools/bench_editor_protocol.py target/release/ink --edits --declarations 512 --rounds 21
+~~~
+
+Six alternating release runs per build on an Apple M4 Pro (optimization level
+2, no LTO) compared the medians of 21 invalid edits and their repairs per run
+against `e95b378d`. The exact second literal was selected on 126/126 errors,
+up from 0/126. The cost of recovering the range was visible on invalid edits,
+which went from 1.98 to 2.58 ms. Repairs took 2.31 and 2.34 ms respectively.
+Both builds returned the same 113 program identities and eight primary
+errors for the 121 top-level `examples/*.ink` files in that checkout.
 
 ## Language server
 

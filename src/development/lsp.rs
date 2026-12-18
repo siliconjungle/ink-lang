@@ -308,23 +308,35 @@ impl Server {
                             && p.extension().is_some_and(|e| e == "ink")
                     })
                     .unwrap_or_else(|| file.clone());
-                let line = d["line"].as_u64().unwrap_or(1).saturating_sub(1);
-                let column = d["column"].as_u64().unwrap_or(1).saturating_sub(1);
-                let character = self
+                let source = self
                     .sources
                     .read(&path, ModuleLimits::DEVELOPMENT.file_bytes)
-                    .ok()
-                    .and_then(|text| {
-                        text.lines().nth(line as usize).map(|s| {
-                            s.chars()
-                                .take(column as usize)
-                                .map(char::len_utf16)
-                                .sum::<usize>()
+                    .ok();
+                let point = |line: u64, column: u64| {
+                    let line = line.saturating_sub(1);
+                    let column = column.saturating_sub(1);
+                    let character = source
+                        .as_ref()
+                        .and_then(|text| {
+                            text.lines().nth(line as usize).map(|s| {
+                                s.chars()
+                                    .take(column as usize)
+                                    .map(char::len_utf16)
+                                    .sum::<usize>()
+                            })
                         })
-                    })
-                    .unwrap_or(0);
-                let pos = json!({"line":line,"character":character});
-                let report = json!({"severity":1,"source":"ink","code":d["code"],"message":d["message"],"range":{"start":pos,"end":pos}});
+                        .unwrap_or(0);
+                    json!({"line":line,"character":character})
+                };
+                let start = point(
+                    d["line"].as_u64().unwrap_or(1),
+                    d["column"].as_u64().unwrap_or(1),
+                );
+                let end = match (d["end_line"].as_u64(), d["end_column"].as_u64()) {
+                    (Some(line), Some(column)) => point(line, column),
+                    _ => start.clone(),
+                };
+                let report = json!({"severity":1,"source":"ink","code":d["code"],"message":d["message"],"range":{"start":start,"end":end}});
                 let entry = reports.entry(path).or_default();
                 if !entry.contains(&report) {
                     entry.push(report);

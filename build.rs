@@ -33,6 +33,7 @@ fn main() {
         "build.rs",
         "core/src",
         "src/modules.rs",
+        "src/modules",
         "src/packages",
         "src/sandbox/protocol.rs",
         "sandbox/guest/src",

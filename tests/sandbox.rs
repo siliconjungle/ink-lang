@@ -23,6 +23,32 @@ fn policy() -> Policy {
 }
 
 #[test]
+fn restricted_checking_recovers_the_original_failing_span_under_metering() {
+    let mut unit = packages::open(Path::new("examples/packages/counter"), None)
+        .unwrap()
+        .root;
+    unit.sources.insert(
+        "lib.ink".into(),
+        "module Counter;\nfn clamp(n:u32)->u32{return false;}".into(),
+    );
+    unit.manifest.exports = vec!["clamp".to_owned()];
+    unit.manifest.schemas.clear();
+    let archive = packages::Archive::new(unit, Default::default()).unwrap();
+    let bytes = serde_json::to_vec(&archive).unwrap();
+    let err = sandbox::inspect(&bytes, &Limits::default()).unwrap_err();
+    assert!(
+        err.contains("sample.counter/lib.ink:2:29-2:34: expected U32, got Bool"),
+        "{err}"
+    );
+    let tight = Limits {
+        compile_fuel: 200,
+        ..Limits::default()
+    };
+    assert!(sandbox::inspect(&bytes, &tight)
+        .unwrap_err()
+        .contains("fuel"));
+}
+#[test]
 fn checked_effects_and_atomic_recovery() {
     let bytes = archive();
     let mut policy = policy();
