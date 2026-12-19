@@ -97,6 +97,56 @@ impl Fixture {
     }
 }
 #[test]
+fn preview_is_read_only_and_publication_requires_the_reviewed_head() {
+    let f = Fixture::new();
+    let key = f.authority.public_key();
+    let head = || f.source.catalog().unwrap().unwrap();
+    let empty = || {
+        assert!(f
+            .source
+            .archive(&f.proof.release.sha256, f.bytes.len())
+            .unwrap()
+            .is_none());
+    };
+    let review = |key: &str, bytes: &[u8]| {
+        SignedCatalog::from_bytes(&head())
+            .unwrap()
+            .review_publication(key, START, TTL, &f.proof, bytes)
+    };
+    assert!(review(&key, &f.bytes).is_err());
+    f.source
+        .update(&f.authority, START, None, grant(NAME, &f.author), None)
+        .unwrap();
+    let before = head();
+    assert!(review(&f.author.public_key(), &f.bytes).is_err());
+    assert!(review(&key, &f.bytes[1..]).is_err());
+    review(&key, &f.bytes).unwrap();
+    assert_eq!(head(), before);
+    empty();
+    let publish = |head: &[u8]| {
+        f.source.update_if(
+            &f.authority,
+            START,
+            None,
+            Change::Publish(f.proof.clone()),
+            Some(&f.bytes),
+            Some(&format!("{:x}", Sha256::digest(head))),
+        )
+    };
+    f.source
+        .update(&f.authority, START, None, Change::Renew, None)
+        .unwrap();
+    let after = head();
+    assert!(publish(&before)
+        .unwrap_err()
+        .contains("changed since review"));
+    assert_eq!(head(), after);
+    empty();
+    publish(&after).unwrap();
+    assert!(review(&key, &f.bytes).is_err());
+}
+
+#[test]
 fn immutable_content_and_local_key_boundaries() {
     let f = Fixture::new();
     assert!(KeyFile::generate(&f.temp.0.join("operator")).is_err());

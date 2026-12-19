@@ -260,12 +260,16 @@ impl Catalog {
                 .fold(Ok(()), |first, next| first.and(next))
         })
     }
-    pub(super) fn signed(self, signer: &dyn Signer) -> LangResult<SignedCatalog> {
+    fn checked_message(&self) -> LangResult<Vec<u8>> {
         self.validate(1)?;
         let bytes = self.signing_bytes()?;
         if bytes.len() + 256 > MAX_CATALOG {
             return Err("catalog byte limit".into());
         }
+        Ok(bytes)
+    }
+    pub(super) fn signed(self, signer: &dyn Signer) -> LangResult<SignedCatalog> {
+        let bytes = self.checked_message()?;
         let signature = signer.sign(&bytes)?;
         check_signature(&self.authority, &bytes, &signature)?;
         Ok(SignedCatalog {
@@ -325,7 +329,37 @@ impl SignedCatalog {
         lifetime: u64,
         change: Change,
     ) -> LangResult<Self> {
-        let trust = Trust::new(self.catalog.registry.clone(), authority.public_key());
+        self.proposed(authority.public_key(), now, lifetime, change)?
+            .signed(authority)
+    }
+    /// Review a submission using a pinned public authority. Does not require
+    /// a signing device, create a new signed head, or grant client admission.
+    pub fn review_publication(
+        &self,
+        authority: &str,
+        now: u64,
+        lifetime: u64,
+        proof: &Attestation,
+        archive: &[u8],
+    ) -> LangResult<()> {
+        proof.check_bytes(archive)?;
+        self.proposed(
+            authority.to_owned(),
+            now,
+            lifetime,
+            Change::Publish(proof.clone()),
+        )?
+        .checked_message()?;
+        Ok(())
+    }
+    fn proposed(
+        &self,
+        authority: String,
+        now: u64,
+        lifetime: u64,
+        change: Change,
+    ) -> LangResult<Catalog> {
+        let trust = Trust::new(self.catalog.registry.clone(), authority);
         self.authenticate(&trust)?;
         let mut next = self.catalog.clone();
         if now < next.issued {
@@ -365,7 +399,7 @@ impl SignedCatalog {
             Change::RevokeArchive(hash) => next.revoked_archives.push(hash),
             Change::Renew => {}
         }
-        next.signed(authority)
+        Ok(next)
     }
     pub(crate) fn progresses(&self, prior: &SignedCatalog) -> LangResult<()> {
         let a = &prior.catalog;

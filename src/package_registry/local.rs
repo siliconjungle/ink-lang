@@ -235,7 +235,23 @@ impl Directory {
         change: Change,
         archive: Option<&[u8]>,
     ) -> LangResult<SignedCatalog> {
+        self.update_if(operator, now, ttl, change, archive, None)
+    }
+    /// Bind an operator decision to the exact bytes reviewed. put_catalog
+    /// also checks the previous head atomically when committing the update.
+    pub fn update_if(
+        &self,
+        operator: &dyn Signer,
+        now: u64,
+        ttl: Option<u64>,
+        change: Change,
+        archive: Option<&[u8]>,
+        expected_head: Option<&str>,
+    ) -> LangResult<SignedCatalog> {
         let head = self.catalog()?.ok_or("missing signed catalog")?;
+        if expected_head.is_some_and(|pin| fingerprint(&head) != pin) {
+            return Err("catalog changed since review".into());
+        }
         let prior = SignedCatalog::from_bytes(&head)?;
         let lifetime = ttl.unwrap_or(prior.catalog.expires.saturating_sub(prior.catalog.issued));
         let object = match (&change, archive) {

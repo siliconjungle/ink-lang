@@ -38,7 +38,12 @@ ink registry sign "$work/counter.inkpkg" --key "$work/author.key" -o "$work/rele
 
 # Operator, after independently checking the author's public key
 ink registry grant "$work/origin" sample.counter "$author" --root "$work/operator.key"
-ink registry publish "$work/origin" "$work/counter.inkpkg" --signature "$work/release.json" --root "$work/operator.key"
+authority=$(ink registry public "$work/operator.key")
+ink registry review "$work/origin" "$work/counter.inkpkg" --signature "$work/release.json" --authority "$authority" > "$work/review.json"
+cat "$work/review.json"
+# Check registry, publisher and package against your out-of-band records first.
+head_sha=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["head_sha256"])' < "$work/review.json")
+ink registry publish "$work/origin" "$work/counter.inkpkg" --signature "$work/release.json" --root "$work/operator.key" --if-head "$head_sha"
 ink registry mirror "$work/mirror" --source "$work/origin" --trust "$work/trust.json" --cache "$work/operator-cache"
 
 # Recipient with a separately provisioned trust.json
@@ -52,6 +57,15 @@ ink sandbox run "$work/download.inkpkg" examples/packages/counter/host-policy.js
 # Explicit, time-limited offline use
 ink registry verify "$work/download.inkpkg" --trust "$work/trust.json" --cache "$work/cache" --offline
 ```
+
+An offline reviewer can use a pinned authority public key with `review` and
+no private key. This checks the archive, signature, grant, dependencies,
+revocations, version and proposed catalog limits without signing, storing an
+object or advancing a checkpoint. The result describes a candidate. It grants
+no execution or installation rights. Keep the exact reviewed archive and
+attestation, compare them with the approved release, and pass the returned
+`head_sha256` to `publish --if-head`. This binds the update to that catalog
+revision. Publication rechecks the proposal and rejects a concurrent change.
 
 Choose `--source` per invocation. For an existing static endpoint pass its
 base HTTPS URL. For development, a numeric loopback HTTP URL without credentials

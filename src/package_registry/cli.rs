@@ -13,7 +13,8 @@ ink registry grant DIR PACKAGE PUBLIC_KEY --root KEY [--ttl SECONDS]
 ink registry pack-data HOST.inki POLICY.json VERSION ITEMS.json -o PACK
 ink registry load-data HOST.inki POLICY.json PACK ACCESS [--sha256 DIGEST] [-o DOCUMENT]
 ink registry sign ARCHIVE --key KEY -o ATTESTATION
-ink registry publish DIR ARCHIVE --signature ATTESTATION --root KEY [--ttl SECONDS]
+ink registry review DIR ARCHIVE --signature ATTESTATION --authority PUBLIC_KEY [--ttl SECONDS]
+ink registry publish DIR ARCHIVE --signature ATTESTATION --root KEY [--ttl SECONDS] [--if-head SHA256]
 ink registry revoke DIR publisher PUBLIC_KEY --root KEY [--ttl SECONDS]
 ink registry revoke DIR archive SHA256 --root KEY [--ttl SECONDS]
 ink registry renew DIR --root KEY [--ttl SECONDS]
@@ -203,7 +204,7 @@ fn operator(op: &str, args: &[String]) -> LangResult<()> {
             let [file, tail @ ..] = rest else {
                 return Err(HELP.into());
             };
-            let f = flags(tail, &["--root", "--ttl", "--signature"])?;
+            let f = flags(tail, &["--root", "--ttl", "--signature", "--if-head"])?;
             let proof =
                 Attestation::from_bytes(&local::read(path(&f, "--signature")?, MAX_ATTESTATION)?)?;
             let bytes = local::read(Path::new(file), MAX_ARCHIVE)?;
@@ -224,12 +225,13 @@ fn operator(op: &str, args: &[String]) -> LangResult<()> {
         _ => return Err(HELP.into()),
     };
     let signer = KeyFile::open(path(&options, "--root")?)?;
-    let head = Directory::open(root)?.update(
+    let head = Directory::open(root)?.update_if(
         &signer,
         now()?,
         lifetime(&options)?,
         change,
         archive.as_deref(),
+        options.get("--if-head").copied(),
     )?;
     let c = &head.catalog;
     show(
@@ -326,6 +328,24 @@ pub fn command(args: &[String]) -> LangResult<()> {
                 false,
             )?;
             show(proof)
+        }
+        ("review", [dir, file, tail @ ..]) => {
+            let f = flags(tail, &["--signature", "--authority", "--ttl"])?;
+            let authority = f.get("--authority").ok_or(HELP)?;
+            let proof =
+                Attestation::from_bytes(&local::read(path(&f, "--signature")?, MAX_ATTESTATION)?)?;
+            let archive = local::read(Path::new(file), MAX_ARCHIVE)?;
+            let head = Directory::open(Path::new(dir))?
+                .catalog()?
+                .ok_or("missing signed catalog")?;
+            let prior = SignedCatalog::from_bytes(&head)?;
+            let c = &prior.catalog;
+            let ttl = lifetime(&f)?.unwrap_or(c.expires.saturating_sub(c.issued));
+            prior.review_publication(authority, now()?, ttl, &proof, &archive)?;
+            show(serde_json::json!({
+                "registry":c.registry,"authority":c.authority,"sequence":c.sequence,
+                "head_sha256":fingerprint(&head),"release":proof.release,"ttl":ttl
+            }))
         }
         ("pack-data", [api, policy, version, items, tail @ ..]) => {
             let f = flags(tail, &["-o"])?;
