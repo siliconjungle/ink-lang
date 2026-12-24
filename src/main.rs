@@ -2221,9 +2221,10 @@ ink train SOURCE --objective NAME --data DATA.json [--method coordinate|relaxed]
                     &serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?,
                 )?;
                 if let Some(maps)=&maps { maps.javascript(Path::new(&out))?; }
+                verified_language::build_cache::record_applied_rules(used.len());
                 println!(
-                    "wrote JavaScript module {out}; {} checked rule applications",
-                    used.len()
+                    "{}",
+                    verified_language::build_cache::javascript_notice(&out, used.len())
                 );
                 return Ok(());
             }
@@ -2290,6 +2291,12 @@ fn main() -> ExitCode {
         eprintln!("error: invalid or exhausted worker heap at startup");
         return ExitCode::FAILURE;
     }
+    // Off unless INK_BUILD_CACHE names a directory; see build_cache.
+    let cached=verified_language::build_cache::Request::open(&args);
+    if let Some(stdout)=cached.as_ref().and_then(|request|request.restore()) {
+        print!("{stdout}");
+        return ExitCode::SUCCESS;
+    }
     if args.first().is_some_and(|s|s=="check")&&args.iter().any(|s|s=="--json"){
         let files:Vec<_>=args[1..].iter().filter(|s|*s!="--json").collect();
         let path=files.first().map(Path::new);
@@ -2297,7 +2304,12 @@ fn main() -> ExitCode {
             verified_language::development::check(root)
         }else{Err("expected ink check SOURCE --json".into())};
         return match result {
-            Ok(v)=>{println!("{v}");ExitCode::SUCCESS}
+            Ok(v)=>{
+                let line=format!("{v}\n");
+                print!("{line}");
+                if let Some(request)=&cached {request.store(Some(&line));}
+                ExitCode::SUCCESS
+            }
             Err(e)=>{
                 let diagnostic=verified_language::development::diagnostic(&e,path);
                 println!("{}",serde_json::json!({"format":1,"ok":false,"diagnostics":[diagnostic]}));
@@ -2306,7 +2318,10 @@ fn main() -> ExitCode {
         }
     }
     match run() {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => {
+            if let Some(request)=&cached {request.store(None);}
+            ExitCode::SUCCESS
+        }
         Err(e) => {
             eprintln!("error: {e}");
             ExitCode::FAILURE

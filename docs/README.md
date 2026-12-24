@@ -9,6 +9,7 @@
 - [Signed package catalogs, mirrors and revocation](package-registry.md).
 - [Trusted applications](applications.md), [device validation and deployment](application-targets.md).
 - [Development tools, language server and source maps](development-tools.md).
+- [Reuse unchanged build and check results between commands](build-cache.md).
 - [Deterministic generation, constraint search and incremental updates](generation.md).
 - [Untrusted packages](sandbox.md) and [portable application records](portable-data.md).
 - [Metered Ink workers for browsers and Node](web-sandbox.md).

@@ -1380,3 +1380,220 @@ fn stateful_debug_is_a_private_preview_with_real_cell_sites_and_no_duplicate_eve
     assert!(live.trace().is_err());
     assert_eq!(live.call("add", json!([1])).unwrap()["result"]["value"], 5);
 }
+
+// One build-cache command: status, standard output and the cache decisions
+// reported on standard error.
+fn cached(cwd: &Path, args: &[&str], settings: &[(&str, &str)]) -> (bool, String, Vec<String>) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ink"));
+    command
+        .current_dir(cwd)
+        .args(args)
+        .env_remove("INK_BUILD_CACHE")
+        .env("INK_BUILD_CACHE_LOG", "1");
+    for (name, value) in settings {
+        command.env(name, value);
+    }
+    let result = command.output().unwrap();
+    let decisions = String::from_utf8(result.stderr)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.strip_prefix("ink build cache: "))
+        .map(|line| line.split(' ').next().unwrap().to_owned())
+        .collect();
+    (
+        result.status.success(),
+        String::from_utf8(result.stdout).unwrap(),
+        decisions,
+    )
+}
+
+#[test]
+fn build_cache_repeats_a_fresh_build_only_while_every_input_is_unchanged() {
+    let root = dir("build-cache");
+    let on = [("INK_BUILD_CACHE", "cache")];
+    fs::write(
+        root.join("lib.ink"),
+        "module Lib;\nfn scale(x:u32)->u32{return x*3;}",
+    )
+    .unwrap();
+    fs::write(
+        root.join("main.ink"),
+        r#"module Main; import "lib.ink" as l; fn run(x:u32)->u32{return l.scale(x)+1;}"#,
+    )
+    .unwrap();
+    let build = |out: &str| ["build", "main.ink", "--target", "javascript", "-o", out].map(String::from);
+    let run = |out: &str, settings: &[(&str, &str)]| {
+        let words = build(out);
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        cached(&root, &words, settings)
+    };
+    let outputs = |out: &str| {
+        (
+            fs::read(root.join(out)).unwrap(),
+            fs::read(root.join(format!("{out}.plan.json"))).unwrap(),
+        )
+    };
+
+    // Without the setting nothing is consulted or written.
+    let (ok, plain_stdout, decisions) = run("plain.mjs", &[]);
+    assert!(ok && decisions.is_empty());
+    assert!(!root.join("cache").exists());
+    let plain = outputs("plain.mjs");
+
+    // The first cached build runs the compiler; the second does not. Both
+    // match the uncached files and repeat its message with their own path.
+    let (ok, first_stdout, decisions) = run("a.mjs", &on);
+    assert!(ok);
+    assert_eq!(decisions, ["miss", "stored"]);
+    assert_eq!(outputs("a.mjs"), plain);
+    assert_eq!(first_stdout, plain_stdout.replace("plain.mjs", "a.mjs"));
+    let (ok, second_stdout, decisions) = run("deep/b.mjs", &on);
+    assert!(ok);
+    assert_eq!(decisions, ["hit"]);
+    assert_eq!(outputs("deep/b.mjs"), plain);
+    assert_eq!(second_stdout, plain_stdout.replace("plain.mjs", "deep/b.mjs"));
+
+    // A changed import, a changed setting and a different source spelling
+    // are each a different request.
+    fs::write(
+        root.join("lib.ink"),
+        "module Lib;\nfn scale(x:u32)->u32{return x*5;}",
+    )
+    .unwrap();
+    let (ok, _, decisions) = run("c.mjs", &on);
+    assert!(ok);
+    assert_eq!(decisions, ["miss", "stored"]);
+    let edited = outputs("c.mjs");
+    assert_ne!(edited.0, plain.0);
+    let (ok, _, _) = run("fresh.mjs", &[]);
+    assert!(ok);
+    assert_eq!(outputs("fresh.mjs"), edited);
+    let (_, _, decisions) = run("d.mjs", &[on[0], ("INK_UNRELATED_SETTING", "1")]);
+    assert_eq!(decisions, ["miss", "stored"]);
+    let (_, _, decisions) = cached(
+        &root,
+        &["build", "./main.ink", "--target", "javascript", "-o", "e.mjs"],
+        &on,
+    );
+    assert_eq!(decisions, ["miss", "stored"]);
+    assert_eq!(outputs("e.mjs").0, edited.0);
+
+    // Restoring the earlier source finds the earlier entry again.
+    fs::write(
+        root.join("lib.ink"),
+        "module Lib;\nfn scale(x:u32)->u32{return x*3;}",
+    )
+    .unwrap();
+    let (_, _, decisions) = run("f.mjs", &on);
+    assert_eq!(decisions, ["hit"]);
+    assert_eq!(outputs("f.mjs"), plain);
+
+    // Other options and targets never touch the cache.
+    let (ok, _, decisions) = cached(
+        &root,
+        &["build", "main.ink", "--target", "javascript", "-o", "g.mjs", "--source-map"],
+        &on,
+    );
+    assert!(ok && decisions.is_empty());
+
+    // A failing source reports its own error and leaves nothing behind.
+    fs::write(root.join("bad.ink"), "module Bad;\nfn f()->u32{return false;}").unwrap();
+    let (ok, _, decisions) = cached(
+        &root,
+        &["build", "bad.ink", "--target", "javascript", "-o", "bad.mjs"],
+        &on,
+    );
+    assert!(!ok);
+    assert_eq!(decisions, ["miss"]);
+    let (ok, _, decisions) = cached(
+        &root,
+        &["build", "bad.ink", "--target", "javascript", "-o", "bad.mjs"],
+        &on,
+    );
+    assert!(!ok);
+    assert_eq!(decisions, ["miss"]);
+}
+
+#[test]
+fn build_cache_rebuilds_over_a_damaged_entry_and_caches_checks() {
+    let root = dir("build-cache-damage");
+    let on = [("INK_BUILD_CACHE", "cache")];
+    fs::write(
+        root.join("main.ink"),
+        "module Main;\nfn run(x:u32)->u32{return x+1;}",
+    )
+    .unwrap();
+    let build = ["build", "main.ink", "--target", "javascript", "-o", "a.mjs"];
+    let (ok, _, decisions) = cached(&root, &build, &on);
+    assert!(ok);
+    assert_eq!(decisions, ["miss", "stored"]);
+    let expected = fs::read(root.join("a.mjs")).unwrap();
+
+    // Find the stored JavaScript and damage it in three different ways.
+    let stored = || {
+        let mut found = vec![];
+        let mut pending = vec![root.join("cache")];
+        while let Some(path) = pending.pop() {
+            for entry in fs::read_dir(path).unwrap() {
+                let entry = entry.unwrap().path();
+                if entry.is_dir() {
+                    pending.push(entry);
+                } else if entry.file_name().unwrap() == "0" {
+                    found.push(entry);
+                }
+            }
+        }
+        assert_eq!(found.len(), 1, "{found:?}");
+        found.pop().unwrap()
+    };
+    for damage in 0..3 {
+        let blob = stored();
+        let mut bytes = fs::read(&blob).unwrap();
+        match damage {
+            0 => bytes.truncate(bytes.len() / 2),
+            1 => {
+                let middle = bytes.len() / 2;
+                bytes[middle] ^= 0x55;
+            }
+            _ => fs::write(
+                blob.with_file_name("manifest.json"),
+                br#"{"format":"ink-build-cache-v2"}"#,
+            )
+            .unwrap(),
+        }
+        fs::write(&blob, bytes).unwrap();
+        fs::remove_file(root.join("a.mjs")).unwrap();
+        let (ok, _, decisions) = cached(&root, &build, &on);
+        assert!(ok, "damage {damage}");
+        assert_eq!(decisions, ["damaged", "stored"], "damage {damage}");
+        assert_eq!(fs::read(root.join("a.mjs")).unwrap(), expected);
+        let (_, _, decisions) = cached(&root, &build, &on);
+        assert_eq!(decisions, ["hit"], "damage {damage}");
+    }
+
+    // A check repeats its exact line, and an edit is a different request.
+    let check = ["check", "main.ink", "--json"];
+    let (ok, plain, decisions) = cached(&root, &check, &[]);
+    assert!(ok && decisions.is_empty());
+    let (ok, first, decisions) = cached(&root, &check, &on);
+    assert!(ok);
+    assert_eq!(decisions, ["miss", "stored"]);
+    let (ok, second, decisions) = cached(&root, &check, &on);
+    assert!(ok);
+    assert_eq!(decisions, ["hit"]);
+    assert_eq!((first, second), (plain.clone(), plain.clone()));
+    fs::write(
+        root.join("main.ink"),
+        "module Main;\nfn run(x:u32)->u32{return x+2;}",
+    )
+    .unwrap();
+    let (ok, edited, decisions) = cached(&root, &check, &on);
+    assert!(ok);
+    assert_eq!(decisions, ["miss", "stored"]);
+    assert_ne!(edited, plain);
+    fs::write(root.join("main.ink"), "module Main;\nfn run(x:u32)->u32{return false;}").unwrap();
+    let (ok, failed, decisions) = cached(&root, &check, &on);
+    assert!(!ok);
+    assert_eq!(decisions, ["miss"]);
+    assert!(failed.contains(r#""ok":false"#));
+}

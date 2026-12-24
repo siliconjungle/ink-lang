@@ -39,6 +39,19 @@ measured and rejected. This is one two-core Linux host with a preloaded
 allocation shim that favours the new path by about three points; macOS, Windows
 and the bundled sandbox guest were not measured there.
 
+## Build results across commands, 24 December 2026
+
+[The opt-in build cache](reports/build-cache-2026-12-24/README.md) stores whole
+`check --json` and JavaScript `build` results under the exact compiler and
+source bytes that produced them. On a private application's 657 separately
+built programs, an unchanged rebuild takes 6.3 seconds against 117.1, and a
+rebuild after editing one imported module 7.5 seconds; its 119-module main
+program restores in 0.14 seconds against 8.0. Every output equals an uncached
+build. Filling the cache costs 3.5 to 6%, one generation occupies 248 MB, and
+an edit to a module that nearly every program imports is no faster. This is
+whole-program reuse on one project and one host; it does not make checking or
+lowering incremental inside a program.
+
 ## Frontier state and JSON boundaries
 
 [The matched state/JSON comparison](reports/frontier-json-2026-10-13/README.md)

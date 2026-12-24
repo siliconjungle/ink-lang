@@ -1303,6 +1303,31 @@ pub fn load_for_termination(path: impl AsRef<Path>) -> LangResult<Loaded> {
         &mut check::check_termination_source,
     )
 }
+/// One file a source load reads. Standard modules are named `std:...`.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct SourceInput {
+    pub path: PathBuf,
+    pub sha256: String,
+}
+/// The files `load` reads for one `.ink` source, in visit order, found by the
+/// loader's own import walk and header lexer. Nothing is linked or checked,
+/// so the list witnesses no type and admits no program.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn source_inputs(path: impl AsRef<Path>) -> LangResult<Vec<SourceInput>> {
+    let mut loader = new_loader(&FileSources, ModuleLimits::default(), None);
+    loader.visit(path.as_ref())?;
+    Ok(loader
+        .nodes
+        .iter()
+        .map(|node| SourceInput {
+            path: node.path.clone(),
+            sha256: format!(
+                "{:x}",
+                Sha256::digest(node.original.as_ref().unwrap_or(&node.text).as_bytes())
+            ),
+        })
+        .collect())
+}
 pub fn load_with_limits(path: impl AsRef<Path>, limits: ModuleLimits) -> LangResult<Loaded> {
     load_from(path, &FileSources, limits)
 }
