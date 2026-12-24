@@ -55,9 +55,14 @@ the frame.
 
 The current binding model uses group zero and supports uniform buffers,
 read-only storage buffers, and 2D float textures addressed with
-`textureLoad`. These frames use procedural vertices and color attachments.
-Depth/stencil attachments, vertex buffers, samplers, and compute scheduling
-remain outside this interface.
+`textureLoad`. Each pass declares up to sixteen bindings. Slot numbers
+are logical IDs between 0 and 999, and may be sparse. The capacity of a
+pass depends on the resources it uses, even when other passes in the
+shader module use hundreds of distinct IDs.
+
+These frames use procedural vertices and color attachments. Use
+`std:depth` for a shared depth attachment. Stencil attachments, vertex
+buffers, samplers, and compute scheduling remain outside this interface.
 
 
 ## Numerical domains and open planning work

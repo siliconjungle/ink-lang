@@ -521,3 +521,69 @@ fn rust_borrow_requests_are_explicit_and_bound_to_a_checked_carrier() {
         String::from_utf8_lossy(&run.stderr)
     );
 }
+
+// Shader modules share one logical namespace, even for unrelated passes.
+// Preserve public slots in frame/WebGL metadata and expose the actual Metal
+// layout for each entry, including its low slots and reserved sizes buffer.
+#[test]
+fn sparse_shader_bindings_have_portable_per_entry_layouts() {
+    let tmp = Temp::new("sparse");
+    let file = tmp.0.join("wide.ink");
+    let src = r#"
+        module Wide;
+        import "std:render" as r;
+        fn binding(i:u32, name:String)->r.Binding {
+            return r.Binding {slot:i,source:name,resource:r.Resource.ReadOnlyStorage,vertex:false,fragment:true};
+        }
+        fn frame()->r.Frame {
+            return r.Frame {textures:[], passes:[r.Pass {
+                vertex:"point",fragment:"color",topology:r.Topology.Triangles,blend:false,
+                attachments:[r.clear("surface",255)],
+                bindings:[binding(999,"far"),binding(0,"near"),binding(32,"other"),binding(30,"reserved")],
+                draw:r.direct(3,1),
+            }]};
+        }
+        graphics {
+            @group(0) @binding(999) storage alphaData:Array<u32>;
+            @group(0) @binding(32) storage blueData:Array<u32>;
+            @group(0) @binding(30) storage redData:Array<u32>;
+            @group(0) @binding(0) storage greenData:Array<u32>;
+            @vertex @builtin(position)
+            fn point()->Vec4<f32> {return Vec4<f32>(0.0,0.0,0.0,1.0);}
+            @fragment @location(0)
+            fn color()->Vec4<f32> {
+                return Vec4<f32>(f32(redData[0u]),f32(greenData[0u]),f32(blueData[0u]),f32(alphaData[0u]));
+            }
+        }
+    "#;
+    fs::write(&file, src).unwrap();
+    let source = file.to_str().unwrap();
+    let out = tmp.0.join("render");
+    success(&["build-render", source, "frame"], &out);
+    let frame = json(out.join("frame.json"));
+    assert_eq!(frame["passes"][0]["bindings"][3]["slot"], 999);
+    for target in ["wgsl", "webgl2", "msl", "hlsl", "spirv"] {
+        let out = tmp.0.join(target);
+        success(&["emit-shader", source, "--target", target], &out);
+        if target == "msl" {
+            let info = json(out.join("shader.json"));
+            let layout = &info["metal_bindings"];
+            assert_eq!(layout["point"], serde_json::json!([]));
+            for (i, id) in [0, 30, 32, 999].into_iter().enumerate() {
+                let row = &layout["color"][i];
+                assert_eq!(row["binding"], id);
+                assert_eq!(row["kind"], "buffer");
+                assert_eq!(row["index"], i);
+            }
+            let shader = fs::read_to_string(out.join("shader.metal")).unwrap();
+            assert!(shader.contains("[[buffer(3)]]"));
+            assert!(!shader.contains("[[buffer(999)]]"));
+        } else if target == "webgl2" {
+            let doc = json(out.join("shader-webgl2.json"));
+            let rows = doc["stages"]["color"]["resources"].as_array().unwrap();
+            assert!(rows.iter().any(|row| row["slot"] == 999));
+        }
+    }
+    fs::write(&file, src.replace("999", "1000")).unwrap();
+    reject(&["build-render", source, "frame"], &tmp.0.join("too-wide"), "invalid render binding 1000");
+}

@@ -363,38 +363,67 @@ impl Program {
                     fake_missing_bindings: false,
                     ..Default::default()
                 };
+                let mut layouts = BTreeMap::new();
                 for (index, entry) in self.module.entry_points.iter().enumerate() {
                     let mut resources = EntryPointResources {
                         sizes_buffer: Some(30),
                         ..Default::default()
                     };
+                    // Bindings are logical IDs shared by the entire Ink module.
+                    // Metal has separate, per-entry resource tables. Preserve
+                    // existing low indices and fill their holes in ID order.
+                    // Naga reserves buffer 30 for runtime array sizes.
+                    let mut active = Vec::new();
                     for (handle, var) in self.module.global_variables.iter() {
                         if self.info.get_entry_point(index)[handle].is_empty() {
                             continue;
                         }
-                        if let Some(b) = var.binding.as_ref() {
-                            if b.group != 0 || b.binding >= 30 {
-                                return Err(
-                                    "MSL binding requires group zero and a slot below 30".into()
-                                );
+                        if let Some(binding) = var.binding.as_ref() {
+                            if binding.group != 0 {
+                                return Err("MSL binding requires group zero".into());
                             }
-                            let slot = b.binding as u8;
-                            let mut target = BindTarget::default();
-                            match self.module.types[var.ty].inner {
-                                naga::TypeInner::Image { .. } => target.texture = Some(slot),
-                                naga::TypeInner::Sampler { .. } => {
-                                    target.sampler = Some(BindSamplerTarget::Resource(slot))
-                                }
-                                _ => target.buffer = Some(slot),
-                            }
-                            target.mutable = matches!(var.space,naga::AddressSpace::Storage{access} if access.contains(naga::StorageAccess::STORE));
-                            resources.resources.insert(b.clone(), target);
+                            active.push((binding, var));
                         }
                     }
+                    active.sort_by_key(|(binding, _)| binding.binding);
+                    let mut used = BTreeSet::new();
+                    let mut layout = Vec::new();
+                    for (binding, var) in active {
+                        let (kind, limit) = match self.module.types[var.ty].inner {
+                            naga::TypeInner::Image { .. } => ("texture", 30u8),
+                            naga::TypeInner::Sampler { .. } => ("sampler", 16u8),
+                            _ => ("buffer", 30u8),
+                        };
+                        let slot = if binding.binding < u32::from(limit) {
+                            binding.binding as u8
+                        } else {
+                            (0..limit).find(|&i| !used.contains(&(kind, i)))
+                                .ok_or_else(|| format!("MSL {} exceeds {limit} {kind} slots", entry.name))?
+                        };
+                        if !used.insert((kind, slot)) {
+                            return Err(format!("duplicate MSL {kind} slot {slot} in {}", entry.name));
+                        }
+                        let mut target = BindTarget::default();
+                        match self.module.types[var.ty].inner {
+                            naga::TypeInner::Image { .. } => target.texture = Some(slot),
+                            naga::TypeInner::Sampler { .. } => {
+                                target.sampler = Some(BindSamplerTarget::Resource(slot))
+                            }
+                            _ => target.buffer = Some(slot),
+                        }
+                        target.mutable = matches!(var.space,naga::AddressSpace::Storage{access} if access.contains(naga::StorageAccess::STORE));
+                        resources.resources.insert(binding.clone(), target);
+                        layout.push(json!({
+                            "group": binding.group, "binding": binding.binding,
+                            "kind": kind, "index": slot,
+                        }));
+                    }
+                    layouts.insert(entry.name.clone(), layout);
                     options
                         .per_entry_point_map
                         .insert(entry.name.clone(), resources);
                 }
+                receipt["metal_bindings"] = json!(layouts);
                 let (source, meta) =
                     write_string(&self.module, &self.info, &options, &Default::default())
                         .map_err(|e| e.to_string())?;

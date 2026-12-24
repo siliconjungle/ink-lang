@@ -113,6 +113,11 @@ fn check(frame: &Frame, shader: &str) -> LangResult<()> {
     Ok(())
 }
 
+// Ink shader modules can contain many disjoint passes. Bindings are
+// sparse identifiers in group zero. The portable WebGPU limit applies
+// to the identifier, while actual per-pass resources are bounded below.
+const RENDER_BINDING_LIMIT: u32 = 1000;
+
 fn check_frame(frame: &Frame, module: &naga::Module, info: &naga::valid::ModuleInfo) -> LangResult<()> {
     if frame.textures.len() > 32 || frame.passes.is_empty() || frame.passes.len() > 32 {
         return Err("render frame requires one to thirty-two passes and at most thirty-two textures".into());
@@ -168,7 +173,7 @@ fn check_frame(frame: &Frame, module: &naga::Module, info: &naga::valid::ModuleI
         let mut slots = BTreeSet::new();
         for binding in &pass.bindings {
             let source = binding.source.as_str();
-            if !identifier(source) || binding.slot > 31 || !slots.insert(binding.slot)
+            if !identifier(source) || binding.slot >= RENDER_BINDING_LIMIT || !slots.insert(binding.slot)
                 || !(binding.vertex || binding.fragment)
             {
                 return Err(format!("invalid render binding {} in {}", binding.slot, pass.fragment));

@@ -45,6 +45,18 @@ For a separate shader module pass `--graphics SOURCE` to `build-render` or
 `build-app`. Raw `--shader SHADER.wgsl` also remains available. See
 [applications](applications.md) and [target checks](application-targets.md).
 
+### Metal resource layouts
+
+The Metal emitter records `metal_bindings` in `shader.json`, keyed by
+the original entry name. Each row maps the logical `group` and `binding`
+to a Metal resource `kind` and physical `index`. Bind resources using the
+row for each entry. Allocation preserves low indices and assigns high
+IDs to the first free index in that entry's buffer, texture or sampler
+table. A sparse binding such as 999 can occupy buffer 0 in one entry
+and buffer 1 in another. Group zero is supported. The emitter reserves
+buffer 30 for array sizes, with capacities of 30 buffers, 30 textures
+and 16 samplers per entry.
+
 ## Earlier experimental graphics branch
 
 The remaining design and experiments below refer to the separate development
