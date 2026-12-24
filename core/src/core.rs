@@ -904,7 +904,8 @@ pub(crate) fn validate(p: &Program) -> LangResult<(bool, bool)> {
         b.name(&f.name)?;
         b.params(&f.params)?;
         b.ty(&f.result, 0)?;
-        b.function_body(&f.body)?;
+        b.function_body(&f.body)
+            .map_err(|why| format!("{why} in function {}", f.name))?;
         fn new_record_expr(e: &Expr) -> bool {
             match e {
                 Expr::Record(..) | Expr::Field(..) => true,
