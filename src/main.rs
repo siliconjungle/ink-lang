@@ -2286,6 +2286,16 @@ ink train SOURCE --objective NAME --data DATA.json [--method coordinate|relaxed]
 static CLI_HEAP: verified_language::sandbox::process::WorkerHeap = verified_language::sandbox::process::WorkerHeap::new();
 
 fn main() -> ExitCode {
+    let code=command();
+    // INK_ALLOC_STATS: one line of counts for an ordinary command, taken
+    // before the line itself is formatted.
+    if let Some(stats)=CLI_HEAP.allocation_stats() {
+        eprintln!("{}",serde_json::json!({"ink_alloc_stats":stats}));
+    }
+    code
+}
+
+fn command() -> ExitCode {
     let args:Vec<_>=env::args().skip(1).collect();
     if !CLI_HEAP.prepare_cli(&args) {
         eprintln!("error: invalid or exhausted worker heap at startup");

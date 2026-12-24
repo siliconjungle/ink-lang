@@ -10,13 +10,29 @@ use std::{
     alloc::{GlobalAlloc, Layout},
     ptr,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
         OnceLock,
     },
 };
 
 const BOOT: usize = isize::MAX as usize;
 const OFF: usize = usize::MAX;
+/// Unmetered like `OFF`, but every request is counted. Never a valid budget.
+const COUNTING: usize = usize::MAX - 1;
+/// Names the setting that makes an ordinary command count its allocations.
+pub const ALLOCATION_STATS: &str = "INK_ALLOC_STATS";
+
+/// What an ordinary command asked of the allocator, in requested bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllocationStats {
+    /// Fresh blocks, zeroed or not.
+    pub allocations: u64,
+    /// Resizes of an existing block.
+    pub reallocations: u64,
+    /// Bytes requested by both, counting a resize at its new size.
+    pub requested_bytes: u64,
+    pub peak_live_bytes: u64,
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct HeapUsage {
@@ -36,6 +52,11 @@ pub struct WorkerHeap {
     lowest: AtomicUsize,
     fixed: AtomicBool,
     store: store::Store,
+    allocations: AtomicU64,
+    reallocations: AtomicU64,
+    requested: AtomicU64,
+    live: AtomicU64,
+    peak: AtomicU64,
 }
 
 impl WorkerHeap {
@@ -45,6 +66,11 @@ impl WorkerHeap {
             lowest: AtomicUsize::new(BOOT),
             fixed: AtomicBool::new(false),
             store: store::Store::new(),
+            allocations: AtomicU64::new(0),
+            reallocations: AtomicU64::new(0),
+            requested: AtomicU64::new(0),
+            live: AtomicU64::new(0),
+            peak: AtomicU64::new(0),
         }
     }
 
@@ -68,6 +94,9 @@ impl WorkerHeap {
 
     fn prepare_ordinary(&self) -> bool {
         let unmetered = self.configure(None);
+        if unmetered && std::env::var_os(ALLOCATION_STATS).is_some_and(|v| !v.is_empty()) {
+            self.count();
+        }
         self.store.select(if unmetered {
             store::Backend::Fast
         } else {
@@ -97,6 +126,42 @@ impl WorkerHeap {
         };
         self.lowest.fetch_min(before - discount, Relaxed);
         true
+    }
+
+    /// Start counting. Only an unmetered heap can count, and it stays
+    /// unmetered: counting never refuses a request.
+    fn count(&self) -> bool {
+        self.remaining
+            .compare_exchange(OFF, COUNTING, Relaxed, Relaxed)
+            .is_ok()
+    }
+
+    /// The counts so far, or `None` for a heap that is not counting. Blocks
+    /// made before counting began are not included.
+    pub fn allocation_stats(&self) -> Option<AllocationStats> {
+        (self.remaining.load(Relaxed) == COUNTING).then(|| AllocationStats {
+            allocations: self.allocations.load(Relaxed),
+            reallocations: self.reallocations.load(Relaxed),
+            requested_bytes: self.requested.load(Relaxed),
+            peak_live_bytes: self.peak.load(Relaxed),
+        })
+    }
+
+    #[inline]
+    fn counting(&self) -> bool {
+        self.remaining.load(Relaxed) == COUNTING
+    }
+    fn grew(&self, bytes: usize) {
+        self.requested.fetch_add(bytes as u64, Relaxed);
+        let live = self.live.fetch_add(bytes as u64, Relaxed) + bytes as u64;
+        self.peak.fetch_max(live, Relaxed);
+    }
+    // A block made before counting began can be released after it, so the
+    // live total saturates instead of wrapping.
+    fn shrank(&self, bytes: usize) {
+        let _ = self.live.fetch_update(Relaxed, Relaxed, |live| {
+            Some(live.saturating_sub(bytes as u64))
+        });
     }
 
     // Use only atomics and non-panicking arithmetic in allocator callbacks.
@@ -191,6 +256,14 @@ impl WorkerHeap {
     }
     #[inline(never)]
     unsafe fn metered_alloc(&self, layout: Layout) -> *mut u8 {
+        if self.counting() {
+            let p = unsafe { self.store.alloc(layout) };
+            if !p.is_null() {
+                self.allocations.fetch_add(1, Relaxed);
+                self.grew(layout.size());
+            }
+            return p;
+        }
         if !self.reserve(layout.size()) {
             return ptr::null_mut();
         }
@@ -202,6 +275,14 @@ impl WorkerHeap {
     }
     #[inline(never)]
     unsafe fn metered_alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        if self.counting() {
+            let p = unsafe { self.store.alloc_zeroed(layout) };
+            if !p.is_null() {
+                self.allocations.fetch_add(1, Relaxed);
+                self.grew(layout.size());
+            }
+            return p;
+        }
         if !self.reserve(layout.size()) {
             return ptr::null_mut();
         }
@@ -213,6 +294,11 @@ impl WorkerHeap {
     }
     #[inline(never)]
     unsafe fn metered_dealloc(&self, p: *mut u8, layout: Layout) {
+        if self.counting() {
+            unsafe { self.store.dealloc(p, layout) };
+            self.shrank(layout.size());
+            return;
+        }
         unsafe {
             self.store.dealloc(p, layout);
         }
@@ -220,6 +306,15 @@ impl WorkerHeap {
     }
     #[inline(never)]
     unsafe fn metered_realloc(&self, p: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        if self.counting() {
+            let q = unsafe { self.store.realloc(p, layout, size) };
+            if !q.is_null() {
+                self.reallocations.fetch_add(1, Relaxed);
+                self.shrank(layout.size());
+                self.grew(size);
+            }
+            return q;
+        }
         if !self.reserve(size) {
             return ptr::null_mut();
         }
@@ -578,6 +673,59 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod counting_tests {
+    use super::*;
+
+    #[test]
+    fn only_an_unmetered_heap_counts_and_counting_never_refuses() {
+        // A budgeted or undecided heap cannot be switched to counting.
+        let h = WorkerHeap::new();
+        assert!(!h.count());
+        assert!(h.configure(Some(64)));
+        assert!(!h.count());
+        assert_eq!(h.allocation_stats(), None);
+        assert_eq!(h.remaining.load(Relaxed), 64);
+
+        let h = WorkerHeap::new();
+        assert!(h.configure(None));
+        assert_eq!(h.allocation_stats(), None);
+        assert!(h.count());
+        assert!(!h.unmetered());
+        let small = Layout::from_size_align(40, 8).unwrap();
+        let large = Layout::from_size_align(1 << 20, 16).unwrap();
+        // SAFETY: each layout describes exactly the live block it is used
+        // with, and no block is read after it is released or moved.
+        unsafe {
+            let a = h.alloc(small);
+            let b = h.alloc_zeroed(large);
+            assert!(!a.is_null() && !b.is_null());
+            assert_eq!(std::slice::from_raw_parts(b, 64), &[0u8; 64]);
+            *a = 9;
+            let a = h.realloc(a, small, 100);
+            assert_eq!(*a, 9);
+            h.dealloc(b, large);
+            let a = h.realloc(a, Layout::from_size_align(100, 8).unwrap(), 10);
+            h.dealloc(a, Layout::from_size_align(10, 8).unwrap());
+        }
+        assert_eq!(
+            h.allocation_stats(),
+            Some(AllocationStats {
+                allocations: 2,
+                reallocations: 2,
+                requested_bytes: 40 + (1 << 20) + 100 + 10,
+                peak_live_bytes: (1 << 20) + 100,
+            })
+        );
+        assert_eq!(h.live.load(Relaxed), 0);
+        // The sentinel is never treated as a budget.
+        assert_eq!(h.remaining.load(Relaxed), COUNTING);
+        // Releasing a block that predates counting cannot wrap the total.
+        h.shrank(1 << 30);
+        assert_eq!(h.live.load(Relaxed), 0);
+    }
+}
+
 #[cfg(all(test, feature = "fast-heap", not(target_arch = "wasm32")))]
 mod staged_store_tests {
     use super::*;
@@ -585,10 +733,8 @@ mod staged_store_tests {
     fn booting() -> &'static WorkerHeap {
         let reserve = Box::leak(Box::new(store::Reserve::new()));
         Box::leak(Box::new(WorkerHeap {
-            remaining: AtomicUsize::new(BOOT),
-            lowest: AtomicUsize::new(BOOT),
-            fixed: AtomicBool::new(false),
             store: store::Store::with_reserve(reserve),
+            ..WorkerHeap::new()
         }))
     }
 

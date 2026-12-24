@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "note": "Allocations made by ordinary commands, recorded from a debug build with INK_ALLOC_STATS=1. A command may exceed its recorded count by headroom_percent before the test fails. After an intended change, rerun the command and record the new count.",
+  "headroom_percent": 10,
+  "commands": [
+    {"args": ["check", "examples/hello.ink", "--json"], "allocations": 541},
+    {"args": ["check", "examples/json/main.ink", "--json"], "allocations": 32343},
+    {"args": ["test", "examples/generation.test.ink"], "allocations": 31712},
+    {"args": ["build", "examples/json/main.ink", "--target", "javascript", "-o", "{out}/json.mjs"], "allocations": 813867}
+  ]
+}
