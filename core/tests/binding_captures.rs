@@ -187,7 +187,7 @@ fn a_sequential_allowance_never_restarts_in_a_nested_expression() {
     denied(long_block(MAX + 1, "return v0;"), "leading binding limit");
     denied(
         long_block(MAX, "return ((((v0+1)+1)+1)+1)+1;"),
-        "nesting limit",
+        "nesting limit exceeded in function step",
     );
     denied(
         long_block(MAX - 1, "let bad:Bool=7;return v0;"),
