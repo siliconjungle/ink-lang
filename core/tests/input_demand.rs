@@ -137,3 +137,46 @@ fn cycles_and_expansion_budget_fail_closed() {
         None
     );
 }
+
+#[test]
+fn binary32_vector_roots_are_component_demands_and_whole_uses_stay_complete() {
+    let source = r#"module Vectors;
+record Row{at:Vec3<f32>,key:u32,}
+fn first(v:Vec3<f32>)->f32{return v.x;}
+pub fn kick(vs:List<Vec3<f32>>,dt:f32,g:Vec3<f32>)->List<Vec3<f32>>{return vs.map(fn(v)=>vec3(v.x+g.x*dt,v.y+g.y*dt,v.z+g.z*dt));}
+pub fn drift(ps:List<Vec3<f32>>,vs:List<Vec3<f32>>)->List<f32>{return ps.zip(vs,fn(p)=>fn(v)=>p.x+v.y);}
+pub fn alias(v:Vec3<f32>)->f32{let w=v;return w.z+first(w);}
+pub fn kept(vs:List<Vec3<f32>>)->u32{return length(vs.filter(fn(v)=>v.x>0.0));}
+pub fn folded(vs:List<Vec3<f32>>)->f32{return foldl(vs,0.0,fn(v)=>fn(acc)=>acc+v.y);}
+pub fn unread(vs:List<Vec3<f32>>,v:Vec3<f32>)->u32{return length(vs);}
+pub fn identity(v:Vec3<f32>)->Vec3<f32>{return v;}
+pub fn equal(a:Vec3<f32>,b:Vec3<f32>)->Bool{return a==b;}
+pub fn selected(vs:List<Vec3<f32>>)->List<Vec3<f32>>{return vs.filter(fn(v)=>v.x>0.0);}
+pub fn mapped(vs:List<Vec3<f32>>)->List<Vec3<f32>>{return vs.map(fn(v)=>v);}
+pub fn stored(v:Vec3<f32>)->Row{return Row{at:v,key:1};}
+pub fn carried(vs:List<Vec3<f32>>,v:Vec3<f32>)->Vec3<f32>{return foldl(vs,v,fn(x)=>fn(acc)=>choose(x.x>acc.x,x,acc));}
+pub fn indexed(vs:List<Vec3<f32>>,i:u32,v:Vec3<f32>)->f32{return vs.at_or(i,v).x;}
+pub fn words(v:Vec3<u32>)->u32{return v.x;}
+pub fn scalars(xs:List<f32>)->f32{return sum(xs);}
+"#;
+    let m = CheckedModule::from_source(syntax::parse(source).unwrap()).unwrap();
+    for f in &m.program().functions {
+        let d = input_demand::fields(f, m.program());
+        match f.name.as_str() {
+            "first" => assert_eq!(d, vec![set(&["x"])]),
+            "kick" => assert_eq!(d, vec![set(&["x", "y", "z"]), None, set(&["x", "y", "z"])]),
+            "drift" => assert_eq!(d, vec![set(&["x"]), set(&["y"])]),
+            "alias" => assert_eq!(d, vec![set(&["x", "z"])]),
+            "kept" => assert_eq!(d, vec![set(&["x"])]),
+            "folded" => assert_eq!(d, vec![set(&["y"])]),
+            "unread" => assert_eq!(d, vec![set(&[]), set(&[])]),
+            // A vector observed as a whole keeps its complete conversion, and
+            // so does every root that is not a binary32 vector.
+            "identity" | "equal" | "selected" | "mapped" | "stored" | "carried" | "indexed"
+            | "words" | "scalars" => {
+                assert!(d.iter().all(Option::is_none), "{}", f.name)
+            }
+            other => panic!("unexpected function {other}"),
+        }
+    }
+}

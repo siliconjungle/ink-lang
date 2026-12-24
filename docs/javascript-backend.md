@@ -30,7 +30,10 @@ those explicitly (for example as decimal strings).
 `f32` uses native Numbers with exact exceptional tags in pure modules; state
 modules retain the bit representation. Every arithmetic operation rounds separately
 to binary32. Pure field-only record consumers borrow stable inputs and normalize
-scalar reads without recursively packing their containers. Whole-value escape and
+scalar reads without recursively packing their containers. A binary32 vector
+parameter, or a list of them, that the body only reads component by component
+(`v.x`) is borrowed the same way: no converted copy of the vectors is made, and a
+component the body never reads is never read from the host. Whole-value escape and
 equality retain eager invocation-local capture. Negation preserves payloads and flips the sign bit. Host values use
 finite Numbers or `{F32Bits: bits}`; exceptional output is never silently turned
 into JSON null. The emitter preserves operation order, signed zero and

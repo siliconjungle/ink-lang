@@ -31,6 +31,9 @@ impl Origin {
 /// None retains complete conversion. A set names every field the admitted body
 /// may observe, including through callbacks and aliases. Only flat record roots
 /// (or lists of records) are projected; nested field converters stay complete.
+/// A binary32 vector root (or a list of them) is treated the same way, with its
+/// components `x`, `y`, `z` and `w` as the fields: a set means the body reads
+/// only scalar components and never observes the vector as a whole.
 pub fn fields(function: &Function, program: &Program) -> Vec<Option<BTreeSet<String>>> {
     struct Walk<'a> {
         program: &'a Program,
@@ -274,7 +277,12 @@ pub fn fields(function: &Function, program: &Program) -> Vec<Option<BTreeSet<Str
             Type::List(t) => (t.as_ref(), true),
             t => (t, false),
         };
-        if matches!(carrier,Type::Named(n)if program.records.contains_key(n)) {
+        // A binary32 vector is observed component by component, as a record
+        // is field by field: `v.x` is a read of one scalar. A root every use
+        // of which is such a read needs no converted image of its own. Whole
+        // uses (escape, equality, an unknown operation) close it, as below.
+        let components = matches!(carrier,Type::Vector(element,_)if **element==Type::F32);
+        if components || matches!(carrier,Type::Named(n)if program.records.contains_key(n)) {
             w.demands[i] = Some(BTreeSet::new());
             env.insert(
                 name.clone(),
