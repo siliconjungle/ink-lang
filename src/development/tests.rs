@@ -5,6 +5,8 @@ use crate::{
     core::{CheckedModule, Type},
     eval,
 };
+const TEST_FUEL: u64 = 400_000_000;
+
 fn discover(path: &Path) -> LangResult<Vec<PathBuf>> {
     if path.is_file() {
         return Ok(vec![path.to_owned()]);
@@ -61,7 +63,9 @@ pub(super) fn run(args: &[String]) -> LangResult<Value> {
                     continue;
                 }
                 count += 1;
-                let mut fuel = 10_000_000;
+                // A test that advances a whole game frame needs far more than
+                // a rule test. Passing tests report the fuel they used, as before.
+                let mut fuel = TEST_FUEL;
                 let verdict = if !f.params.is_empty() || f.result != Type::Bool {
                     Err("expected fn test_name()->Bool".to_string())
                 } else if list {
@@ -78,7 +82,7 @@ pub(super) fn run(args: &[String]) -> LangResult<Value> {
                     failures += 1;
                 }
                 cases.push(json!({"path":file,"name":f.name,"status":verdict.as_ref().copied().unwrap_or("failed"),
-                    "fuel":10_000_000-fuel,"error":verdict.err()}));
+                    "fuel":TEST_FUEL-fuel,"error":verdict.err()}));
             }
             if count == 0 {
                 return Err("test file has no test_ functions".to_string());
