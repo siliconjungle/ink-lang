@@ -124,6 +124,12 @@ allocator. Rust may abort the worker on allocation failure. Recover from
 the last accepted save. Ordinary commands turn off metering, and library
 consumers retain their own allocator.
 
+With the default `fast-heap` feature, ordinary commands also allocate
+through mimalloc. An isolated worker always keeps the system allocator, so
+its address-space limit and initial image check are unchanged. The choice
+is made once, from the same arguments that select metering. See the
+[measurement](../reports/cli-fast-heap-2026-12-24/README.md).
+
 `ink sandbox doctor` reports `rust_heap` with the limit, live bytes and
 the peak reservation so far. `Worker::heap_usage()` charges one exchange.
 These figures cover requested Rust allocation sizes. They exclude allocator

@@ -33,7 +33,10 @@ members = []
 exclude = ["abi", "native-support", "runtime", "planner", "core", "lowerings/rust", "lowerings/wasm", "lowerings/gpu", "lowerings/js", "build", "build/**", "reports", "reports/**"]
 
 [features]
-default = ["registry-http"]
+default = ["registry-http", "fast-heap"]
+# Ordinary CLI commands allocate through mimalloc. Isolated sandbox workers and
+# Wasm builds always keep the System allocator.
+fast-heap = ["dep:mimalloc"]
 registry-http = ["dep:ureq", "dep:url"]
 bundled-sandbox = []
 web-sandbox = ["bundled-sandbox"]
@@ -67,6 +70,7 @@ ed25519-dalek = { version = "2.2", features = ["zeroize"] }
 wasmparser = { version = "0.228.0", default-features = false, features = ["std", "simd"] }
 getrandom = "0.4"
 zeroize = "1.8"
+mimalloc = { version = "0.1", optional = true, default-features = false }
 ureq = { version = "3.6", optional = true, default-features = false, features = ["rustls"] }
 url = { version = "2.5", optional = true }
 
