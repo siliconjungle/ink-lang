@@ -1653,3 +1653,104 @@ fn ordinary_commands_stay_within_their_recorded_allocation_counts() {
         );
     }
 }
+
+#[test]
+fn seeded_tests_run_each_seed_and_replay_the_failing_one() {
+    let root = dir("seeded");
+    let file = root.join("seeded.test.ink");
+    fs::write(
+        &file,
+        "module Seeded;\n\
+         fn test_plain()->Bool{return true;}\n\
+         fn test_small(seed:u64)->Bool{return seed<5;}\n\
+         fn test_all(seed:u64)->Bool{return seed+1>seed;}",
+    )
+    .unwrap();
+    let path = file.to_str().unwrap();
+    let case = |result: &Value, name: &str| {
+        result["tests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap_or_else(|| panic!("no {name} in {result}"))
+            .clone()
+    };
+
+    // Seeds 0 to 7 by default. A seeded test stops at its first failing seed
+    // and names it; an unseeded test reports as before.
+    let (ok, result) = cli(&["test", path]);
+    assert!(!ok);
+    assert_eq!(result["failures"], 1);
+    let plain = case(&result, "test_plain");
+    assert_eq!(plain["status"], "passed");
+    assert!(plain.get("seeds").is_none() && plain.get("replay").is_none());
+    let all = case(&result, "test_all");
+    assert_eq!((&all["status"], &all["seeds"]), (&json!("passed"), &json!(8)));
+    assert!(all.get("seed").is_none());
+    let small = case(&result, "test_small");
+    assert_eq!(small["status"], "failed");
+    assert_eq!(small["error"], "test returned false");
+    assert_eq!((&small["seeds"], &small["seed"]), (&json!(6), &json!(5)));
+    assert_eq!(small["replay"], "it1-5-test_small");
+
+    // One seed, a range, and the token each select exactly what they name.
+    let (ok, result) = cli(&["test", path, "--seed", "3"]);
+    assert!(ok);
+    assert_eq!(case(&result, "test_small")["seeds"], 1);
+    let (ok, result) = cli(&["test", path, "--seeds", "5:7"]);
+    assert!(!ok);
+    assert_eq!(case(&result, "test_small")["seed"], 5);
+    assert_eq!(case(&result, "test_all")["seeds"], 2);
+    let (ok, result) = cli(&["test", path, "--replay", "it1-5-test_small"]);
+    assert!(!ok);
+    assert_eq!(result["tests"].as_array().unwrap().len(), 1);
+    assert_eq!(result["tests"][0]["replay"], "it1-5-test_small");
+    let (ok, result) = cli(&["test", path, "--replay", "it1-4-test_small"]);
+    assert!(ok);
+    assert_eq!(result["tests"].as_array().unwrap().len(), 1);
+    assert_eq!(result["tests"][0]["status"], "passed");
+
+    // A token cannot name an unseeded test, and a listing runs nothing.
+    let (ok, result) = cli(&["test", path, "--replay", "it1-1-test_plain"]);
+    assert!(!ok);
+    assert_eq!(result["tests"][0]["error"], "a replay token names a seeded test");
+    let (ok, result) = cli(&["test", path, "--list"]);
+    assert!(ok);
+    assert!(result["tests"].as_array().unwrap().iter().all(|t| t["status"] == "listed"));
+
+    // Malformed selections are refused before any file is read.
+    for bad in [
+        &["--seed"][..],
+        &["--seed", "x"],
+        &["--seeds", "4"],
+        &["--seeds", "7:7"],
+        &["--seeds", "0:65537"],
+        &["--replay", "test_small"],
+        &["--replay", "it1-x-test_small"],
+        &["--replay", "it1-5-other"],
+        &["--seed", "1", "--seeds", "0:2"],
+        &["--unknown"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_ink"))
+            .args(["test", path])
+            .args(bad)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{bad:?}");
+        assert!(output.stdout.is_empty(), "{bad:?}");
+    }
+
+    // Only a single u64 parameter makes a seeded test.
+    fs::write(
+        &file,
+        "module Seeded;\nfn test_other(x:u32)->Bool{return x<5;}",
+    )
+    .unwrap();
+    let (ok, result) = cli(&["test", path]);
+    assert!(!ok);
+    assert_eq!(
+        result["tests"][0]["error"],
+        "expected fn test_name()->Bool or fn test_name(seed:u64)->Bool"
+    );
+}

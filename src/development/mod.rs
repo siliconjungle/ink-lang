@@ -34,7 +34,7 @@ ink debug SOURCE ENTRY JSON_ARGUMENT_ARRAY [--limit EXPRESSIONS]
 ink lsp [--stdio]
 ink reference [SEARCH] [--package DIRECTORY_OR_ARCHIVE_OR_INTERFACE]
 ink examples [SEARCH]
-ink test [FILE_OR_DIR] [--list]
+ink test [FILE_OR_DIR] [--list] [--seed N | --seeds FIRST:END | --replay TOKEN]
 ink targets SOURCE
 ink build SOURCE --target TARGET -o OUTPUT [--source-map]";
 

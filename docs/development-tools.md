@@ -69,7 +69,13 @@ ink dev examples/generation.ink
 * `test [PATH]` finds `*.test.ink` and `*_test.ink` files in sorted order. It
   skips directory symlinks, hidden directories, build output, vendor and
   node_modules. A named file is checked directly. Each root declaration named
-  `test_*` must be a pure zero-argument Bool function. A false result, check
+  `test_*` must be a pure Bool function with no argument, or with one
+  `seed: u64`. A seeded test runs with seeds 0 to 7 and stops at its first
+  failing seed, which the report gives as `seed` with a `replay` token such
+  as `it1-5-test_small`. `--seed N` runs one seed, `--seeds FIRST:END` a range
+  of up to 65,536, and `--replay TOKEN` only that test and seed. A token names
+  the seed and the test, not the source, so it replays against the current
+  file. Each seed has the full fuel allowance; `fuel` is the total used. A false result, check
   failure, exhausted per-call evaluation fuel or empty suite fails the command.
   The JSON report includes fuel and per-case status. See the
   [generation tests](../examples/generation.test.ink).

@@ -47,7 +47,8 @@ fn test_offset()->Bool {
 ~~~
 
 `ink test DIRECTORY --list` finds `*.test.ink` and `*_test.ink` files.
-Each `test_*` entry must be a pure zero-argument function returning `Bool`.
+Each `test_*` entry must be a pure function returning `Bool`, taking either no
+argument or one `seed: u64`. A seeded test runs once for each seed from 0 to 7.
 For a direct call, save `[8,2,3]` in `args.json`, then run
 `ink run first.test.ink offset args.json`. Expected output is `19`.
 
