@@ -89,6 +89,8 @@ pub mod runtime {
 }
 
 pub mod distribution;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod build_cache;
 /// Filesystem/source module assembly belongs to the distribution.
 pub mod modules;
 pub mod packages;

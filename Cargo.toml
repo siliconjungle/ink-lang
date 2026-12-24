@@ -71,6 +71,8 @@ wasmparser = { version = "0.228.0", default-features = false, features = ["std",
 getrandom = "0.4"
 zeroize = "1.8"
 mimalloc = { version = "0.1", optional = true, default-features = false }
+# Stored build results are deflated; generated JavaScript and plans shrink severalfold.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 ureq = { version = "3.6", optional = true, default-features = false, features = ["rustls"] }
 url = { version = "2.5", optional = true }
 
