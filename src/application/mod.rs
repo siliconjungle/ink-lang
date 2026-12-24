@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::Read,
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -174,9 +174,88 @@ struct Configuration {
     buffers: Vec<Asset>,
     audio: Vec<Asset>,
 }
+// Resource limits for trusted application bundles. Individual buffers must
+// still fit the portable WebGPU storage binding limit. Audio validation
+// examines a whole file, so its working set is bounded by the same limit.
+const ASSET_BYTES: usize = 128 * 1024 * 1024;
+const BUNDLE_BYTES: usize = 2 * 1024 * 1024 * 1024;
+const CHUNK_BYTES: usize = 65_536;
+
 struct Files {
     manifest: Vec<Value>,
-    data: BTreeMap<String, Vec<u8>>,
+    hashes: BTreeSet<String>,
+}
+
+impl Files {
+    /// Hash precisely the bytes sent to staging, even when the asset changes
+    /// during a build. Files enter the published bundle only on stage.finish.
+    fn stage_asset(
+        &mut self,
+        asset: &Asset,
+        kind: &str,
+        path: &Path,
+        directory: &Path,
+        remaining: usize,
+    ) -> LangResult<usize> {
+        if !path.is_file() {
+            return Err(format!("expected asset file {}", path.display()));
+        }
+        let io = |e: std::io::Error| format!("asset {}: {e}", asset.name);
+        let mut input = fs::File::open(path).map_err(io)?;
+        let length = input.metadata().map_err(io)?.len();
+        if length == 0 || length > ASSET_BYTES as u64 {
+            return Err(format!(
+                "empty or oversized asset {} ({length} bytes, limit {ASSET_BYTES})",
+                path.display()
+            ));
+        }
+        let size = length as usize;
+        if size > remaining {
+            return Err(format!(
+                "application asset budget exceeded at {} ({size} bytes, {remaining} remaining of {BUNDLE_BYTES})",
+                asset.name
+            ));
+        }
+        if kind == "buffer" && size % 4 != 0 {
+            return Err(format!(
+                "{} must be a whole number of little-endian words",
+                asset.name
+            ));
+        }
+
+        let pending = directory.join(".pending");
+        let mut output = fs::File::create_new(&pending).map_err(io)?;
+        let audio = kind == "audio";
+        let mut scratch = vec![0; if audio { size } else { size.min(CHUNK_BYTES) }];
+        let mut full = Sha256::new();
+        let mut chunks = Vec::with_capacity(size.div_ceil(CHUNK_BYTES));
+        for offset in (0..size).step_by(CHUNK_BYTES) {
+            let start = if audio { offset } else { 0 };
+            let bytes = &mut scratch[start..start + (size - offset).min(CHUNK_BYTES)];
+            input.read_exact(bytes).map_err(io)?;
+            output.write_all(bytes).map_err(io)?;
+            full.update(&*bytes);
+            chunks.push(format!("{:x}", Sha256::digest(&*bytes)));
+        }
+        if input.read(&mut [0]).map_err(io)? != 0 {
+            return Err(format!("asset {} grew while being copied", asset.name));
+        }
+        if audio {
+            runtime::application::validate_audio(&scratch)
+                .map_err(|e| format!("audio {}: {e}", asset.name))?;
+        }
+        drop(output);
+        let hash = format!("{:x}", full.finalize());
+        if self.hashes.insert(hash.clone()) {
+            fs::rename(pending, directory.join(&hash)).map_err(io)?;
+        } else {
+            fs::remove_file(pending).map_err(io)?;
+        }
+        self.manifest.push(json!({
+            "name":asset.name, "kind":kind, "size":size, "sha256":hash, "chunks":chunks
+        }));
+        Ok(size)
+    }
 }
 fn read_asset(path: &Path, limit: usize) -> LangResult<Vec<u8>> {
     if !path.is_file() {
@@ -198,7 +277,7 @@ fn identifier(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         && !s.contains("..")
 }
-fn assets(root: &Path, c: &Configuration) -> LangResult<Files> {
+fn assets(root: &Path, c: &Configuration, directory: &Path) -> LangResult<Files> {
     if !identifier(&c.id)
         || c.title.len() > 1024
         || c.title.chars().any(char::is_control)
@@ -216,9 +295,9 @@ fn assets(root: &Path, c: &Configuration) -> LangResult<Files> {
     let mut seen = BTreeSet::new();
     let mut files = Files {
         manifest: vec![],
-        data: BTreeMap::new(),
+        hashes: BTreeSet::new(),
     };
-    let mut remaining = 512 * 1024 * 1024;
+    let mut remaining = BUNDLE_BYTES;
     for (kind, list) in [("buffer", &c.buffers), ("audio", &c.audio)] {
         for asset in list {
             if !identifier(&asset.name) || !seen.insert(&asset.name) || asset.path.is_absolute() {
@@ -232,25 +311,7 @@ fn assets(root: &Path, c: &Configuration) -> LangResult<Files> {
             if !path.starts_with(root) {
                 return Err("application asset escapes source directory".into());
             }
-            let bytes = read_asset(&path, remaining.min(128 * 1024 * 1024))?;
-            if kind == "buffer" && bytes.len() % 4 != 0 {
-                return Err(format!(
-                    "{} must be a whole number of little-endian words",
-                    asset.name
-                ));
-            }
-            if kind == "audio" {
-                runtime::application::validate_audio(&bytes)
-                    .map_err(|e| format!("audio {}: {e}", asset.name))?;
-            }
-            remaining -= bytes.len();
-            let hash = format!("{:x}", Sha256::digest(&bytes));
-            let chunks: Vec<_> = bytes
-                .chunks(65_536)
-                .map(|part| format!("{:x}", Sha256::digest(part)))
-                .collect();
-            files.manifest.push(json!({"name":asset.name,"kind":kind,"size":bytes.len(),"sha256":hash,"chunks":chunks}));
-            files.data.entry(hash).or_insert(bytes);
+            remaining -= files.stage_asset(asset, kind, &path, directory, remaining)?;
         }
     }
     Ok(files)
@@ -427,9 +488,14 @@ pub fn command(args: &[String]) -> LangResult<()> {
     )
     .map_err(|e| format!("application configuration: {e}"))?;
     let canonical = fs::canonicalize(req.source).map_err(|e| e.to_string())?;
+    let stage = Staging::start(req.output)?;
+    let out = stage.0.as_ref().unwrap();
+    let assets_dir = out.join("assets");
+    fs::create_dir(&assets_dir).map_err(|e| e.to_string())?;
     let files = assets(
         canonical.parent().ok_or("missing source directory")?,
         &config,
+        &assets_dir,
     )?;
     let external = req.graphics.map(modules::load).transpose()?;
     let external_module = external
@@ -485,8 +551,6 @@ pub fn command(args: &[String]) -> LangResult<()> {
         let physical = plan.physical().ok_or("missing physical borrow plan")?;
         manifest["rust_borrows"] = json!({"parameters":req.rust_borrows,"plan":physical.plan()});
     }
-    let stage = Staging::start(req.output)?;
-    let out = stage.0.as_ref().unwrap();
     let descriptor = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
     write(out, "app.json", &descriptor)?;
     let art = out.join("render");
@@ -501,11 +565,6 @@ pub fn command(args: &[String]) -> LangResult<()> {
         if let Some(stages) = &glsl {
             graphics.glsl(&out.join("debug/web"), stages)?;
         }
-    }
-    let assets_dir = out.join("assets");
-    fs::create_dir(&assets_dir).map_err(|e| e.to_string())?;
-    for (hash, bytes) in &files.data {
-        write(&assets_dir, hash, bytes)?;
     }
     if req.web {
         let web = out.join("web");
@@ -523,7 +582,7 @@ pub fn command(args: &[String]) -> LangResult<()> {
         )?;
         fs::copy(art.join("render.mjs"), web.join("render.mjs")).map_err(|e| e.to_string())?;
         fs::create_dir(web.join("assets")).map_err(|e| e.to_string())?;
-        for hash in files.data.keys() {
+        for hash in &files.hashes {
             let path = web.join("assets").join(hash);
             fs::hard_link(assets_dir.join(hash), &path)
                 .or_else(|_| fs::copy(assets_dir.join(hash), path).map(|_| ()))

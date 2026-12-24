@@ -147,6 +147,10 @@ Input interpretation, key-repeat policy, camera motion, game progression and the
 response to close requests are authored in Ink. A close request is an event;
 the application chooses when to return `Quit`.
 
+The browser sends a zero-delta pointer position before each unlocked button
+press and release. A touch can start and end without a motion event. Pointer
+lock keeps relative motion and sends button edges without absolute positions.
+
 Events cover keys, pointer position or relative motion, buttons, wheel, logical
 size, focus, text, effect completions, faults and close. Commands cover named
 buffer uploads, title, pointer lock, cursor visibility, quit, audio play/stop and
@@ -161,6 +165,11 @@ Store/load completions arrive in a later input. Effect failures produce a fault
 or a failed completion; they cannot roll back an already committed model action.
 Assets are explicit configuration inputs, copied into content-addressed files and
 embedded into the native executable. Buffer assets use little-endian u32 words.
+An application can declare up to 1,024 nonempty assets of at most 128 MiB
+each, totaling at most 2 GiB. Repeated declarations count toward the total
+even when their content is identical. The packager writes each unique payload
+once. It hashes buffer data in 64 KiB chunks as it copies the bytes into the
+staging directory. Audio validation holds one WAV file at a time in memory.
 
 Native uploads are normally submitted with the rendered frame. Skipped frames
 flush pending transfers, retire their staging allocations and apply backpressure

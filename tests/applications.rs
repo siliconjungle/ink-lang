@@ -153,6 +153,51 @@ fn shader_graph_lowerings_and_separate_render_entries() {
     );
 }
 #[test]
+fn asset_streaming_hashes_chunks_and_cleans_failed_stages() {
+    use sha2::{Digest, Sha256};
+
+    let tmp = Temp::new("stream");
+    let dir = tmp.0.join("source");
+    fs::create_dir(&dir).unwrap();
+    let file = dir.join("app.ink");
+    let out = tmp.0.join("bundle");
+    let args = web(file.to_str().unwrap());
+    let source = fs::read_to_string(SOURCE).unwrap().replace(
+        r#"path:"settings.bin"}]"#,
+        r#"path:"settings.bin"},app.Asset{name:"first",path:"large.bin"},app.Asset{name:"second",path:"large.bin"}]"#,
+    );
+    fs::write(&file, source).unwrap();
+    fs::write(dir.join("settings.bin"), [0u8; 16]).unwrap();
+    let path = dir.join("large.bin");
+    for length in [0, 128 * 1024 * 1024 + 4] {
+        fs::File::create(&path).unwrap().set_len(length).unwrap();
+        reject(&args, &out, "empty or oversized asset");
+        assert_eq!(fs::read_dir(&tmp.0).unwrap().count(), 1);
+    }
+    let bytes: Vec<u8> = (0..65_548).map(|i| (i % 239) as u8).collect();
+    fs::write(&path, &bytes).unwrap();
+    success(&args, &out);
+    let receipt = json(out.join("app.json"));
+    let assets = receipt["assets"].as_array().unwrap();
+    assert_eq!(assets.len(), 3);
+    let hash = |b: &[u8]| format!("{:x}", Sha256::digest(b));
+    let digest = hash(&bytes);
+    for asset in &assets[1..] {
+        assert_eq!(asset["size"], bytes.len());
+        assert_eq!(asset["sha256"], digest);
+        assert_eq!(
+            asset["chunks"],
+            serde_json::json!([hash(&bytes[..65_536]), hash(&bytes[65_536..])])
+        );
+    }
+    for directory in ["assets", "web/assets"] {
+        let entries = out.join(directory);
+        assert_eq!(fs::read_dir(&entries).unwrap().count(), 2);
+        assert_eq!(fs::read(entries.join(&digest)).unwrap(), bytes);
+    }
+}
+
+#[test]
 fn only_checked_asset_and_entry_bindings_are_published() {
     let tmp = Temp::new("assets");
     let dir = tmp.0.join("source");
