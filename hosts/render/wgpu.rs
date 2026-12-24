@@ -4,11 +4,17 @@ use wgpu::util::DeviceExt;
 
 #[path = "schema.rs"]
 mod schema;
-use schema::{Depth, Frame, Resource, TextureFormat, Topology};
+use schema::{Depth, Extent, Frame, Resource, TextureFormat, Topology};
+
+fn dimensions(extent: Extent, size: [u32; 2]) -> [u32; 2] {
+    match extent {
+        Extent::Relative([x, y]) => [size[0].saturating_mul(x), size[1].saturating_mul(y)],
+        Extent::Fixed(pixels) => pixels,
+    }
+}
 
 pub struct RenderFrame {
     textures: BTreeMap<String, wgpu::TextureView>,
-    depth: Option<wgpu::TextureView>,
     passes: Vec<Pass>,
     layouts: Vec<BindingLayout>,
     packed: Vec<Packed>,
@@ -22,6 +28,7 @@ pub struct RenderBindings {
 struct Pass {
     pipeline: wgpu::RenderPipeline,
     depth: Depth,
+    depth_view: Option<wgpu::TextureView>,
     bindings: usize,
     attachments: Vec<Attachment>,
     targets: Vec<String>,
@@ -54,8 +61,8 @@ impl RenderFrame {
     ) -> Result<Self, String> {
         let mut frame: Frame = serde_json::from_str(include_str!("frame.json")).map_err(|e| e.to_string())?;
         let limit = device.limits().max_texture_dimension_2d;
-        let fits = |frame: &Frame| frame.textures.iter().all(|texture| size.into_iter().zip(texture.scales())
-            .all(|(dimension, scale)| dimension <= limit / scale));
+        let fits = |frame: &Frame| frame.textures.iter().all(|texture| dimensions(texture.extent(), size)
+            .into_iter().all(|dimension| dimension > 0 && dimension <= limit));
         if !fits(&frame) {
             if let Some(fallback) = frame.fallback.take() { frame = *fallback; }
         }
@@ -72,10 +79,9 @@ impl RenderFrame {
                 TextureFormat::Rgba16Float => wgpu::TextureFormat::Rgba16Float,
             })).collect();
         let mut textures = BTreeMap::new();
-        let mut scales = BTreeMap::from([("surface".to_owned(), [1, 1])]);
+        let mut extents = BTreeMap::from([("surface".to_owned(), Extent::Relative([1, 1]))]);
         for texture in &frame.textures {
-            let [x_scale, y_scale] = texture.scales();
-            let [width, height] = [size[0] * x_scale, size[1] * y_scale];
+            let [width, height] = dimensions(texture.extent(), size);
             let view = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(&texture.name),
                 size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
@@ -87,20 +93,19 @@ impl RenderFrame {
                 view_formats: &[],
             }).create_view(&Default::default());
             textures.insert(texture.name.clone(), view);
-            scales.insert(texture.name.clone(), texture.scales());
+            extents.insert(texture.name.clone(), texture.extent());
         }
-        let depth = frame.passes.iter().any(|pass| !pass.depth.disabled()).then(|| {
-            device.create_texture(&wgpu::TextureDescriptor {
+        let mut depths = BTreeMap::new();
+        let new_depth = |width, height| device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("Ink frame depth"),
-                size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Depth24Plus,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
-            }).create_view(&Default::default())
-        });
+            }).create_view(&Default::default());
         let use_indirect = matches!(device.adapter_info().backend,
             wgpu::Backend::Vulkan | wgpu::Backend::Metal | wgpu::Backend::Dx12 | wgpu::Backend::BrowserWebGpu);
         let mut packed = Vec::new();
@@ -182,14 +187,17 @@ impl RenderFrame {
                 })
             });
             let targets: Vec<_> = pass.attachments.into_iter().map(|attachment| attachment.target).collect();
-            let [width, height] = scales[&targets[0]];
-            let viewport = pass.viewport.map_or([0, 0, width, height], |v| [v.x, v.y, v.width, v.height]);
-            let [width, height] = size;
-            let [x, y, w, h] = viewport;
-            let viewport = [x * width, y * height, w * width, h * height];
-            passes.push(Pass { pipeline, depth: pass.depth, bindings, attachments, targets, viewport, draw: pass.draw, packed: slot });
+            let extent = extents[&targets[0]];
+            let [width, height] = dimensions(extent, size);
+            let viewport = pass.viewport.map_or([0, 0, width, height], |v| {
+                [v.x * size[0], v.y * size[1], v.width * size[0], v.height * size[1]]
+            });
+            let depth_view = (!pass.depth.disabled()).then(|| {
+                depths.entry(extent).or_insert_with(|| new_depth(width, height)).clone()
+            });
+            passes.push(Pass { pipeline, depth: pass.depth, depth_view, bindings, attachments, targets, viewport, draw: pass.draw, packed: slot });
         }
-        Ok(Self { textures, depth, passes, layouts, packed })
+        Ok(Self { textures, passes, layouts, packed })
     }
 
     /// Rebind only when the allocations supplying named inputs change.
@@ -245,7 +253,7 @@ impl RenderFrame {
                     ops: wgpu::Operations { load: attachment.load, store: wgpu::StoreOp::Store },
                 }
             ));
-            let depth_stencil_attachment = self.depth.as_ref().filter(|_| !pass.depth.disabled()).map(|view| {
+            let depth_stencil_attachment = pass.depth_view.as_ref().map(|view| {
                 wgpu::RenderPassDepthStencilAttachment {
                     view,
                     depth_ops: Some(wgpu::Operations {

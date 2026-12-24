@@ -231,7 +231,50 @@ fn depth_passes_require_a_matching_target_and_initialized_attachment() {
         reject(&args, &tmp.0.join("invalid"), "prior Clear");
     }
     fs::write(&file, source.replace("scale:1", "scale:2")).unwrap();
-    reject(&args, &tmp.0.join("invalid"), "unit-scale");
+    reject(&args, &tmp.0.join("invalid"), "same extent");
+    let scaled = source
+        .replace("scale:1", "scale:2")
+        .replace("copy,depth.Depth.Write", "copy,depth.Depth.Clear");
+    fs::write(&file, scaled).unwrap();
+    success(&args, &tmp.0.join("scaled"));
+
+    let sized = source
+        .replace("depth.Frame", "depth.SizedFrame")
+        .replace(
+            r#"render.Texture{name:"grid",scale:1,format:render.TextureFormat.Rgba8Unorm}"#,
+            r#"depth.fixed("grid",512,512,render.TextureFormat.Rgba8Unorm)"#,
+        );
+    // Both targets happen to be 512x512 on launch. Their depth state
+    // must remain independent, including after a presentation resize.
+    fs::write(&file, &sized).unwrap();
+    reject(&args, &tmp.0.join("invalid"), "same extent");
+    let independent = sized
+        .replace("copy,depth.Depth.Write", "copy,depth.Depth.Clear")
+        .replace(
+            "copy,depth.Depth.Test",
+            "fill,depth.Depth.Write),depth.layer(copy,depth.Depth.Test",
+        );
+    fs::write(&file, &independent).unwrap();
+    let out = tmp.0.join("fixed");
+    success(&args, &out);
+    let app = json(out.join("app.json"));
+    assert_eq!(app["frame"]["textures"][0]["size"]["width"], 512);
+    assert_eq!(app["frame"]["textures"][0]["size"]["height"], 512);
+    assert_eq!(app["frame"], json(out.join("render/frame.json")));
+    let rectangular = independent.replace("512,512,", "1280,720,");
+    fs::write(&file, &rectangular).unwrap();
+    success(&args, &tmp.0.join("rectangular"));
+    for invalid in ["0,720,", "1280,0,", "16385,1,", "1,4294967295,"] {
+        fs::write(&file, rectangular.replace("1280,720,", invalid)).unwrap();
+        reject(&args, &tmp.0.join("invalid"), "invalid or duplicate render texture grid");
+    }
+    let ambiguous = independent.replace(
+        r#"depth.fixed("grid",512,512,render.TextureFormat.Rgba8Unorm)"#,
+        r#"depth.SizedTexture{name:"grid",scale:2,format:render.TextureFormat.Rgba8Unorm,
+            size:Some(depth.PixelSize{width:512,height:512})}"#,
+    );
+    fs::write(&file, ambiguous).unwrap();
+    reject(&args, &tmp.0.join("invalid"), "invalid or duplicate render texture grid");
 }
 
 #[test]

@@ -9,7 +9,7 @@ use std::{
 
 #[path = "../hosts/render/schema.rs"]
 pub(crate) mod schema;
-use schema::{Depth, Frame, Pass, Resource};
+use schema::{Depth, Extent, Frame, Pass, Resource};
 
 #[derive(serde::Deserialize)]
 #[serde(untagged)]
@@ -76,7 +76,7 @@ fn normalize(value: &mut Value) {
                             *value = Value::String(variant.to_owned());
                         }
                     }
-                    "clear_parameter" | "packed_count" | "viewport" if value.as_object().is_some_and(|object| object.len() == 1) => {
+                    "clear_parameter" | "packed_count" | "viewport" | "size" if value.as_object().is_some_and(|object| object.len() == 1) => {
                         if let Some(some) = value.get_mut("Some") {
                             *value = some.take();
                         } else if value.get("None").is_some_and(Value::is_null) {
@@ -122,47 +122,51 @@ fn check_frame(frame: &Frame, module: &naga::Module, info: &naga::valid::ModuleI
     if frame.textures.len() > 32 || frame.passes.is_empty() || frame.passes.len() > 32 {
         return Err("render frame requires one to thirty-two passes and at most thirty-two textures".into());
     }
-    let mut scales = BTreeMap::from([("surface", [1, 1])]);
+    let mut extents = BTreeMap::from([("surface", Extent::Relative([1, 1]))]);
     for texture in &frame.textures {
-        if !identifier(&texture.name) || texture.scales().iter().any(|scale| !(1..=4).contains(scale))
-            || scales.insert(&texture.name, texture.scales()).is_some()
+        let extent = texture.extent();
+        let valid = match extent {
+            Extent::Relative(scales) => scales.into_iter().all(|n| (1..=4).contains(&n)),
+            Extent::Fixed(pixels) => texture.scale == 1 && texture.height_scale.is_none()
+                && pixels.into_iter().all(|n| (1..=16384).contains(&n)),
+        };
+        if !identifier(&texture.name) || !valid
+            || extents.insert(&texture.name, extent).is_some()
         {
             return Err(format!("invalid or duplicate render texture {}", texture.name));
         }
     }
     let mut written = BTreeSet::new();
     let mut buffer_kinds = BTreeMap::new();
-    let mut depth_ready = false;
+    let mut depth_ready = BTreeSet::new();
     for pass in &frame.passes {
         check_shader(pass, module, info)?;
         let mut targets = BTreeSet::new();
         if pass.attachments.is_empty() || pass.attachments.len() > 4 || pass.bindings.len() > 16 {
             return Err("render pass requires one to four color attachments and at most sixteen bindings".into());
         }
-        let mut target_scale = None;
+        let mut target_extent = None;
         for attachment in &pass.attachments {
             let target = attachment.target.as_str();
-            let scale = scales.get(target).ok_or_else(|| format!("unknown render target {target}"))?;
-            if !targets.insert(target) || target_scale.is_some_and(|previous| previous != scale)
+            let extent = extents.get(target).ok_or_else(|| format!("unknown render target {target}"))?;
+            if !targets.insert(target) || target_extent.is_some_and(|previous| previous != extent)
                 || attachment.clear_parameter.as_deref().is_some_and(|name| !identifier(name))
                 || (attachment.load && (attachment.clear_parameter.is_some() || !written.contains(target)))
             {
                 return Err(format!("invalid attachment {target} in {}", pass.fragment));
             }
-            target_scale = Some(scale);
+            target_extent = Some(extent);
         }
-        if !pass.depth.disabled() {
-            if target_scale != Some(&[1, 1]) {
-                return Err(format!("depth attachment requires a unit-scale target in {}", pass.fragment));
-            }
-            if pass.depth == Depth::Clear {
-                depth_ready = true;
-            } else if !depth_ready {
-                return Err(format!("depth requires a prior Clear pass in {}", pass.fragment));
-            }
+        let extent = *target_extent.expect("at least one checked attachment");
+        if pass.depth == Depth::Clear {
+            depth_ready.insert(extent);
+        } else if !pass.depth.disabled() && !depth_ready.contains(&extent) {
+            return Err(format!("depth requires a prior Clear pass of the same extent in {}", pass.fragment));
         }
         if let Some(viewport) = pass.viewport {
-            let [width, height] = *target_scale.expect("at least one checked attachment");
+            let Extent::Relative([width, height]) = extent else {
+                return Err(format!("relative viewport on fixed render target in {}", pass.fragment));
+            };
             if viewport.width == 0 || viewport.height == 0
                 || viewport.x.checked_add(viewport.width).is_none_or(|end| end > width)
                 || viewport.y.checked_add(viewport.height).is_none_or(|end| end > height)
@@ -182,7 +186,7 @@ fn check_frame(frame: &Frame, module: &naga::Module, info: &naga::valid::ModuleI
                 if source == "surface" || !written.contains(source) || targets.contains(source) {
                     return Err(format!("texture {source} must come from a prior pass and cannot be its own target"));
                 }
-            } else if scales.contains_key(source)
+            } else if extents.contains_key(source)
                 || buffer_kinds.insert(source, binding.resource).is_some_and(|previous| previous != binding.resource)
             {
                 return Err(format!("inconsistent render buffer {source}"));

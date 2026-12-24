@@ -21,7 +21,7 @@ platform acceptance boundaries. [build-app](applications.md) additionally
 assembles the ordinary Ink application state/event/command loop and generic hosts.
 
 A frame declares temporary color textures at integer multiples of the output
-size. The adapter supplies the texture view named `surface`. Each pass
+size or at fixed pixel dimensions. The adapter supplies the texture view named `surface`. Each pass
 specifies its shader entries, topology, premultiplied blending, attachments,
 resources, and draw. An attachment can clear to a packed RGBA8 color, clear
 to a named value supplied by the adapter, or load the preceding pass's image.
@@ -61,9 +61,30 @@ pass depends on the resources it uses, even when other passes in the
 shader module use hundreds of distinct IDs.
 
 These frames use procedural vertices and color attachments. Use
-`std:depth` for a shared depth attachment. Stencil attachments, vertex
-buffers, samplers, and compute scheduling remain outside this interface.
+`std:depth` for a depth attachment shared by passes of the same extent.
+`depth.SizedFrame` accepts `depth.fixed("light", 1280, 1280, format)` alongside
+`depth.relative(scene)`, where `scene` is a regular `render.Texture`. Each
+fixed dimension must be between 1 and 16384 and fit the device. A fixed
+target uses scale 1 and its full pixel rectangle. Relative viewports are
+only valid for scaled targets.
 
+Start each extent with `depth.Depth.Clear` before using `Write` or `Test`.
+A 512 × 512 fixed target and a 512 × 512 window keep separate depth
+attachments even when their physical sizes happen to match. All color
+attachments of a pass must agree on both sizing mode and dimensions.
+Stencil attachments, vertex buffers, samplers, and compute scheduling
+remain outside this interface.
+
+The driver fixture combines fixed and relative color targets, including
+two equal-sized targets with distinct depth and a non-square strip.
+It checks every channel after two draws in WebGPU, WebGL2 and native
+wgpu, including recovery of the native device. Install the browser test
+dependencies under `bench/gpu`, then run the following commands.
+
+```sh
+ink build-app tests/target_extents.ink configuration step --frame frame --target all -o build/target-extents
+node tools/verify_target_extents.mjs build/target-extents
+```
 
 ## Numerical domains and open planning work
 

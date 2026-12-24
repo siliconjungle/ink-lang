@@ -16,12 +16,32 @@ pub struct Texture {
     pub scale: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height_scale: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<PixelSize>,
     pub format: TextureFormat,
 }
 
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PixelSize {
+    pub width: u32,
+    pub height: u32,
+}
+
+// Keep absolute and relative targets distinct even when resizing happens
+// to give them identical pixel dimensions.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Extent {
+    Relative([u32; 2]),
+    Fixed([u32; 2]),
+}
+
 impl Texture {
-    pub fn scales(&self) -> [u32; 2] {
-        [self.scale, self.height_scale.unwrap_or(self.scale)]
+    pub fn extent(&self) -> Extent {
+        match self.size {
+            Some(size) => Extent::Fixed([size.width, size.height]),
+            None => Extent::Relative([self.scale, self.height_scale.unwrap_or(self.scale)]),
+        }
     }
 }
 

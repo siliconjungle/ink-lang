@@ -1,16 +1,20 @@
 // Ink render host for WebGPU. The compiler embeds the checked frame and WGSL.
 export async function createRenderFrame(device, surfaceFormat, width, height, clearParameters = {}) {
   const limit = device.limits.maxTextureDimension2D;
-  const heightScale = texture => texture.height_scale ?? texture.scale;
-  const selected = [frame, frame.fallback].find(candidate => candidate?.textures.every(
-    texture => width * texture.scale <= limit && height * heightScale(texture) <= limit));
+  const extent = t => t.size
+    ? [t.size.width, t.size.height, 'fixed']
+    : [width * t.scale, height * (t.height_scale ?? t.scale), 'relative'];
+  const selected = [frame, frame.fallback].find(candidate => candidate?.textures.every(texture => {
+    const [w, h] = extent(texture);
+    return w <= limit && h <= limit;
+  }));
   if (![width, height].every(size => Number.isInteger(size) && size > 0 && size <= limit) ||
       !selected) {
     throw new Error('Render frame textures exceed device limits');
   }
   const module = device.createShaderModule({ label: 'Ink render frame', code: shader });
   const formats = new Map([['surface', surfaceFormat]]);
-  const scales = new Map([['surface', [1, 1]]]);
+  const extents = new Map([['surface', [width, height, 'relative']]]);
   const textures = new Map();
   const layouts = new Map();
   const allocations = [];
@@ -22,19 +26,20 @@ export async function createRenderFrame(device, surfaceFormat, width, height, cl
   };
   try {
     for (const descriptor of selected.textures) {
-      const { name, scale } = descriptor;
+      const { name } = descriptor;
+      const size = extent(descriptor);
       const format = descriptor.format === 'Rgba8Unorm' ? 'rgba8unorm' : 'rgba16float';
       const texture = device.createTexture({
-        label: name, size: [scale * width, heightScale(descriptor) * height], format,
+        label: name, size: size.slice(0, 2), format,
         usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
       });
       allocations.push(texture);
       formats.set(name, format);
-      scales.set(name, [scale, heightScale(descriptor)]);
+      extents.set(name, size);
       textures.set(name, texture.createView());
     }
     const depthFormat = 'depth24plus';
-    let depthView;
+    const depthViews = new Map();
     const passes = await Promise.all(selected.passes.map(async pass => {
       const bindingKey = JSON.stringify(pass.bindings);
       if (!layouts.has(bindingKey)) {
@@ -53,18 +58,21 @@ export async function createRenderFrame(device, surfaceFormat, width, height, cl
           clearValue: parameter === null ? rgba(attachment.rgba) : clearParameters[parameter] };
       });
       const descriptor = { colorAttachments };
+      const targets = pass.attachments.map(attachment => attachment.target);
+      const target = extents.get(targets[0]);
       const depth = pass.depth ?? 'Disabled';
       if (depth !== 'Disabled') {
-        if (!depthView) {
+        const key = target.join(':');
+        if (!depthViews.has(key)) {
           const texture = device.createTexture({
-            label: 'Ink frame depth', size: [width, height], format: depthFormat,
+            label: 'Ink frame depth', size: target.slice(0, 2), format: depthFormat,
             usage: GPUTextureUsage.RENDER_ATTACHMENT,
           });
           allocations.push(texture);
-          depthView = texture.createView();
+          depthViews.set(key, texture.createView());
         }
         descriptor.depthStencilAttachment = {
-          view: depthView, depthLoadOp: depth === 'Clear' ? 'clear' : 'load',
+          view: depthViews.get(key), depthLoadOp: depth === 'Clear' ? 'clear' : 'load',
           depthClearValue: 1, depthStoreOp: 'store',
         };
       }
@@ -91,10 +99,10 @@ export async function createRenderFrame(device, surfaceFormat, width, height, cl
           format: depthFormat, depthCompare: 'less-equal', depthWriteEnabled: depth !== 'Test',
         } }),
       });
-      const targets = pass.attachments.map(attachment => attachment.target);
-      const [xScale, yScale] = scales.get(targets[0]);
-      const region = pass.viewport ?? { x: 0, y: 0, width: xScale, height: yScale };
-      const viewport = [region.x * width, region.y * height, region.width * width, region.height * height];
+      const region = pass.viewport;
+      const viewport = region
+        ? [region.x * width, region.y * height, region.width * width, region.height * height]
+        : [0, 0, target[0], target[1]];
       return { pipeline, bindingKey, surfaceSlots, descriptor, depth, pass, drawKey, targets, viewport };
     }));
     return {

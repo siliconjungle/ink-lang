@@ -155,9 +155,14 @@ helpers. Use `ink targets FILE` to check your program on a particular backend.
 
 ## std:depth
 
-- `Depth` Choose how a pass uses the frame's shared depth attachment: disabled, clear to start a layer, write to continue it, or test without writing.
+- `Depth` Disable depth, clear to begin a layer, write to continue it, or test without writing. Only equal target extents share depth.
 - `Pass` Describe a render pass together with its depth mode.
 - `Frame` Declare temporary textures and depth-aware passes in execution order.
+- `PixelSize` Specify the width and height of a map in physical pixels.
+- `SizedTexture` Describe a color attachment with either fixed or surface-relative dimensions.
+- `SizedFrame` Combine fixed and relative textures in one depth-aware frame.
+- `fixed` Make a texture at a fixed resolution that stays independent of surface resizing.
+- `relative` Use a regular scaled render texture inside a sized frame.
 - `layer` Copy an existing render pass into a depth-aware pass with the requested depth mode.
 
 ## std:graphics
