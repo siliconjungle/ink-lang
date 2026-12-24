@@ -9,7 +9,7 @@ use std::{
 
 #[path = "../hosts/render/schema.rs"]
 pub(crate) mod schema;
-use schema::{Frame, Pass, Resource};
+use schema::{Depth, Frame, Pass, Resource};
 
 #[derive(serde::Deserialize)]
 #[serde(untagged)]
@@ -71,7 +71,7 @@ fn normalize(value: &mut Value) {
         Value::Object(fields) => {
             for (name, value) in fields.iter_mut() {
                 match name.as_str() {
-                    "format" | "resource" | "topology" => {
+                    "format" | "resource" | "topology" | "depth" => {
                         if let Some((_, variant)) = value.as_str().and_then(|text| text.rsplit_once('.')) {
                             *value = Value::String(variant.to_owned());
                         }
@@ -127,6 +127,7 @@ fn check_frame(frame: &Frame, module: &naga::Module, info: &naga::valid::ModuleI
     }
     let mut written = BTreeSet::new();
     let mut buffer_kinds = BTreeMap::new();
+    let mut depth_ready = false;
     for pass in &frame.passes {
         check_shader(pass, module, info)?;
         let mut targets = BTreeSet::new();
@@ -144,6 +145,16 @@ fn check_frame(frame: &Frame, module: &naga::Module, info: &naga::valid::ModuleI
                 return Err(format!("invalid attachment {target} in {}", pass.fragment));
             }
             target_scale = Some(scale);
+        }
+        if !pass.depth.disabled() {
+            if target_scale != Some(&[1, 1]) {
+                return Err(format!("depth attachment requires a unit-scale target in {}", pass.fragment));
+            }
+            if pass.depth == Depth::Clear {
+                depth_ready = true;
+            } else if !depth_ready {
+                return Err(format!("depth requires a prior Clear pass in {}", pass.fragment));
+            }
         }
         if let Some(viewport) = pass.viewport {
             let [width, height] = *target_scale.expect("at least one checked attachment");

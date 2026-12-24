@@ -5,6 +5,7 @@ pub const STANDARD: &[(&str, &str)] = &[
     ("std:generation", include_str!("../stdlib/generation.ink")),
     ("std:lists", include_str!("../stdlib/lists.ink")),
     ("std:render", include_str!("../stdlib/render.ink")),
+    ("std:depth", include_str!("../stdlib/depth.ink")),
     ("std:graphics", include_str!("../stdlib/graphics.ink")),
     ("std:application", include_str!("../stdlib/application.ink")),
     ("std:text", include_str!("../knowledge/libraries/text.ink")),

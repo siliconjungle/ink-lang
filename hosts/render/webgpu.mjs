@@ -33,6 +33,8 @@ export async function createRenderFrame(device, surfaceFormat, width, height, cl
       scales.set(name, [scale, heightScale(descriptor)]);
       textures.set(name, texture.createView());
     }
+    const depthFormat = 'depth24plus';
+    let depthView;
     const passes = await Promise.all(selected.passes.map(async pass => {
       const bindingKey = JSON.stringify(pass.bindings);
       if (!layouts.has(bindingKey)) {
@@ -50,6 +52,22 @@ export async function createRenderFrame(device, surfaceFormat, width, height, cl
         return { view, loadOp: attachment.load ? 'load' : 'clear', storeOp: 'store',
           clearValue: parameter === null ? rgba(attachment.rgba) : clearParameters[parameter] };
       });
+      const descriptor = { colorAttachments };
+      const depth = pass.depth ?? 'Disabled';
+      if (depth !== 'Disabled') {
+        if (!depthView) {
+          const texture = device.createTexture({
+            label: 'Ink frame depth', size: [width, height], format: depthFormat,
+            usage: GPUTextureUsage.RENDER_ATTACHMENT,
+          });
+          allocations.push(texture);
+          depthView = texture.createView();
+        }
+        descriptor.depthStencilAttachment = {
+          view: depthView, depthLoadOp: depth === 'Clear' ? 'clear' : 'load',
+          depthClearValue: 1, depthStoreOp: 'store',
+        };
+      }
       const { packed_count: source, vertices } = pass.draw;
       const drawKey = source === null ? null : `${source}:${vertices}`;
       if (drawKey !== null && !packed.has(drawKey)) {
@@ -69,12 +87,15 @@ export async function createRenderFrame(device, surfaceFormat, width, height, cl
           })),
         },
         primitive: { topology: pass.topology === 'Triangles' ? 'triangle-list' : 'triangle-strip' },
+        ...(depth !== 'Disabled' && { depthStencil: {
+          format: depthFormat, depthCompare: 'less-equal', depthWriteEnabled: depth !== 'Test',
+        } }),
       });
       const targets = pass.attachments.map(attachment => attachment.target);
       const [xScale, yScale] = scales.get(targets[0]);
       const region = pass.viewport ?? { x: 0, y: 0, width: xScale, height: yScale };
       const viewport = [region.x * width, region.y * height, region.width * width, region.height * height];
-      return { pipeline, bindingKey, surfaceSlots, descriptor: { colorAttachments }, pass, drawKey, targets, viewport };
+      return { pipeline, bindingKey, surfaceSlots, descriptor, depth, pass, drawKey, targets, viewport };
     }));
     return {
       bind(buffers) {
@@ -102,7 +123,7 @@ export async function createRenderFrame(device, surfaceFormat, width, height, cl
       draw(encoder, target, bindings) {
         for (const { input, args } of bindings.copies) encoder.copyBufferToBuffer(input, 0, args, 4, 4);
         for (let index = 0; index < passes.length;) {
-          const { descriptor, surfaceSlots, targets } = passes[index];
+          const { descriptor, surfaceSlots, targets, depth } = passes[index];
           for (const slot of surfaceSlots) descriptor.colorAttachments[slot].view = target;
           const raster = encoder.beginRenderPass(descriptor);
           do {
@@ -114,7 +135,8 @@ export async function createRenderFrame(device, surfaceFormat, width, height, cl
             if (drawKey === null) raster.draw(pass.draw.vertices, pass.draw.instances);
             else raster.drawIndirect(packed.get(drawKey).args, 0);
             index++;
-          } while (index < passes.length && passes[index].targets.length === targets.length &&
+          } while (index < passes.length && passes[index].depth === depth && depth !== 'Clear' &&
+            passes[index].targets.length === targets.length &&
             passes[index].pass.attachments.every((attachment, slot) => attachment.load && attachment.target === targets[slot]));
           raster.end();
           for (const slot of surfaceSlots) descriptor.colorAttachments[slot].view = undefined;

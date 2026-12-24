@@ -4,10 +4,11 @@ use wgpu::util::DeviceExt;
 
 #[path = "schema.rs"]
 mod schema;
-use schema::{Frame, Resource, TextureFormat, Topology};
+use schema::{Depth, Frame, Resource, TextureFormat, Topology};
 
 pub struct RenderFrame {
     textures: BTreeMap<String, wgpu::TextureView>,
+    depth: Option<wgpu::TextureView>,
     passes: Vec<Pass>,
     layouts: Vec<BindingLayout>,
     packed: Vec<Packed>,
@@ -20,6 +21,7 @@ pub struct RenderBindings {
 
 struct Pass {
     pipeline: wgpu::RenderPipeline,
+    depth: Depth,
     bindings: usize,
     attachments: Vec<Attachment>,
     targets: Vec<String>,
@@ -87,6 +89,18 @@ impl RenderFrame {
             textures.insert(texture.name.clone(), view);
             scales.insert(texture.name.clone(), texture.scales());
         }
+        let depth = frame.passes.iter().any(|pass| !pass.depth.disabled()).then(|| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Ink frame depth"),
+                size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth24Plus,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            }).create_view(&Default::default())
+        });
         let use_indirect = matches!(device.adapter_info().backend,
             wgpu::Backend::Vulkan | wgpu::Backend::Metal | wgpu::Backend::Dx12 | wgpu::Backend::BrowserWebGpu);
         let mut packed = Vec::new();
@@ -127,7 +141,13 @@ impl RenderFrame {
                     },
                     ..Default::default()
                 },
-                depth_stencil: None,
+                depth_stencil: (!pass.depth.disabled()).then(|| wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth24Plus,
+                    depth_write_enabled: Some(pass.depth != Depth::Test),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
                 multisample: Default::default(),
                 fragment: Some(wgpu::FragmentState {
                     module: &shader, entry_point: Some(&pass.fragment),
@@ -167,9 +187,9 @@ impl RenderFrame {
             let [width, height] = size;
             let [x, y, w, h] = viewport;
             let viewport = [x * width, y * height, w * width, h * height];
-            passes.push(Pass { pipeline, bindings, attachments, targets, viewport, draw: pass.draw, packed: slot });
+            passes.push(Pass { pipeline, depth: pass.depth, bindings, attachments, targets, viewport, draw: pass.draw, packed: slot });
         }
-        Ok(Self { textures, passes, layouts, packed })
+        Ok(Self { textures, depth, passes, layouts, packed })
     }
 
     /// Rebind only when the allocations supplying named inputs change.
@@ -216,7 +236,8 @@ impl RenderFrame {
             // Consecutive draws that load the same attachments keep their
             // colors and order within one hardware render pass.
             let count = 1 + following.iter().take_while(|next| {
-                next.targets == pass.targets && next.attachments.iter().all(|a| matches!(a.load, wgpu::LoadOp::Load))
+                next.depth == pass.depth && next.depth != Depth::Clear && next.targets == pass.targets
+                    && next.attachments.iter().all(|a| matches!(a.load, wgpu::LoadOp::Load))
             }).count();
             let attachments: [_; 4] = std::array::from_fn(|index| pass.attachments.get(index).map(|attachment|
                 wgpu::RenderPassColorAttachment {
@@ -224,7 +245,18 @@ impl RenderFrame {
                     ops: wgpu::Operations { load: attachment.load, store: wgpu::StoreOp::Store },
                 }
             ));
+            let depth_stencil_attachment = self.depth.as_ref().filter(|_| !pass.depth.disabled()).map(|view| {
+                wgpu::RenderPassDepthStencilAttachment {
+                    view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: if pass.depth == Depth::Clear { wgpu::LoadOp::Clear(1.0) } else { wgpu::LoadOp::Load },
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }
+            });
             let mut raster = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                depth_stencil_attachment,
                 label: Some("Ink render pass"), color_attachments: &attachments[..pass.attachments.len()],
                 ..Default::default()
             });

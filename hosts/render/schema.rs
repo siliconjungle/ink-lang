@@ -41,8 +41,25 @@ pub struct Pass {
     pub attachments: Vec<Attachment>,
     pub bindings: Vec<Binding>,
     pub draw: Draw,
+    #[serde(default, skip_serializing_if = "Depth::disabled")]
+    pub depth: Depth,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub viewport: Option<Viewport>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub enum Depth {
+    #[default]
+    Disabled,
+    Clear,
+    Write,
+    Test,
+}
+
+impl Depth {
+    pub fn disabled(&self) -> bool {
+        matches!(self, Self::Disabled)
+    }
 }
 
 /// Integer multiples of the output width and height.

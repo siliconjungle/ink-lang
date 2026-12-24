@@ -199,6 +199,42 @@ fn only_checked_asset_and_entry_bindings_are_published() {
     reject(&args, &out, "audio");
 }
 #[test]
+fn depth_passes_require_a_matching_target_and_initialized_attachment() {
+    let tmp = Temp::new("depth");
+    let file = tmp.0.join("field.ink");
+    fs::copy("examples/graphics/field.bin", tmp.0.join("field.bin")).unwrap();
+    let source = fs::read_to_string(FIELD)
+        .unwrap()
+        .replace("module Field;", "module Field; import \"std:depth\" as depth;")
+        .replace("render.Frame", "depth.Frame")
+        .replace(
+            "passes:[fill,copy]",
+            "passes:[depth.layer(fill,depth.Depth.Clear),
+                depth.layer(copy,depth.Depth.Write),
+                depth.layer(copy,depth.Depth.Test),
+                depth.layer(copy,depth.Depth.Disabled)]",
+        );
+    let args = web(file.to_str().unwrap());
+    fs::write(&file, &source).unwrap();
+    let out = tmp.0.join("valid");
+    success(&args, &out);
+    let app = json(out.join("app.json"));
+    let passes = &app["frame"]["passes"];
+    assert_eq!(passes[0]["depth"], "Clear");
+    assert_eq!(passes[1]["depth"], "Write");
+    assert_eq!(passes[2]["depth"], "Test");
+    assert!(passes[3].get("depth").is_none());
+    assert_eq!(app["frame"], json(out.join("render/frame.json")));
+    for mode in ["Test", "Write", "Disabled"] {
+        let first = source.replace("Depth.Clear", &format!("Depth.{mode}"));
+        fs::write(&file, first).unwrap();
+        reject(&args, &tmp.0.join("invalid"), "prior Clear");
+    }
+    fs::write(&file, source.replace("scale:1", "scale:2")).unwrap();
+    reject(&args, &tmp.0.join("invalid"), "unit-scale");
+}
+
+#[test]
 fn imported_graphics_have_checked_names() {
     let catalog = verified_language::development::index::reference("sample_nearest");
     assert!(catalog["standard"]
