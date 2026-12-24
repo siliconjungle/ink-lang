@@ -1597,3 +1597,59 @@ fn build_cache_rebuilds_over_a_damaged_entry_and_caches_checks() {
     assert_eq!(decisions, ["miss"]);
     assert!(failed.contains(r#""ok":false"#));
 }
+
+// Allocation counts are exact and repeatable, unlike timings, so a change
+// that makes the compiler allocate much more fails here on any machine.
+#[test]
+fn ordinary_commands_stay_within_their_recorded_allocation_counts() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = dir("allocations");
+    let budgets: Value =
+        serde_json::from_slice(&fs::read(root.join("tests/allocation-budgets.json")).unwrap())
+            .unwrap();
+    assert_eq!(budgets["schema"], 1);
+    let headroom = budgets["headroom_percent"].as_u64().unwrap();
+    let count = |args: &[String], counting: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ink"));
+        command
+            .current_dir(root)
+            .args(args)
+            .env_remove("INK_BUILD_CACHE")
+            .env_remove("INK_ALLOC_STATS");
+        if counting {
+            command.env("INK_ALLOC_STATS", "1");
+        }
+        let result = command.output().unwrap();
+        assert!(result.status.success(), "{args:?}");
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        let stats = stderr
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find_map(|line| line.get("ink_alloc_stats").cloned());
+        (result.stdout, stats)
+    };
+    for command in budgets["commands"].as_array().unwrap() {
+        let args: Vec<String> = command["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|word| word.as_str().unwrap().replace("{out}", out.to_str().unwrap()))
+            .collect();
+        let recorded = command["allocations"].as_u64().unwrap();
+        let (plain_stdout, silent) = count(&args, false);
+        assert!(silent.is_none(), "{args:?} reported counts without the setting");
+        let (stdout, first) = count(&args, true);
+        let (_, second) = count(&args, true);
+        // Counting changes neither the result nor, between runs, the count.
+        assert_eq!(stdout, plain_stdout, "{args:?}");
+        assert_eq!(first, second, "{args:?}");
+        let stats = first.unwrap();
+        let allocations = stats["allocations"].as_u64().unwrap();
+        assert!(allocations > 0 && stats["peak_live_bytes"].as_u64().unwrap() > 0);
+        assert!(
+            allocations <= recorded + recorded * headroom / 100,
+            "{args:?} made {allocations} allocations; {recorded} recorded with {headroom}% headroom. \
+             If the increase is intended, update tests/allocation-budgets.json."
+        );
+    }
+}

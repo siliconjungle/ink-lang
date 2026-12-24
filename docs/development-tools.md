@@ -77,6 +77,26 @@ ink dev examples/generation.ink
   report includes emitted source sizes and the GPU manifest's capabilities
   and fallback reasons. Native linking and device execution are separate tests.
 
+## Allocation counts
+
+Set `INK_ALLOC_STATS=1` and an ordinary command ends by printing one line on
+standard error:
+
+~~~sh
+INK_ALLOC_STATS=1 ink build examples/json/main.ink --target javascript -o build/json.mjs
+# {"ink_alloc_stats":{"allocations":813867,"peak_live_bytes":7344708,"reallocations":9287,"requested_bytes":109422563}}
+~~~
+
+The counts cover requested Rust allocations from the start of `main`. They are
+the same on every run of the same compiler and input, so they can be compared
+without a quiet machine. `tests/allocation-budgets.json` records the count for
+a few commands, and the `development` tests fail when one is exceeded by more
+than its headroom. Counting made one measured JavaScript build about 44%
+slower (554 ms against 386 ms); without the setting nothing is counted and
+timings are unchanged. An isolated sandbox worker never counts: its heap is
+metered instead. Counts say nothing about speed on their own; treat a large
+change as a reason to measure.
+
 ## Recovering an expression from an error
 
 For example, consider a module that exports this function on line 3.

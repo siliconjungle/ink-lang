@@ -20,7 +20,7 @@ mod isolation;
 mod pool;
 mod wire;
 pub use channel::ProcessLimits;
-pub use heap::{HeapUsage, WorkerHeap};
+pub use heap::{AllocationStats, HeapUsage, WorkerHeap, ALLOCATION_STATS};
 pub use pool::{Quota, WorkerPool};
 
 /// The optional checkpoint occupies the third bounded IPC slot.
