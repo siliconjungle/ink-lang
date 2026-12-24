@@ -533,7 +533,7 @@ pub fn command(args: &[String]) -> LangResult<()> {
             write(
                 &web,
                 "model.mjs",
-                crate::javascript::lower(&module)?.javascript,
+                crate::javascript::lower_application(&module)?,
             )?;
             if let Some(maps) = &maps {
                 maps.javascript(&web.join("model.mjs"))?;

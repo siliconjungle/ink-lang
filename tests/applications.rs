@@ -77,6 +77,14 @@ fn commands_events_and_replay_match_the_independent_model() {
         success(&web(source), &out);
         let receipt = json(out.join("app.json"));
         assert_eq!(receipt["web_cpu"], "javascript");
+        let model = fs::read_to_string(out.join("web/model.mjs")).unwrap();
+        assert!(model.contains("export function createState("));
+        // Helpers are callable by actions without paying for each private
+        // signature, value codec, and destination a second time at startup.
+        for symbol in ["export const metadata =", "const __inputTypes=", "export const functionsInto=",
+                       "export const valueCodecs=", "function __into0("] {
+            assert!(!model.contains(symbol), "unexpected application export {symbol}");
+        }
         assert_eq!(receipt["web_transfer"], "json");
         assert_eq!(receipt["timed"], source != FIELD);
         assert!(receipt.get("rust_borrows").is_none());
