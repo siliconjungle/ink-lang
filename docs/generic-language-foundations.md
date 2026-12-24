@@ -11,7 +11,10 @@ Pure functions now use `Int` arithmetic/conversion, checked word arithmetic,
 `Unit`, `String`, enum constants, `Some`/`None`, `Ok`/`Err`, structural equality,
 Option/Result maps and `ok_or`. Pure and action conditionals are lazy.
 `!condition` means Boolean negation. `~word` means word complement.
-List literals evaluate left to right; `[]` requires an expected `List<T>`.
+List literals evaluate left to right. `[]` requires an expected `List<T>`.
+`length(items)` returns `u32` in pure functions, queries and changes. In an
+action the caller evaluates the list once, with its original permissions and
+execution order. The compiler shares a pure helper for each list type.
 Equality supplies the left operand's complete checked type to contextual
 `Some`/`None` and `Ok`/`Err` constructors on the right, including nested sums.
 This preserves the existing scalar and structural equality meanings.

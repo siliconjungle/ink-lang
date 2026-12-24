@@ -94,6 +94,7 @@ impl SurfaceProgram {
             abstract_records: self.abstract_records,
             access_origins: self.access_origins,
             in_action: false,
+            length_helpers: BTreeMap::new(),
             context: std::cell::RefCell::new(None),
         };
         if e.parameters.len() + e.aliases.len() > 8192 {
@@ -412,6 +413,7 @@ struct Elaborator<'a> {
     abstract_records: BTreeMap<String, String>,
     access_origins: BTreeMap<String, String>,
     in_action: bool,
+    length_helpers: BTreeMap<Vec<u8>, String>,
     /// Templates plus generated functions/records, as inspected by type
     /// hints. Rebuilt on demand; generated declarations are appended in place.
     context: std::cell::RefCell<Option<std::rc::Rc<Program>>>,
@@ -1068,11 +1070,39 @@ impl Elaborator<'_> {
                 p.actions.iter().find(|a|&a.name==n).map(|a|a.result.clone())
             } else {None})
     }
+    /// An action can pass a table read, a callback-local list or even the
+    /// result of a change. Keep that argument in its original scope. Only
+    /// the pure list operation belongs in the generated function.
+    fn lift_list_length(&mut self, name: &mut String, args: &[Expr]) -> LangResult<()> {
+        let [input] = args else {
+            return Err("length expects one list".into());
+        };
+        let Some(list @ Type::List(_)) = self.value_hint(input, &self.program_context()) else {
+            return Err("length expects one list".into());
+        };
+        let key = serde_json::to_vec(&list).map_err(|e| e.to_string())?;
+        if let Some(helper) = self.length_helpers.get(&key) {
+            name.clone_from(helper);
+            return Ok(());
+        }
+        let helper = self.fresh_prefix();
+        let parameter = format!("{helper}_items");
+        self.push_function(Function {
+            name: helper.clone(),
+            params: vec![(parameter.clone(), list)],
+            result: Type::U32,
+            body: Expr::Call("length".into(), vec![Expr::Var(parameter)]),
+        });
+        self.length_helpers.insert(key, helper.clone());
+        *name = helper;
+        Ok(())
+    }
     /// General pure compute regions in actions use the same checked helper
     /// boundary as handwritten pure functions. Owned temporaries stay inside;
     /// input actions and state observations remain in the caller's order.
     fn lift_pure_region(&mut self,e:&mut Expr)->LangResult<()> {
         let eligible=match e {
+            Expr::Call(name, args) if name == "length" => return self.lift_list_length(name, args),
             Expr::Call(n,_)=>["foldl","foldr","fold_until","repeat","repeat_until","parallel_map"].contains(&n.as_str()),
             Expr::Method(_,n,_)=>["freeze","borrow_range","split_at"].contains(&n.as_str()),
             _=>false,
