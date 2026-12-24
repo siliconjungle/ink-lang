@@ -26,6 +26,19 @@ machine and workload. Archived inputs/results remain immutable. A ratio from one
 call boundary cannot rank another. Read [the methodology](docs/benchmark-methodology.md)
 and each report's limits before interpreting a headline.
 
+## Compiler command allocation, 24 December 2026
+
+[The CLI heap comparison](reports/cli-fast-heap-2026-12-24/README.md) times
+compiler commands, not generated programs. Ordinary commands now allocate
+through mimalloc while isolated sandbox workers keep the system allocator.
+Across 621 sources with identical results, total `check` time falls from 19.4
+to 15.5 seconds and JavaScript builds from 114.0 to 80.8 seconds; `ink targets`
+on the largest example is 1.52× faster. Peak resident memory rises by 6 to 35 MB
+per command and millisecond commands do not improve. glibc tuning alone was
+measured and rejected. This is one two-core Linux host with a preloaded
+allocation shim that favours the new path by about three points; macOS, Windows
+and the bundled sandbox guest were not measured there.
+
 ## Frontier state and JSON boundaries
 
 [The matched state/JSON comparison](reports/frontier-json-2026-10-13/README.md)

@@ -214,7 +214,8 @@ origin. Hosts needing custom credentials or routing can implement
 `package_registry::Source` and `Target`.
 
 The `registry-http` feature is enabled by default. Build with
-`--no-default-features` for a directory-only CLI. The pure verifier also builds
+`--no-default-features` for a directory-only CLI; add `--features fast-heap`
+to keep the faster allocator for ordinary commands. The pure verifier also builds
 for `wasm32-unknown-unknown`. Browsers and platform hosts can supply bytes,
 a trusted clock and durable storage to `SignedCatalog::verify`. Commit its
 new checkpoint before handing an admitted object to a sandbox. Use a fresh
