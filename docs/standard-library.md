@@ -152,6 +152,14 @@ helpers. Use `ink targets FILE` to check your program on a particular backend.
 - `direct` Draw a fixed number of vertices and instances.
 - `packed` Draw with the leading word of a named resident list as the instance count. Bind the same list as read-only storage.
 
+
+## std:depth
+
+- `Depth` Choose how a pass uses the frame's shared depth attachment: disabled, clear to start a layer, write to continue it, or test without writing.
+- `Pass` Describe a render pass together with its depth mode.
+- `Frame` Declare temporary textures and depth-aware passes in execution order.
+- `layer` Copy an existing render pass into a depth-aware pass with the requested depth mode.
+
 ## std:graphics
 
 - `sample_nearest` Load one texel at mip level zero using normalized coordinates clamped to the texture edges in a graphics block.
