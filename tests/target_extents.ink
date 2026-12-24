@@ -55,11 +55,17 @@ graphics {
     @vertex @builtin(position)
     fn midPoint(@builtin(vertex_index) i:u32)->Vec4<f32> {return coords(i,0.5);}
     @vertex @builtin(position)
-    fn farPoint(@builtin(vertex_index) i:u32)->Vec4<f32> {return coords(i,0.9);}
+    // Reverse the scene triangle so both sides of @builtin(front_facing)
+    // are exercised offscreen, before the final surface copy.
+    fn farPoint(@builtin(vertex_index) i:u32)->Vec4<f32> {return coords(2u-i,0.9);}
     @fragment @location(0)
-    fn red()->Vec4<f32> {return Vec4<f32>(1.0,0.0,0.0,1.0);}
+    fn red(@builtin(front_facing) front:Bool)->Vec4<f32> {
+        return Vec4<f32>(select(0.0,1.0,front),0.0,0.0,1.0);
+    }
     @fragment @location(0)
-    fn green()->Vec4<f32> {return Vec4<f32>(0.0,1.0,0.0,1.0);}
+    fn green(@builtin(front_facing) front:Bool)->Vec4<f32> {
+        return Vec4<f32>(0.0,select(1.0,0.0,front),0.0,1.0);
+    }
     @fragment @location(0)
     fn blue()->Vec4<f32> {return Vec4<f32>(0.0,0.0,1.0,1.0);}
     @fragment @location(0)

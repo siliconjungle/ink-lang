@@ -53,6 +53,10 @@ raster can share a device and resident buffers. Applications still control
 the surface, command submission, and any ordering relative to work outside
 the frame.
 
+A frame may contain 1 to 128 passes and up to 32 render textures. Passes
+can load targets that earlier passes wrote and share their depth buffers
+when the extents match.
+
 The current binding model uses group zero and supports uniform buffers,
 read-only storage buffers, and 2D float textures addressed with
 `textureLoad`. Each pass declares up to sixteen bindings. Slot numbers
@@ -77,6 +81,10 @@ remain outside this interface.
 
 The driver fixture combines fixed and relative color targets, including
 two equal-sized targets with distinct depth and a non-square strip.
+The fixed and relative triangles have opposite winding. Their fragments
+check both values of `@builtin(front_facing)`. On WebGL2 the vertex
+adapter reflects clip Y to preserve logical texture rows, so the host
+sets clockwise winding to preserve the source triangle's facing.
 It checks every channel after two draws in WebGPU, WebGL2 and native
 wgpu, including recovery of the native device. Install the browser test
 dependencies under `bench/gpu`, then run the following commands.

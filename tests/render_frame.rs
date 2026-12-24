@@ -57,7 +57,17 @@ fn builds_a_frame_and_rejects_invalid_passes() {
     assert_eq!(manifest["passes"][1]["bindings"][0]["source"], "intermediate");
     assert_eq!(manifest["passes"][1]["draw"]["packed_count"], Value::Null);
     assert!(artifact.join("render.rs").is_file() && artifact.join("render.mjs").is_file());
+    let repeated = |n: usize| frame.replace(
+        "first(), second()", &("first(), ".repeat(n - 1) + "second()"),
+    );
+    fs::write(&source, repeated(128)).unwrap();
+    let success = build();
+    assert!(success.status.success(), "{}", String::from_utf8_lossy(&success.stderr));
+    let many: Value = serde_json::from_slice(&fs::read(artifact.join("frame.json")).unwrap()).unwrap();
+    assert_eq!(many["passes"].as_array().unwrap().len(), 128);
     for (invalid, diagnostic) in [
+        (repeated(129), "1 to 128 passes"),
+        (frame.replace("first(), second()", ""), "1 to 128 passes"),
         (frame.replace("first(), second()", "second(), first()"), "must come from a prior pass"),
         (frame.replace("slot: 0", "slot: 1"), "no compatible render binding"),
         (frame.replace("render.clear(\"intermediate\", 255)", "render.load(\"intermediate\")"), "invalid attachment"),

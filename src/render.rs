@@ -117,10 +117,13 @@ fn check(frame: &Frame, shader: &str) -> LangResult<()> {
 // sparse identifiers in group zero. The portable WebGPU limit applies
 // to the identifier, while actual per-pass resources are bounded below.
 const RENDER_BINDING_LIMIT: u32 = 1000;
+// A sequence of passes may reuse the same targets and bindings. Bound
+// its length independently from the number of allocated render textures.
+const RENDER_PASS_LIMIT: usize = 128;
 
 fn check_frame(frame: &Frame, module: &naga::Module, info: &naga::valid::ModuleInfo) -> LangResult<()> {
-    if frame.textures.len() > 32 || frame.passes.is_empty() || frame.passes.len() > 32 {
-        return Err("render frame requires one to thirty-two passes and at most thirty-two textures".into());
+    if frame.textures.len() > 32 || !(1..=RENDER_PASS_LIMIT).contains(&frame.passes.len()) {
+        return Err(format!("render frame requires 1 to {RENDER_PASS_LIMIT} passes and at most 32 textures"));
     }
     let mut extents = BTreeMap::from([("surface", Extent::Relative([1, 1]))]);
     for texture in &frame.textures {

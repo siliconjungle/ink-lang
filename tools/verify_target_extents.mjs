@@ -22,7 +22,7 @@ try {
   const log=execFileSync(join(app,'bin',file),['--replay-recovery',trace,replay],{encoding:'utf8'});
   assert.equal(JSON.parse(log).recovered,true);
   for (const name of ['frame-000000.rgba','frame-000001.rgba']) {
-    assert.ok((await readFile(join(replay,name))).equals(expected),'Native render did not preserve both depth layers');
+    assert.ok((await readFile(join(replay,name))).equals(expected),'Native render lost depth or triangle facing');
   }
   console.log('Native replay and recovery passed');
 } finally {
