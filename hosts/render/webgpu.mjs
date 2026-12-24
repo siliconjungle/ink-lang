@@ -28,7 +28,13 @@ export async function createRenderFrame(device, surfaceFormat, width, height, cl
     for (const descriptor of selected.textures) {
       const { name } = descriptor;
       const size = extent(descriptor);
-      const format = descriptor.format === 'Rgba8Unorm' ? 'rgba8unorm' : 'rgba16float';
+      let format;
+      switch (descriptor.format) {
+        case 'Rgba8Unorm': format = 'rgba8unorm'; break;
+        case 'Rgba16Float':
+        case 'Rgba16FloatOr8Unorm': format = 'rgba16float'; break;
+        default: throw new Error('Unknown render target format ' + descriptor.format);
+      }
       const texture = device.createTexture({
         label: name, size: size.slice(0, 2), format,
         usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,

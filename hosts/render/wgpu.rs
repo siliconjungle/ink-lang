@@ -76,7 +76,9 @@ impl RenderFrame {
         let formats: BTreeMap<_, _> = frame.textures.iter()
             .map(|texture| (texture.name.as_str(), match texture.format {
                 TextureFormat::Rgba8Unorm => wgpu::TextureFormat::Rgba8Unorm,
-                TextureFormat::Rgba16Float => wgpu::TextureFormat::Rgba16Float,
+                TextureFormat::Rgba16Float | TextureFormat::Rgba16FloatOr8Unorm => {
+                    wgpu::TextureFormat::Rgba16Float
+                }
             })).collect();
         let mut textures = BTreeMap::new();
         let mut extents = BTreeMap::from([("surface".to_owned(), Extent::Relative([1, 1]))]);

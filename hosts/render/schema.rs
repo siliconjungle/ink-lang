@@ -49,6 +49,8 @@ impl Texture {
 pub enum TextureFormat {
     Rgba8Unorm,
     Rgba16Float,
+    /// Prefer half precision. Clients explicitly allow UNORM8 on WebGL2.
+    Rgba16FloatOr8Unorm,
 }
 
 #[derive(Deserialize, Serialize)]

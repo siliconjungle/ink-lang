@@ -1,6 +1,8 @@
 module Ink.Render;
 
-enum TextureFormat { Rgba8Unorm, Rgba16Float, }
+// Rgba16FloatOr8Unorm requests half precision where available. Keep
+// all channels in [0,1] and allow for normalized 8-bit rounding on WebGL2.
+enum TextureFormat { Rgba8Unorm, Rgba16Float, Rgba16FloatOr8Unorm, }
 enum Topology { Triangles, TriangleStrip, }
 enum Resource { Uniform, ReadOnlyStorage, FloatTexture, }
 

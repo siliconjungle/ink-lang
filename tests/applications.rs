@@ -306,6 +306,18 @@ fn depth_passes_require_a_matching_target_and_initialized_attachment() {
     assert_eq!(app["frame"]["textures"][0]["size"]["width"], 512);
     assert_eq!(app["frame"]["textures"][0]["size"]["height"], 512);
     assert_eq!(app["frame"], json(out.join("render/frame.json")));
+    // The opt-in portable format must survive both the application and
+    // render manifests. Backends decide the actual attachment at allocation.
+    let portable = independent.replace(
+        "TextureFormat.Rgba8Unorm",
+        "TextureFormat.Rgba16FloatOr8Unorm",
+    );
+    fs::write(&file, portable).unwrap();
+    let preferred = tmp.0.join("portable");
+    success(&args, &preferred);
+    let app = json(preferred.join("app.json"));
+    assert_eq!(app["frame"]["textures"][0]["format"], "Rgba16FloatOr8Unorm");
+    assert_eq!(app["frame"], json(preferred.join("render/frame.json")));
     let rectangular = independent.replace("512,512,", "1280,720,");
     fs::write(&file, &rectangular).unwrap();
     success(&args, &tmp.0.join("rectangular"));
@@ -528,6 +540,8 @@ fn webgpu_queue_waits_for_real_completion() {
             "--test",
             "runtime/tests/application-queue.mjs",
             "runtime/tests/application-gamepad.mjs",
+            "runtime/tests/application-pointer.mjs",
+            "runtime/tests/application-formats.mjs",
         ])
         .output()
         .unwrap();
