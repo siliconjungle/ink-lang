@@ -160,7 +160,7 @@ struct WireModule {
 /// Constructed only after bounded structural, type, effect and dependency checks.
 /// Executable IR contains no inline proof-authoring/optimisation directives.
 #[derive(Clone, Debug)]
-pub struct CheckedModule(WireModule);
+pub struct CheckedModule(WireModule, String);
 
 // New fixed value operations have an explicit execution version. Surface forms
 // that elaborate entirely into older meanings retain those older versions.
@@ -531,7 +531,7 @@ impl CheckedModule {
             }
         };
         crate::frozen::check(&program)?;
-        let module = Self(WireModule {
+        let wire = WireModule {
             schema: 1,
             semantics: if crate::float64::needed(&program) {
                 BINARY64_SEMANTICS
@@ -566,8 +566,13 @@ impl CheckedModule {
             }
             .into(),
             program,
-        });
-        module.bytes()?;
+        };
+        // Admission already has to encode the module to enforce MAX_BYTES.
+        // Keep only the digest on this immutable value. Each edit and decode
+        // goes through admission again, including all the checks below.
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(Self::encode(&wire)?);
+        let module = Self(wire, format!("{digest:x}"));
         crate::contracts::check(&module)?;
         crate::protocol::check_source(&module)?;
         Ok((module, reused))
@@ -624,7 +629,11 @@ impl CheckedModule {
     /// Compact declaration-order JSON; named maps are BTreeMaps. The format is
     /// versioned. Source whitespace and object-property order are not identities.
     pub fn bytes(&self) -> LangResult<Vec<u8>> {
-        let bytes = serde_json::to_vec(&self.0).map_err(|e| e.to_string())?;
+        Self::encode(&self.0)
+    }
+
+    fn encode(wire: &WireModule) -> LangResult<Vec<u8>> {
+        let bytes = serde_json::to_vec(wire).map_err(|e| e.to_string())?;
         if bytes.len() > MAX_BYTES {
             return Err("core module exceeds byte limit".into());
         }
@@ -632,8 +641,7 @@ impl CheckedModule {
     }
 
     pub fn identity(&self) -> LangResult<String> {
-        use sha2::{Digest, Sha256};
-        Ok(format!("{:x}", Sha256::digest(self.bytes()?)))
+        Ok(self.1.clone())
     }
 
     pub fn pure_program(&self) -> LangResult<&Program> {
@@ -1043,6 +1051,28 @@ fn control_needed(p: &Program) -> bool {
 #[cfg(test)]
 mod control_domain_tests {
     use super::*;
+    #[test]
+    fn identity_tracks_canonical_bytes_across_decode_and_recheck() {
+        use sha2::{Digest, Sha256};
+        let parse = |x| {
+            crate::syntax::parse(&format!("module Demo;fn value()->u32{{return {x};}}")).unwrap()
+        };
+        let first = CheckedModule::from_source(parse(1)).unwrap();
+        let mut bytes = first.bytes().unwrap();
+        let expected = format!("{:x}", Sha256::digest(&bytes));
+        bytes.push(b'\n');
+        let decoded = CheckedModule::from_bytes(&bytes).unwrap();
+        assert_eq!(first.identity().unwrap(), expected);
+        assert_eq!(decoded.clone().identity().unwrap(), expected);
+        let (after, _) = decoded.recheck(parse(2)).unwrap();
+        assert_ne!(after.identity().unwrap(), expected);
+        assert_eq!(
+            after.identity().unwrap(),
+            format!("{:x}", Sha256::digest(after.bytes().unwrap()))
+        );
+        assert_eq!(decoded.identity().unwrap(), expected);
+    }
+
     #[test]
     fn domain_marks_general_pure_control_without_relabelling_unchanged_actions() {
         let action = CheckedModule::from_source(

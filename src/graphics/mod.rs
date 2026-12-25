@@ -156,12 +156,40 @@ pub(crate) fn compile<'a>(units: impl Iterator<Item = Unit<'a>>) -> LangResult<O
         let mut names = BTreeSet::new();
         for region in unit.regions {
             let words = tokens(&unit.source[region.clone()], 8_000_000)?;
-            for pair in words.windows(2) {
-                if matches!(
-                    pair[0].text.as_str(),
-                    "fn" | "record" | "struct" | "const" | "alias"
-                ) {
-                    names.insert(pair[1].text.clone());
+            // Only declarations at the top of a graphics block are members.
+            // An imported texture or buffer resolves just like a function.
+            // Do not expose a field, parameter or function-local variable.
+            let mut depth = 0usize;
+            for (i, token) in words.iter().enumerate() {
+                let first = match token.text.as_str() {
+                    "{" => {
+                        depth += 1;
+                        continue;
+                    }
+                    "}" => {
+                        depth = depth.saturating_sub(1);
+                        continue;
+                    }
+                    _ if depth != 1 => continue,
+                    "fn" | "record" | "struct" | "const" | "alias" | "override" => i + 1,
+                    "var" if name(&words, i + 1) == "<" => {
+                        // WGSL var<address_space[, access_mode]> identifier.
+                        let Some(end) =
+                            (i + 2..words.len().min(i + 6)).find(|&j| name(&words, j) == ">")
+                        else {
+                            continue;
+                        };
+                        end + 1
+                    }
+                    "var" | "uniform" | "storage" | "texture" | "sampler"
+                        if name(&words, i + 2) == ":" =>
+                    {
+                        i + 1
+                    }
+                    _ => continue,
+                };
+                if let Some(member) = words.get(first) {
+                    names.insert(member.text.clone());
                 }
             }
         }

@@ -64,6 +64,14 @@ are logical IDs between 0 and 999, and may be sparse. The capacity of a
 pass depends on the resources it uses, even when other passes in the
 shader module use hundreds of distinct IDs.
 
+Graphics blocks can refer to a resource in an imported module by its
+qualified name. For example, after `import "sun.ink" as sun;`, a
+fragment in another module can call `textureLoad(sun.front, cell, 0)`
+using the texture declared in `sun.ink`. The compiler checks the name
+against the module's top-level declarations. Both modules use the same
+binding and its original slot. The pass still needs to declare that
+slot with the appropriate stage and resource kind.
+
 These frames use procedural vertices and color attachments. Use
 `std:depth` for a depth attachment shared by passes of the same extent.
 `depth.SizedFrame` accepts `depth.fixed("light", 1280, 1280, format)` alongside

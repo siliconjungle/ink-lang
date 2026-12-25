@@ -504,6 +504,43 @@ fn imported_graphics_have_checked_names() {
 }
 
 #[test]
+fn qualified_graphics_resources_are_visible_only_in_their_declaring_module() {
+    let tmp = Temp::new("resource-import");
+    let app = tmp.0.join("app.ink");
+    fs::write(
+        tmp.0.join("images.ink"),
+        r#"module Images;
+        graphics {
+            record Params { amount:Vec4<f32>, }
+            @group(0) @binding(0) texture atlas:Texture2D<f32>;
+            @group(0) @binding(1) sampler linear:Sampler;
+            @group(0) @binding(2) uniform config:Params;
+            @group(0) @binding(3) storage palette:Array<u32>;
+            @group(0) @binding(4) var<storage,read> offsets:Array<u32>;
+            fn local()->f32 {var inside=1.0;return inside;}
+        }"#,
+    )
+    .unwrap();
+    let src = r#"module Main;
+        import "./images.ink" as img;
+        graphics {
+            @group(0) @binding(5) texture different:Texture2D<f32>;
+            @fragment @location(0) fn tint()->Vec4<f32>{
+                let i=img.offsets[0u];
+                return textureSampleLevel(img.atlas,img.linear,Vec2<f32>(0.5),0.0)
+                    *img.config.amount*f32(img.palette[i]);
+            }
+        }"#;
+    let args = ["emit-shader", app.to_str().unwrap(), "--target", "wgsl"];
+    for invalid in ["different", "amount", "inside"] {
+        fs::write(&app, src.replace("img.atlas", &format!("img.{invalid}"))).unwrap();
+        reject(&args, &tmp.0.join(invalid), "unknown graphics member");
+    }
+    fs::write(&app, src).unwrap();
+    success(&args, &tmp.0.join("shader"));
+}
+
+#[test]
 fn shader_maps_cover_all_backends_and_real_entry_offsets() {
     use sha2::{Digest, Sha256};
     let tmp = Temp::new("shader-maps");
