@@ -16,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
-pub const HELP:&str="ink build-app SOURCE CONFIGURATION STEP --frame FUNCTION [--graphics SOURCE | --shader FILE] [--target web|native|all] [--web-cpu javascript|wasm32] [--web-transfer json|words] [--rust-borrow FUNCTION.PARAMETER,...] [--web-graphics both|webgpu|webgl2] [--source-map] [--cargo PATH] -o FRESH_DIRECTORY";
+pub const HELP:&str="ink build-app SOURCE CONFIGURATION STEP --frame FUNCTION [--graphics SOURCE | --shader FILE] [--target web|native|all] [--web-cpu javascript|wasm32] [--web-transfer json|words] [--native-typed] [--native-share-records MODULE.TYPE,...] [--rust-borrow FUNCTION.PARAMETER,...] [--rust-borrow-type MODULE.TYPE,...] [--web-graphics both|webgpu|webgl2] [--source-map] [--cargo PATH] -o FRESH_DIRECTORY";
 struct Request<'a> {
     source: &'a Path,
     config: &'a str,
@@ -26,8 +26,11 @@ struct Request<'a> {
     shader: Option<&'a Path>,
     web: bool,
     native: bool,
+    typed: bool,
+    shared_records: BTreeSet<&'a str>,
     source_map: bool,
     rust_borrows: BTreeSet<&'a str>,
+    borrow_types: BTreeSet<&'a str>,
     cpu: &'a str,
     transfer: &'a str,
     graphics_api: &'a str,
@@ -41,8 +44,16 @@ impl<'a> Request<'a> {
         };
         let mut options = BTreeMap::new();
         let mut source_map = false;
+        let mut typed = false;
         let mut rest = rest.iter();
         while let Some(key) = rest.next() {
+            if key == "--native-typed" {
+                if typed {
+                    return Err("repeated --native-typed".into());
+                }
+                typed = true;
+                continue;
+            }
             if key == "--source-map" && !source_map {
                 source_map = true;
                 continue;
@@ -57,6 +68,8 @@ impl<'a> Request<'a> {
                     | "--web-cpu"
                     | "--web-transfer"
                     | "--rust-borrow"
+                    | "--rust-borrow-type"
+                    | "--native-share-records"
                     | "--web-graphics"
                     | "--cargo"
                     | "-o"
@@ -80,6 +93,20 @@ impl<'a> Request<'a> {
         {
             return Err(HELP.into());
         }
+        if typed && (target == "web" || source_map) {
+            return Err("--native-typed requires a native output without --source-map".into());
+        }
+        let mut shared_records = BTreeSet::new();
+        if let Some(list) = get("--native-share-records") {
+            if !typed {
+                return Err("--native-share-records requires --native-typed".into());
+            }
+            for name in list.split(',') {
+                if name.is_empty() || !shared_records.insert(name) {
+                    return Err("empty or duplicate --native-share-records".into());
+                }
+            }
+        }
         let mut rust_borrows = BTreeSet::new();
         if let Some(list) = get("--rust-borrow") {
             if target == "web" && cpu != "wasm32" {
@@ -91,8 +118,22 @@ impl<'a> Request<'a> {
                 }
             }
         }
+        let mut borrow_types = BTreeSet::new();
+        if let Some(list) = get("--rust-borrow-type") {
+            if target == "web" && cpu != "wasm32" {
+                return Err("--rust-borrow-type needs a Rust or Rust-Wasm target".into());
+            }
+            for name in list.split(',') {
+                if name.is_empty() || !borrow_types.insert(name) {
+                    return Err("empty or duplicate --rust-borrow-type".into());
+                }
+            }
+        }
         Ok(Self {
+            typed,
+            shared_records,
             rust_borrows,
+            borrow_types,
             source: Path::new(source),
             config,
             step,
@@ -186,6 +227,32 @@ struct Files {
     hashes: BTreeSet<String>,
 }
 
+// On APFS the staging directory can own an independent copy without writing
+// hundreds of MiB of identical data per build. Clone the open file descriptor
+// and hash the staged image. Unsupported volumes use the streaming path.
+#[cfg(target_os = "macos")]
+fn clone_buffer(input: &fs::File, destination: &Path) -> bool {
+    use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+    let Ok(path) = std::ffi::CString::new(destination.as_os_str().as_bytes()) else {
+        return false;
+    };
+    const CLONE_NOOWNERCOPY: u32 = 0x0002;
+    // SAFETY: both the borrowed file and the NUL terminated path live across
+    // the call. fclonefileat requires a fresh destination and retains neither.
+    unsafe {
+        libc::fclonefileat(
+            input.as_raw_fd(),
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            CLONE_NOOWNERCOPY,
+        ) == 0
+    }
+}
+#[cfg(not(target_os = "macos"))]
+fn clone_buffer(_: &fs::File, _: &Path) -> bool {
+    false
+}
+
 impl Files {
     /// Hash precisely the bytes sent to staging, even when the asset changes
     /// during a build. Files enter the published bundle only on stage.finish.
@@ -224,7 +291,13 @@ impl Files {
         }
 
         let pending = directory.join(".pending");
-        let mut output = fs::File::create_new(&pending).map_err(io)?;
+        let mut output =
+            if kind == "buffer" && size >= CHUNK_BYTES && clone_buffer(&input, &pending) {
+                input = fs::File::open(&pending).map_err(io)?;
+                None
+            } else {
+                Some(fs::File::create_new(&pending).map_err(io)?)
+            };
         let audio = kind == "audio";
         let mut scratch = vec![0; if audio { size } else { size.min(CHUNK_BYTES) }];
         let mut full = Sha256::new();
@@ -233,7 +306,9 @@ impl Files {
             let start = if audio { offset } else { 0 };
             let bytes = &mut scratch[start..start + (size - offset).min(CHUNK_BYTES)];
             input.read_exact(bytes).map_err(io)?;
-            output.write_all(bytes).map_err(io)?;
+            if let Some(output) = &mut output {
+                output.write_all(bytes).map_err(io)?;
+            }
             full.update(&*bytes);
             chunks.push(format!("{:x}", Sha256::digest(&*bytes)));
         }
@@ -441,7 +516,7 @@ fn debug_map(out: &Path, relative: &str) -> LangResult<()> {
 // allowed, including for dynamic calls or cross-target save bytes.
 fn requested_borrows(
     module: &CheckedModule,
-    names: &BTreeSet<&str>,
+    names: &BTreeSet<String>,
 ) -> LangResult<Option<crate::planning::CheckedPlan>> {
     use crate::{physical, planning};
     if names.is_empty() {
@@ -473,12 +548,74 @@ fn requested_borrows(
     planning::check(module, &packet).map(Some)
 }
 
+/// Expand requested nominal types using the same typed-site allowlist as
+/// explicit parameters. No recursion or ownership permission follows from
+/// the type name. Persist the actual sites for replay.
+fn borrow_parameters(
+    module: &CheckedModule,
+    types: &modules::SourceTypeNames,
+    explicit: &BTreeSet<&str>,
+    selectors: &BTreeSet<&str>,
+) -> LangResult<BTreeSet<String>> {
+    let mut parameters = explicit
+        .iter()
+        .map(|s| s.to_string())
+        .collect::<BTreeSet<_>>();
+    if selectors.is_empty() {
+        return Ok(parameters);
+    }
+    let carriers = crate::physical::parameter_read_sites(module)?;
+    let mut requested = BTreeMap::new();
+    for name in selectors {
+        let linked = types
+            .resolve(name)
+            .ok_or_else(|| format!("unknown --rust-borrow-type {name}, expected MODULE.TYPE"))?;
+        requested.insert(linked, (name, false));
+    }
+    for function in &module.program().functions {
+        for (parameter, ty) in &function.params {
+            let Type::Named(ty) = ty else { continue };
+            let Some((_, used)) = requested.get_mut(ty.as_str()) else {
+                continue;
+            };
+            let id = crate::physical::parameter_read_site(&function.name, parameter)?;
+            if carriers.contains(&id) {
+                *used = true;
+                parameters.insert(format!("{}.{parameter}", function.name));
+            }
+        }
+    }
+    for (_, (name, used)) in requested {
+        if !used {
+            return Err(format!("no eligible immutable parameter of type {name}"));
+        }
+    }
+    Ok(parameters)
+}
+
 pub fn command(args: &[String]) -> LangResult<()> {
     let req = Request::parse(args)?;
     let loaded = modules::load(req.source)?;
     let module = CheckedModule::from_source(loaded.program)?;
     let timed = verify_entries(&module, &loaded.files, &req)?;
-    let plan = requested_borrows(&module, &req.rust_borrows)?;
+    let parameters = borrow_parameters(
+        &module,
+        &loaded.type_names,
+        &req.rust_borrows,
+        &req.borrow_types,
+    )?;
+    let plan = requested_borrows(&module, &parameters)?;
+    let mut shared = BTreeSet::new();
+    for name in &req.shared_records {
+        let linked = loaded
+            .type_names
+            .resolve(name)
+            .ok_or_else(|| format!("unknown --native-share-records type {name}"))?;
+        if name.starts_with("Ink.Application.") || !module.program().records.contains_key(linked) {
+            return Err(format!("expected a private native record {name}"));
+        }
+        shared.insert(linked.to_owned());
+    }
     let rust_project = || match &plan {
         Some(plan) => state_native::project_planned(plan),
         None => state_native::project_checked(&module, state_native::TableStorage::Ordered),
@@ -531,8 +668,11 @@ pub fn command(args: &[String]) -> LangResult<()> {
             .iter()
             .chain(external.iter().flat_map(|m| m.files.iter())),
     )?;
-    let frame = render::checked_frame(&module, req.frame, &shader.wgsl)?;
+    let mut frame = render::checked_frame(&module, req.frame, &shader.wgsl)?;
     validate_buffers(&frame, shader, &files)?;
+    if req.typed {
+        render::prepare_instances(&mut frame,shader)?;
+    }
     let selected: BTreeSet<String> = std::iter::once(&frame)
         .chain(frame.fallback.as_deref())
         .flat_map(|f| f.passes.iter())
@@ -549,7 +689,10 @@ pub fn command(args: &[String]) -> LangResult<()> {
         "shader_sha256":shader.identity(),"shader_origins":shader.origins});
     if let Some(plan) = &plan {
         let physical = plan.physical().ok_or("missing physical borrow plan")?;
-        manifest["rust_borrows"] = json!({"parameters":req.rust_borrows,"plan":physical.plan()});
+        manifest["rust_borrows"] = json!({"parameters":parameters,"plan":physical.plan()});
+    }
+    if req.typed {
+        manifest["native_typed"] = json!({"shared_records":req.shared_records,"buffers":"assets"});
     }
     let descriptor = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
     write(out, "app.json", &descriptor)?;
@@ -617,7 +760,16 @@ pub fn command(args: &[String]) -> LangResult<()> {
             }
         }
     }
-    if req.native {
+    if req.typed {
+        let mut model = ink_lowering_rust::native_app::project(&module, plan.as_ref(), &shared)?;
+        model
+            .source
+            .push_str(&loaded.type_names.rust_exports(module.program()));
+        // The generated project owns its inputs. Release the checked trees
+        // and linked shader before rustc starts its own memory-intensive work.
+        drop((plan, module, external_module, external, raw, loaded.graphics, loaded.files));
+        runtime::application::emit_typed_native(out, req.step, timed, &req.cargo, model)?;
+    } else if req.native {
         let project = out.join("native");
         let mut model = rust_project()?;
         model

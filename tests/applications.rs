@@ -689,3 +689,111 @@ fn sparse_shader_bindings_have_portable_per_entry_layouts() {
     fs::write(&file, src.replace("999", "1000")).unwrap();
     reject(&["build-render", source, "frame"], &tmp.0.join("too-wide"), "invalid render binding 1000");
 }
+
+#[test]
+fn native_application_types_resolve_before_staging() {
+    let tmp = Temp::new("typed");
+    let mut args = web(ESTUARY);
+    let web_only = [&args[..], &["--native-typed"]].concat();
+    reject(&web_only, &tmp.0.join("web"), "requires a native output");
+    args[7] = "native";
+    for (extra, message) in [
+        (vec!["--native-typed", "--source-map"], "without --source-map"),
+        (vec!["--native-typed", "--native-typed"], "repeated --native-typed"),
+        (vec!["--native-share-records", "Estuary.Session"], "requires --native-typed"),
+        (vec!["--rust-borrow-type", "Unknown.Session"], "unknown --rust-borrow-type"),
+        (vec!["--rust-borrow-type", "Estuary.Session,"], "empty or duplicate"),
+        (vec!["--native-typed", "--native-share-records", "Unknown.Session"], "unknown --native-share-records"),
+        (vec!["--native-typed", "--native-share-records", "Estuary.Session,Estuary.Session"], "empty or duplicate"),
+    ] {
+        reject(&[&args[..], &extra].concat(), &tmp.0.join("invalid"), message);
+    }
+}
+
+#[test]
+fn native_instance_preparation_checks_storage_and_keeps_original_entries() {
+    let tmp = Temp::new("instances");
+    let source = tmp.0.join("estuary.ink");
+    let original = fs::read_to_string(ESTUARY).unwrap();
+    for file in ["field.bin", "chime.wav"] {
+        fs::copy(Path::new(ESTUARY).with_file_name(file), tmp.0.join(file)).unwrap();
+    }
+    let mut args = web(source.to_str().unwrap()).to_vec();
+    args[7] = "native";
+    args.extend(["--native-typed", "--native-share-records", "Estuary.Session",
+                 "--rust-borrow-type", "Estuary.Session"]);
+    let stage = r#"
+graphics {
+    @group(0) @binding(200) var<storage,read_write> stageOut:Array<Vec4<f32>,2>;
+    @group(0) @binding(201) storage stageIn:Array<Vec4<f32>,2>;
+    @compute @workgroup_size(1,1,1)
+    fn prepare_screen(@builtin(global_invocation_id) invocation:Vec3<u32>) {
+        stageOut[invocation.x]=Vec4<f32>(2.0,2.0,0.0,1.0);
+    }
+    @vertex @builtin(position)
+    fn prepared_screen(@builtin(vertex_index) i:u32,@builtin(instance_index) j:u32)->Vec4<f32> {
+        let x=f32((i << 1u) & 2u);
+        let y=f32(i & 2u);
+        let scale=stageIn[j];
+        return Vec4<f32>(x*scale.x-1.0,y*scale.y-1.0,scale.z,scale.w);
+    }
+}
+"#;
+    for (from, to, err) in [
+        ("fn prepared_screen", "fn alternate", "expected both prepare_screen"),
+        ("size(1,1,1)", "size(1,2,1)", "fixed 1D workgroup"),
+        ("stageIn:Array<Vec4<f32>,2>", "stageIn:Array<Vec4<f32>,3>", "same instance array type"),
+    ] {
+        fs::write(&source, original.clone() + &stage.replace(from, to)).unwrap();
+        reject(&args, &tmp.0.join("invalid"), err);
+    }
+
+    for (entries, message) in [
+        (
+            stage.replace("prepared_screen", "banked_screen")
+                .replace("stageIn[j]", "Vec4<f32>(2.0,2.0,0.0,1.0)"),
+            "four-vertex triangle strip",
+        ),
+        (
+            stage.replace("prepare_screen", "index_screen")
+                .replace("prepared_screen", "indexed_screen"),
+            "fixed array of u32 triangle indices",
+        ),
+        (
+            stage.replace("prepare_screen", "bake_present")
+                .replace("prepared_screen", "cached_present")
+                .replace("@vertex @builtin(position)", "@fragment @location(0)")
+                .replace("@builtin(vertex_index) i:u32,@builtin(instance_index) j:u32",
+                         "@builtin(position) p:Vec4<f32>")
+                .replace("let x=f32", "let i=u32(p.x); let j=0u; let x=f32")
+                .replace("stageOut[invocation.x]=Vec4<f32>(2.0,2.0,0.0,1.0)",
+                         "stageOut[invocation.x]=textureLoad(layer,Vec2<i32>(0),0)"),
+            "depend only on uploaded buffers",
+        ),
+    ] {
+        fs::write(&source, original.clone() + &entries).unwrap();
+        reject(&args, &tmp.0.join("invalid"), message);
+    }
+    if std::env::var_os("INK_TEST_NATIVE").is_none() {
+        return;
+    }
+    fs::write(&source, original + stage).unwrap();
+    let out = tmp.0.join("game");
+    success(&args, &out);
+    let app = json(out.join("app.json"));
+    assert_eq!(app["native_typed"]["shared_records"][0], "Estuary.Session");
+    assert_eq!(app["rust_borrows"]["parameters"].as_array().unwrap().len(), 4);
+    let plan = json(out.join("native/src/frame.json"));
+    for pass in plan["passes"].as_array().unwrap() {
+        assert_eq!(pass["vertex"], "screen");
+        assert_eq!(pass["prepare"]["kernel"], "prepare_screen");
+        assert_eq!(pass["prepare"]["stride"], 16);
+        assert_eq!(pass["prepare"]["capacity"], 2);
+    }
+    let code = fs::read_to_string(out.join("native/src/lib.rs")).unwrap();
+    assert!(!code.contains("call_json("));
+    let data = fs::read_to_string(out.join("native/inkdata/lib.rs")).unwrap();
+    assert!(data.contains("pub type l_Session=InkShared<InkFields_Session>"));
+    assert!(out.join("native/inkbatch0/lib.rs").is_file());
+    assert!(out.join("native/src/initial-state.rs").is_file());
+}

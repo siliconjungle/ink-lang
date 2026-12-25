@@ -104,3 +104,53 @@ numerics differ from ordinary exact CPU arithmetic; conversion between them is
 not an implicit rewrite. General quality/refinement proofs, automatic joint
 CPU/GPU/layout/boundary selection and rendering/learning integration remain open.
 A passing frame fixture is not complete application or performance acceptance.
+
+## Optional native drawing paths
+
+A typed native build recognises a pair of additional graphics entries for
+a vertex function `blade`. Their names are `prepare_blade` (compute) and
+`prepared_blade` (vertex). The original entry stays in the render graph.
+Both vertices must return the same type. Provide both entries together.
+
+* Give the compute entry a fixed, one-dimensional workgroup of 1 to 256
+  invocations. The host rounds the active instance count up to whole
+  workgroups. Guard excess invocations. Write every field the vertex entry
+  reads for each active instance, including hidden instances.
+* Use the existing pass inputs and one fixed-size scratch array in group
+  zero. Declare a read-write binding for the compute entry and a separate
+  read-only binding of the identical array type for the vertex entry.
+  The host binds the same allocation at those two slots.
+* Storage is limited to 128 MiB per pass and 256 MiB per frame and must fit
+  the device and dispatch limits. The ordinary draw handles larger instance
+  counts and devices without the required resources. WebGL2 applications
+  must use graphics source without writable storage.
+
+Compilation checks resource interfaces. The author must check that both
+paths produce the same image and that the saved work exceeds the cost of
+the dispatch, scratch storage and repeated vertex reads.
+
+For four-vertex triangle strips, `banked_blade` lets one indexed draw cover
+16,384 ordered quads per instance. Its arguments are the vertex index and
+the bank index. The corner is `i & 3u` and the original instance is
+`(bank << 14u) + (i >> 2u)`. The host issues a shorter draw for a partial
+bank. If the vertex also uses instance preparation, supply
+`banked_prepared_blade` with the same resources as `prepared_blade`.
+
+A triangle list can use an `index_model` compute entry and an
+`indexed_model` vertex in place of the `model` vertex. Write a fixed
+array of u32 indices, one row of the original vertex count per instance.
+The invocation's x coordinate is the corner and y is the instance number.
+Guard excess x lanes when the row width does not divide evenly into
+workgroups. The vertex index must encode everything needed to reconstruct
+the vertex, including its original instance. Share a vertex only where all
+attributes agree. The host reads this array directly as an index buffer.
+
+For a fragment named `grass`, `bake_grass` and `cached_grass` can prepare
+a lookup table with the same two-binding convention as instance preparation.
+The compute entry runs across the entire fixed array, independent of the
+instance count. It may read uploaded buffers. Render textures are excluded.
+The application host rebuilds the table on first use, after a write to any
+of those buffers, and after recovery. Other wgpu hosts can opt into reuse
+by calling `track_writes()` on the bindings and `invalidate(name)` after
+each write, including updates between presentations. Without tracking,
+each draw computes the table. A pass may select one compute entry pair.

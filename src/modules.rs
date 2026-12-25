@@ -127,6 +127,16 @@ pub struct SourceTypeNames {
 }
 
 impl SourceTypeNames {
+    /// Resolve an authored module path after linking. A type may have a
+    /// different identifier in the executable than in its declaring module.
+    pub(crate) fn resolve(&self, path: &str) -> Option<&str> {
+        let (module, name) = path.rsplit_once('.')?;
+        let namespace = module
+            .split('.')
+            .try_fold(self, |ns, part| ns.modules.get(part))?;
+        namespace.types.get(name).map(String::as_str)
+    }
+
     fn insert(&mut self, module: &str, name: String, linked: String) {
         let mut namespace = self;
         for part in module.split('.') {

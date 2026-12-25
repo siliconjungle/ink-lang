@@ -58,6 +58,10 @@ pub enum TextureFormat {
 pub struct Pass {
     pub vertex: String,
     pub fragment: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepare: Option<InstanceStage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quad_vertex: Option<String>,
     pub topology: Topology,
     pub blend: bool,
     pub attachments: Vec<Attachment>,
@@ -67,6 +71,32 @@ pub struct Pass {
     pub depth: Depth,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub viewport: Option<Viewport>,
+}
+
+/// Derived by the shader checker from the paired entry points. Never
+/// supplied by the application frame description.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstanceStage {
+    pub kernel: String,
+    pub entry: String,
+    pub workgroup: u32,
+    pub capacity: u32,
+    pub stride: u32,
+    pub write: u32,
+    pub output: PreparedOutput,
+    pub raster_storage: u32,
+    pub inputs: Vec<u32>,
+    pub draw_inputs: Vec<u32>,
+}
+
+/// Attribute and cached fragment variants name the read-only binding.
+/// Hardware indices have no shader read binding.
+#[derive(Clone, Copy, Deserialize, Serialize)]
+pub enum PreparedOutput {
+    Vertex(u32),
+    Indices,
+    Fragment(u32),
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]

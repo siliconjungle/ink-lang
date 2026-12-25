@@ -83,6 +83,33 @@ single prior frame. Reusing a reference avoids requesting 4,096 copies of that
 16 KiB input. The [timing and device guide](application-targets.md#estuary)
 repeats the comparison on both targets. Measure each workload independently.
 
+## Building a large native application
+
+A trusted application can use the typed Rust entry points directly. This
+example selects the immutable Session parameters by their source type.
+
+```sh
+ink build-app examples/graphics/estuary.ink configuration step --frame frame \
+  --target native --native-typed --rust-borrow-type Estuary.Session \
+  --native-share-records Estuary.Session -o build/typed-estuary
+```
+
+`--rust-borrow-type` accepts comma-separated module-qualified types. Only
+parameters eligible for checked shared reads are selected. A type with no
+eligible parameter is an error. The receipt lists the actual parameters.
+
+`--native-typed` splits helpers into library crates, keeps recursive functions
+together and omits the dynamic invocation API. The host still has typed
+actions, snapshots, events and replay. Use a native or combined target without
+source maps. Writable graphics buffers start from the content-addressed files
+in the application package. Keep the assets with the executable. Startup and
+device recovery check the declared lengths and digests.
+
+`--native-share-records` requires this mode. It gives the selected immutable
+application records shared storage on native builds. Equality, snapshots and
+state transitions retain value semantics. Use this for large, frequently
+copied records. Sharing small records can cost more than copying them.
+
 ## Debugging generated code
 
 Pass `--source-map` to place [source maps](development-tools.md#source-maps)

@@ -9,6 +9,9 @@ use std::{
 
 #[path = "../hosts/render/schema.rs"]
 pub(crate) mod schema;
+#[path = "render_instances.rs"]
+mod instances;
+pub(crate) use instances::prepare_instances;
 use schema::{Depth, Extent, Frame, Pass, Resource};
 
 #[derive(serde::Deserialize)]
@@ -143,6 +146,9 @@ fn check_frame(frame: &Frame, module: &naga::Module, info: &naga::valid::ModuleI
     let mut buffer_kinds = BTreeMap::new();
     let mut depth_ready = BTreeSet::new();
     for pass in &frame.passes {
+        if pass.prepare.is_some() || pass.quad_vertex.is_some() {
+            return Err("instance stages must come from checked graphics entries".into());
+        }
         check_shader(pass, module, info)?;
         let mut targets = BTreeSet::new();
         if pass.attachments.is_empty() || pass.attachments.len() > 4 || pass.bindings.len() > 16 {
