@@ -208,3 +208,16 @@ index buffer only when their kernel, input bindings, vertex and instance
 counts, and packed count source match. Each pass still uses its own
 vertex shader inputs, so a moving light can reuse an unchanged mesh
 index buffer while generating new shadow coordinates.
+
+To use one prepared vertex table for multiple views, name the compute
+entry `prepare_body` and the vertex entries `prepared_silhouette_using_body`
+and `prepared_clothing_using_body`. Here `silhouette` and `clothing` are
+the original vertex entries. The compiler checks each view independently.
+The prepared result has to match the original result for that view. Use
+either the shared name or the ordinary per-entry name, never both.
+
+With tracking, views using the same kernel, uploaded input bindings,
+table size and draw counts share one allocation and one dispatch until
+an input changes. A different packed count source, texture inputs or a
+visibility mask keep the tables separate. Each view still counts towards
+the frame storage budget, including on devices without sharing.

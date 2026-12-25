@@ -568,7 +568,7 @@ impl RenderFrame {
             }))
         }).collect::<Result<Vec<_>, String>>()?;
         let mut dependencies = Vec::new();
-        let mut index_streams = BTreeMap::new();
+        let mut shared_streams = BTreeMap::new();
         let prepared = self.passes.iter().enumerate().map(|(index, pass)| {
             let Some(stage) = &pass.prepare else { return Ok(None); };
             let plan = &stage.plan;
@@ -595,13 +595,15 @@ impl RenderFrame {
                 });
                 (scratch, Arc::new(AtomicU32::new(0)))
             };
-            // Multiple views can share one index stream in the same set
-            // of application bindings. Distinct counters and inputs stay
-            // separate, even if both passes use the same vertex entry.
-            let (scratch, prepared_count) = if indexed && reusable {
+            // Matching views can share an index stream or a vertex table.
+            // Compacted quads also produce a mask and indirect draw command.
+            // Those stay local to each view, as do texture-dependent stages.
+            let share_vertex = matches!(plan.output, PreparedOutput::Vertex(_)) && stage.scan.is_none();
+            let (scratch, prepared_count) = if (indexed || share_vertex) && reusable {
                 let slots: Vec<_> = inputs.iter().map(|b| (b.slot, &b.source)).collect();
-                let key = (&plan.kernel, slots, pass.draw.vertices, pass.draw.instances, &pass.draw.packed_count);
-                index_streams.entry(key).or_insert_with(allocate).clone()
+                let key = (&plan.kernel, slots, indexed, plan.stride, plan.capacity,
+                           pass.draw.vertices, pass.draw.instances, &pass.draw.packed_count);
+                shared_streams.entry(key).or_insert_with(allocate).clone()
             } else {
                 allocate()
             };

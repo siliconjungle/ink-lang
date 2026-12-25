@@ -60,8 +60,29 @@ fn stage(shader: &Program, pass: &Pass) -> LangResult<Option<InstanceStage>> {
         } else {
             &pass.fragment
         };
-        let kernel = format!("{a}_{key}");
-        let entry = format!("{b}_{key}");
+        let mut kernel = format!("{a}_{key}");
+        let mut entry = format!("{b}_{key}");
+        // Several vertex entries (for example, a shadow and a colour
+        // pass) can consume one computation on the same instance stream.
+        // Each pass still validates the kernel against its own inputs.
+        if a == "prepare" {
+            let prefix = format!("{entry}_using_");
+            let mut shared = shader.module.entry_points.iter().filter(|e| {
+                e.stage == stage && e.name.starts_with(&prefix)
+            });
+            if let Some(candidate) = shared.next() {
+                let suffix = &candidate.name[prefix.len()..];
+                if suffix.is_empty()
+                    || shared.next().is_some()
+                    || find(shader, &entry, stage).is_some()
+                    || find(shader, &kernel, ShaderStage::Compute).is_some()
+                {
+                    return Err(format!("ambiguous shared preparation for {key}"));
+                }
+                kernel = format!("prepare_{suffix}");
+                entry.clone_from(&candidate.name);
+            }
+        }
         match (
             find(shader, &kernel, ShaderStage::Compute),
             find(shader, &entry, stage),

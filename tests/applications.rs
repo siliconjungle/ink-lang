@@ -750,6 +750,21 @@ graphics {
 
     for (entries, message) in [
         (
+            stage.replace("prepared_screen", "prepared_screen_using_corners"),
+            "ambiguous shared preparation for screen",
+        ),
+        (
+            stage.replace("prepare_screen", "prepare_unused")
+                .replace("prepared_screen", "prepared_screen_using_corners"),
+            "expected both prepare_corners and prepared_screen_using_corners",
+        ),
+        (
+            stage.replace("prepare_screen", "prepare_corners")
+                .replace("prepared_screen", "prepared_screen_using_corners")
+                .replace("stageIn:Array<Vec4<f32>,2>", "stageIn:Array<Vec4<f32>,3>"),
+            "same instance array type",
+        ),
+        (
             stage.replace("prepared_screen", "banked_screen")
                 .replace("stageIn[j]", "Vec4<f32>(2.0,2.0,0.0,1.0)"),
             "four-vertex triangle strip",
@@ -777,7 +792,7 @@ graphics {
     if std::env::var_os("INK_TEST_NATIVE").is_none() {
         return;
     }
-    fs::write(&source, original + stage).unwrap();
+    fs::write(&source, original.clone() + stage).unwrap();
     let out = tmp.0.join("game");
     success(&args, &out);
     let app = json(out.join("app.json"));
@@ -796,6 +811,32 @@ graphics {
     assert!(data.contains("pub type l_Session=InkShared<InkFields_Session>"));
     assert!(out.join("native/inkbatch0/lib.rs").is_file());
     assert!(out.join("native/src/initial-state.rs").is_file());
+
+    let shared = stage.replace("prepare_screen", "prepare_corners")
+        .replace("prepared_screen", "prepared_screen_using_corners");
+    let mirror = r#"
+graphics {
+    @vertex @builtin(position)
+    fn mirror(@builtin(vertex_index) i:u32)->Vec4<f32> {
+        return Vec4<f32>(f32((i << 1u)&2u)*2.0-1.0,f32(i&2u)*2.0-1.0,0.0,1.0);
+    }
+    @vertex @builtin(position)
+    fn prepared_mirror_using_corners(@builtin(vertex_index) i:u32,@builtin(instance_index) j:u32)->Vec4<f32> {
+        let s=stageIn[j];
+        return Vec4<f32>(f32((i << 1u)&2u)*s.x-1.0,f32(i&2u)*s.y-1.0,s.z,s.w);
+    }
+}
+"#;
+    let views = original.replace(r#"vertex:"screen",fragment:"present""#,
+                                 r#"vertex:"mirror",fragment:"present""#);
+    fs::write(&source, views + &shared + mirror).unwrap();
+    let out = tmp.0.join("shared");
+    success(&args, &out);
+    let plan = json(out.join("native/src/frame.json"));
+    assert_eq!(plan["passes"][0]["prepare"]["kernel"], "prepare_corners");
+    assert_eq!(plan["passes"][1]["prepare"]["kernel"], "prepare_corners");
+    assert_eq!(plan["passes"][0]["prepare"]["entry"], "prepared_screen_using_corners");
+    assert_eq!(plan["passes"][1]["prepare"]["entry"], "prepared_mirror_using_corners");
 }
 
 #[test]
