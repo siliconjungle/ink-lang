@@ -144,6 +144,17 @@ the bank index. The corner is `i & 3u` and the original instance is
 bank. If the vertex also uses instance preparation, supply
 `banked_prepared_blade` with the same resources as `prepared_blade`.
 
+For an opaque terrain pass that clears depth, use `backdrop_land` in
+place of `banked_land` to let native renderers paint visible ground last.
+The entry uses the same corner and bank arguments. Keep the source
+`land` vertex for other targets. Every visible terrain fragment must
+have a stored depth strictly below the far clear value of 1. The host
+uses strict depth comparison and reverses triangle submission, including
+both triangles in each strip. This preserves the winner at equal depth.
+It moves the terrain only past consecutive opaque depth writers that
+load the same attachments. Fragment caches are compatible. Vertex,
+visibility and index preparation require the ordinary banked entry.
+
 A triangle list can use an `index_model` compute entry and an
 `indexed_model` vertex in place of the `model` vertex. Write a fixed
 array of u32 indices, one row of the original vertex count per instance.

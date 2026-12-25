@@ -1024,6 +1024,52 @@ graphics {
 }
 
 #[test]
+fn native_backdrops_require_opaque_depth_clearing_strips() {
+    let tmp = Temp::new("backdrop");
+    let source = tmp.0.join("estuary.ink");
+    for file in ["field.bin", "chime.wav"] {
+        fs::copy(Path::new(ESTUARY).with_file_name(file), tmp.0.join(file)).unwrap();
+    }
+    let mut args = web(source.to_str().unwrap()).to_vec();
+    args[7] = "native";
+    args.push("--native-typed");
+    let entry = r#"
+graphics {
+    @vertex @builtin(position)
+    fn backdrop_screen(@builtin(vertex_index) c:u32,@builtin(instance_index) b:u32)->Vec4<f32> {
+        return Vec4<f32>(f32(c&1u)*2.0-1.0,f32((c>>1u)&1u)*2.0-1.0,0.0,1.0);
+    }
+}
+"#;
+    let game = fs::read_to_string(ESTUARY).unwrap()
+        .replace("module Estuary;", "module Estuary; import \"std:depth\" as depthPass;")
+        .replace("render.Frame", "depthPass.Frame")
+        .replace("passes:[fill,copy]",
+            "passes:[depthPass.layer(fill,depthPass.Depth.Clear),depthPass.layer(copy,depthPass.Depth.Clear)]")
+        .replace("Topology.Triangles", "Topology.TriangleStrip")
+        .replace("direct(3,1)", "direct(4,1)")
+        .replace("x*2.0-1.0,y*2.0-1.0", "x-1.0,y-1.0") + entry;
+    for (bad, phrase) in [
+        (game.replace("blend:false", "blend:true"), "opaque depth clear"),
+        (game.replace("Depth.Clear", "Depth.Disabled"), "opaque depth clear"),
+        (game.replace("direct(4,1)", "direct(5,1)"), "four-vertex triangle strip"),
+        (game.clone() + &entry.replace("backdrop_screen", "banked_screen"), "both banked and backdrop"),
+    ] {
+        fs::write(&source, bad).unwrap();
+        reject(&args, &tmp.0.join("invalid"), phrase);
+    }
+    if std::env::var_os("INK_TEST_NATIVE").is_some() {
+        fs::write(&source, game).unwrap();
+        let out = tmp.0.join("game");
+        success(&args, &out);
+        let plan = json(out.join("native/src/frame.json"));
+        for pass in plan["passes"].as_array().unwrap() {
+            assert_eq!(pass["quad_vertex"], "backdrop_screen");
+        }
+    }
+}
+
+#[test]
 fn native_ordered_quads_and_storage_expansions_use_checked_bindings() {
     let tmp = Temp::new("ordered-quads");
     let source = tmp.0.join("estuary.ink");

@@ -19,8 +19,17 @@ fn find(shader: &Program, name: &str, stage: ShaderStage) -> Option<usize> {
 
 // A banked vertex receives a corner address in a 16-bit index buffer
 // and a bank number. It must expose the original render interface.
-fn quad(shader: &Program, original: &str) -> LangResult<Option<String>> {
-    let name = format!("banked_{original}");
+fn quad(shader: &Program, original: &str, allow_backdrop: bool) -> LangResult<Option<String>> {
+    let mut name = format!("banked_{original}");
+    if allow_backdrop {
+        let backdrop = format!("backdrop_{original}");
+        if find(shader, &backdrop, ShaderStage::Vertex).is_some() {
+            if find(shader, &name, ShaderStage::Vertex).is_some() {
+                return Err(format!("{original} has both banked and backdrop vertices"));
+            }
+            name = backdrop;
+        }
+    }
     let Some(index) = find(shader, &name, ShaderStage::Vertex) else {
         return Ok(None);
     };
@@ -294,7 +303,7 @@ fn stage(
             );
         }
         let vertex = if !cached && pass.quad_vertex.is_some() {
-            let name = quad(shader, &vertex)?
+            let name = quad(shader, &vertex, false)?
                 .ok_or("banked instance preparation needs a banked prepared vertex")?;
             // Automatic bind group layouts must stay identical.
             let bank = find(shader, &name, ShaderStage::Vertex).unwrap();
@@ -498,15 +507,21 @@ pub(crate) fn prepare_instances(frame: &mut Frame, shader: &Program) -> LangResu
         return Err("frame expansion storage budget exceeded".into());
     }
     for pass in &mut frame.passes {
-        pass.quad_vertex = quad(shader, &pass.vertex)?;
+        pass.quad_vertex = quad(shader, &pass.vertex, true)?;
         if pass.quad_vertex.is_some()
             && (pass.draw.vertices != 4
                 || !matches!(pass.topology, super::schema::Topology::TriangleStrip))
         {
             return Err("banked vertices require a four-vertex triangle strip".into());
         }
+        if pass.backdrop() && (pass.blend || pass.depth != super::schema::Depth::Clear) {
+            return Err("a backdrop requires an opaque depth clear".into());
+        }
         let info = stage(shader, pass, &frame.expansions)?;
         if let Some(s) = &info {
+            if pass.backdrop() && !matches!(s.output, super::schema::PreparedOutput::Fragment(_)) {
+                return Err("a backdrop requires the original quad stream".into());
+            }
             used += u64::from(s.capacity) * u64::from(s.stride);
             if s.visibility.is_some() {
                 // Two bit/offset arrays and room for a padded quad stream.

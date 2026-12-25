@@ -101,20 +101,39 @@ struct InstanceBindings {
 // Preserve winding and primitive order. The last index fits in a u16.
 const QUADS: u32 = 1 << 14;
 
-fn quad_indices() -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(QUADS as usize * 12);
+fn quad_indices(backdrops: bool) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(QUADS as usize * if backdrops { 24 } else { 12 });
     for quad in 0..QUADS {
         let n = (4 * quad) as u16;
         for corner in [n, n + 1, n + 2, n + 2, n + 1, n + 3] {
             bytes.extend_from_slice(&corner.to_le_bytes());
         }
     }
+    // Reverse the order of triangles, keeping the original vertices in
+    // each triangle. This preserves winding, interpolation and flat values.
+    if backdrops {
+        for quad in (0..QUADS).rev() {
+            let n = (4 * quad) as u16;
+            for corner in [n + 2, n + 1, n + 3, n, n + 1, n + 2] {
+                bytes.extend_from_slice(&corner.to_le_bytes());
+            }
+        }
+    }
     bytes
 }
 
-fn draw_quads(raster: &mut wgpu::RenderPass<'_>, indices: &wgpu::Buffer, n: u32) {
+fn draw_quads(raster: &mut wgpu::RenderPass<'_>, indices: &wgpu::Buffer, n: u32, backdrop: bool) {
     if n == 0 { return; }
     raster.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint16);
+    if backdrop {
+        // A partial bank uses the suffix of the reversed stream. Keep the
+        // original instance index, including for the first bank submitted.
+        for bank in (0..n.div_ceil(QUADS)).rev() {
+            let used = (n - bank * QUADS).min(QUADS);
+            raster.draw_indexed((2 * QUADS - used) * 6..12 * QUADS, 0, bank..bank + 1);
+        }
+        return;
+    }
     let banks = n / QUADS;
     if banks > 0 { raster.draw_indexed(0..6 * QUADS, 0, 0..banks); }
     let tail = n % QUADS;
@@ -315,6 +334,8 @@ struct Pass {
     pipeline: wgpu::RenderPipeline,
     prepare: Option<InstanceStage>,
     banked: bool,
+    backdrop: bool,
+    blend: bool,
     depth: Depth,
     depth_view: Option<wgpu::TextureView>,
     bindings: usize,
@@ -427,13 +448,15 @@ impl RenderFrame {
         let mut packed_slots = BTreeMap::new();
         let mut passes = Vec::new();
         let mut layouts: Vec<BindingLayout> = Vec::new();
+        let backdrops = frame.passes.iter().any(schema::Pass::backdrop);
         let quads = frame.passes.iter().any(|p| p.quad_vertex.is_some()).then(|| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Ink quad indices"), contents: &quad_indices(), usage: wgpu::BufferUsages::INDEX,
+                label: Some("Ink quad indices"), contents: &quad_indices(backdrops), usage: wgpu::BufferUsages::INDEX,
             })
         });
         for pass in frame.passes {
             let banked = pass.quad_vertex.is_some();
+            let backdrop = pass.backdrop();
             let bindings = layouts.iter().position(|layout| layout.resources == pass.bindings).unwrap_or_else(|| {
                 let entries: Vec<_> = pass.bindings.iter().map(layout_entry).collect();
                 let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -471,7 +494,7 @@ impl RenderFrame {
                 depth_stencil: (!pass.depth.disabled()).then(|| wgpu::DepthStencilState {
                     format: wgpu::TextureFormat::Depth24Plus,
                     depth_write_enabled: Some(pass.depth != Depth::Test),
-                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    depth_compare: Some(if backdrop { wgpu::CompareFunction::Less } else { wgpu::CompareFunction::LessEqual }),
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
@@ -521,7 +544,7 @@ impl RenderFrame {
             let depth_view = (!pass.depth.disabled()).then(|| {
                 depths.entry(extent).or_insert_with(|| new_depth(width, height)).clone()
             });
-            passes.push(Pass { pipeline, prepare, banked, depth: pass.depth, depth_view, bindings, attachments, targets, viewport, draw: pass.draw, packed: slot });
+            passes.push(Pass { pipeline, prepare, banked, backdrop, blend: pass.blend, depth: pass.depth, depth_view, bindings, attachments, targets, viewport, draw: pass.draw, packed: slot });
         }
         Ok(Self { textures, passes, layouts, packed, quads, expansions })
     }
@@ -716,14 +739,18 @@ impl RenderFrame {
         let instances = |pass: &Pass| pass.draw.packed_count.as_deref()
             .map(&capacity).unwrap_or(pass.draw.instances);
         while let Some((pass, following)) = remaining.split_first() {
-            // Consecutive draws that load the same attachments keep their
-            // colors and order within one hardware render pass.
+            // Only move a declared backdrop past opaque depth writers on
+            // exactly the same attachments. Stop at any blend, test or clear.
             let count = 1 + following.iter().take_while(|next| {
-                next.depth == pass.depth && next.depth != Depth::Clear && next.targets == pass.targets
+                let compatible = if pass.backdrop {
+                    next.depth == Depth::Write && !next.blend
+                } else {
+                    next.depth == pass.depth && next.depth != Depth::Clear
+                };
+                compatible && next.targets == pass.targets
                     && next.attachments.iter().all(|a| matches!(a.load, wgpu::LoadOp::Load))
             }).count();
-            // Every texture read by this group comes from an earlier render
-            // pass. Do not reorder any draws, including translucent instances.
+            // Keep resource preparation and color/depth clears in source order.
             let start = self.passes.len()-remaining.len();
             let prepared = &bindings.prepared[start..start+count];
             for (pass,groups) in remaining[..count].iter().zip(prepared) {
@@ -779,7 +806,12 @@ impl RenderFrame {
                 label: Some("Ink render pass"), color_attachments: &attachments[..pass.attachments.len()],
                 ..Default::default()
             });
-            for (pass,groups) in remaining[..count].iter().zip(prepared) {
+            // A backdrop uses strict Less, so equal depths still favor the
+            // later opaque draw. Reversed triangles give it the same rule
+            // at internal ties, including across quad-bank boundaries.
+            let first = usize::from(pass.backdrop);
+            for index in (first..count).chain(0..first) {
+                let (pass, groups) = (&remaining[index], &prepared[index]);
                 let [x, y, width, height] = pass.viewport;
                 raster.set_viewport(x as f32, y as f32, width as f32, height as f32, 0.0, 1.0);
                 raster.set_scissor_rect(x, y, width, height);
@@ -798,7 +830,7 @@ impl RenderFrame {
                                 raster.set_index_buffer(stream.commands.slice(20..), wgpu::IndexFormat::Uint32);
                                 raster.draw_indexed_indirect(&stream.commands, 0);
                             } else if pass.banked {
-                                draw_quads(&mut raster, self.quads.as_ref().unwrap(), n);
+                                draw_quads(&mut raster, self.quads.as_ref().unwrap(), n, pass.backdrop);
                             } else {
                                 raster.draw(0..pass.draw.vertices,0..n);
                             }
@@ -813,7 +845,7 @@ impl RenderFrame {
                 raster.set_pipeline(&pass.pipeline);
                 raster.set_bind_group(0, &bindings.groups[pass.bindings], &[]);
                 if pass.banked {
-                    draw_quads(&mut raster, self.quads.as_ref().unwrap(), instances(pass));
+                    draw_quads(&mut raster, self.quads.as_ref().unwrap(), instances(pass), pass.backdrop);
                 } else if let Some(packed) = pass.packed.map(|index| &self.packed[index]) {
                     if let Some(args) = &packed.args {
                         raster.draw_indirect(args, 0);

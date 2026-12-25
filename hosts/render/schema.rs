@@ -89,6 +89,13 @@ pub struct Pass {
     pub viewport: Option<Viewport>,
 }
 
+impl Pass {
+    /// An opt-in depth-clearing, opaque strip whose triangles can run last.
+    pub fn backdrop(&self) -> bool {
+        self.quad_vertex.as_deref().is_some_and(|name| name.starts_with("backdrop_"))
+    }
+}
+
 /// Derived by the shader checker from the paired entry points. Never
 /// supplied by the application frame description.
 #[derive(Deserialize, Serialize)]
