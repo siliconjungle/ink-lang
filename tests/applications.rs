@@ -912,6 +912,26 @@ graphics {
         reject(&args, &tmp.0.join("invalid"), err);
     }
 
+    // A fragment variant can only depend on words from its own pass.
+    let guard = r#"
+graphics {
+    fn when_fast_field()->Bool {return (colors[0u] & 7u)==2u;}
+    @fragment @location(0)
+    fn fast_field(@builtin(position) p:Vec4<f32>)->Vec4<f32> {
+        return Vec4<f32>(1.0);
+    }
+}
+"#;
+    for (from, to, err) in [
+        ("fn when_fast_field", "fn other_guard", "must be supplied together"),
+        ("colors[0u]", "colors[colors[1u]]", "requires fixed comparisons"),
+        ("Vec4<f32>(1.0)", "textureLoad(layer,Vec2<i32>(0),0)", "adds a fragment resource"),
+        ("@location(0)", "@location(1)", "preserve the fragment interface"),
+    ] {
+        fs::write(&source, original.clone() + stage + &guard.replace(from,to)).unwrap();
+        reject(&args, &tmp.0.join("invalid"), err);
+    }
+
     for (entries, message) in [
         (
             stage.replace("prepared_screen", "prepared_screen_using_corners"),

@@ -92,6 +92,7 @@ struct InstanceBindings {
     stream: Option<QuadStream>,
     compute: wgpu::BindGroup,
     draw: Option<wgpu::BindGroup>,
+    variant: Option<wgpu::BindGroup>,
     scratch: wgpu::Buffer,
     reusable: bool,
     prepared_count: Arc<AtomicU32>,
@@ -243,6 +244,7 @@ struct InstanceStage {
     plan: schema::InstanceStage,
     compute: wgpu::ComputePipeline,
     raster: wgpu::RenderPipeline,
+    variant: Option<wgpu::RenderPipeline>,
 }
 
 impl InstanceStage {
@@ -280,21 +282,32 @@ impl InstanceStage {
             entry_point: Some(&plan.kernel), compilation_options: Default::default(), cache: None,
         });
         if !indexed { descriptor.layout = None; }
-        let raster = if matches!(plan.output, PreparedOutput::Fragment(_)) {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let prepared = if matches!(plan.output, PreparedOutput::Fragment(_)) {
+            wgpu::RenderPipelineDescriptor {
                 fragment: Some(wgpu::FragmentState {
                     entry_point: Some(&plan.entry), ..descriptor.fragment?
                 }),
                 ..descriptor
-            })
+            }
         } else {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            wgpu::RenderPipelineDescriptor {
                 vertex: wgpu::VertexState { entry_point: Some(&plan.entry), ..descriptor.vertex },
                 ..descriptor
-            })
+            }
+        };
+        let raster = device.create_render_pipeline(&prepared);
+        let variant = if let Some(v) = &plan.variant {
+            Some(device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                fragment: Some(wgpu::FragmentState {
+                    entry_point: Some(&v.entry), ..prepared.fragment?
+                }),
+                ..prepared
+            }))
+        } else {
+            None
         };
         let scan = plan.visibility.map(|_| QuadScan::new(device));
-        Some(Self {plan,compute,raster,scan})
+        Some(Self {plan,compute,raster,variant,scan})
     }
 }
 
@@ -629,13 +642,20 @@ impl RenderFrame {
                     label:Some(&stage.plan.kernel),layout:&layout,entries:&entries,
                 }))
             };
+            // Automatic layouts belong to a single pipeline. The two draw
+            // groups reference the very same scratch and uploaded buffers.
+            let draw_group = |pipeline: &wgpu::RenderPipeline, slots: &[u32]| match plan.output {
+                PreparedOutput::Indices => Ok(None),
+                PreparedOutput::Vertex(slot) | PreparedOutput::Fragment(slot) => group(
+                    pipeline.get_bind_group_layout(0), slots, slot,
+                ).map(Some),
+            };
             Ok(Some(InstanceBindings {
                 compute:group(stage.compute.get_bind_group_layout(0),&stage.plan.inputs,stage.plan.write)?,
-                draw: match plan.output {
-                    PreparedOutput::Indices => None,
-                    PreparedOutput::Vertex(slot) | PreparedOutput::Fragment(slot) => Some(group(
-                        stage.raster.get_bind_group_layout(0), &plan.draw_inputs, slot,
-                    )?),
+                draw: draw_group(&stage.raster, &plan.draw_inputs)?,
+                variant: match (&stage.variant, &plan.variant) {
+                    (Some(pipeline), Some(variant)) => draw_group(pipeline, &variant.inputs)?,
+                    _ => None,
                 },
                 scratch, stream, reusable, prepared_count,
             }))
@@ -643,12 +663,38 @@ impl RenderFrame {
         Ok(RenderBindings { groups, packed_sources, prepared, dependencies, tracked: false, expanded })
     }
 
+    #[allow(dead_code)] // Count-only hosts keep the original entry point.
     pub fn draw(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
         bindings: &RenderBindings,
         capacity: impl Fn(&str) -> u32,
+    ) {
+        self.record(encoder, target, bindings, capacity, |_, _| None)
+    }
+
+    /// The host must pass the current contents of its uploaded buffers,
+    /// including any unchanged suffix retained after a prefix write.
+    #[allow(dead_code)] // Optional for count-only hosts.
+    pub fn draw_with_inputs(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        bindings: &RenderBindings,
+        words: &BTreeMap<String, Vec<u32>>,
+    ) {
+        self.record(encoder, target, bindings, |name| words[name][0],
+            |name, word| words.get(name)?.get(word).copied())
+    }
+
+    fn record(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        bindings: &RenderBindings,
+        capacity: impl Fn(&str) -> u32,
+        read: impl Fn(&str, usize) -> Option<u32>,
     ) {
         for (stage, data) in self.expansions.iter().zip(&bindings.expanded) {
             let Some(data) = data else { continue; };
@@ -741,8 +787,12 @@ impl RenderFrame {
                     let n=instances(pass);
                     if n==0 {continue;}
                     if n <= stage.plan.capacity || matches!(stage.plan.output, PreparedOutput::Fragment(_)) {
-                        raster.set_pipeline(&stage.raster);
-                        if let Some(draw) = &groups.draw {
+                        let (pipeline, draw) = match (&stage.variant, &stage.plan.variant) {
+                            (Some(pipeline), Some(v)) if v.matches(&read) => (pipeline, &groups.variant),
+                            _ => (&stage.raster, &groups.draw),
+                        };
+                        raster.set_pipeline(pipeline);
+                        if let Some(draw) = draw {
                             raster.set_bind_group(0, draw, &[]);
                             if let Some(stream) = &groups.stream {
                                 raster.set_index_buffer(stream.commands.slice(20..), wgpu::IndexFormat::Uint32);

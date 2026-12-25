@@ -96,6 +96,8 @@ pub struct Pass {
 pub struct InstanceStage {
     pub kernel: String,
     pub entry: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<FragmentVariant>,
     pub workgroup: u32,
     pub capacity: u32,
     pub stride: u32,
@@ -106,6 +108,34 @@ pub struct InstanceStage {
     pub raster_storage: u32,
     pub inputs: Vec<u32>,
     pub draw_inputs: Vec<u32>,
+}
+
+/// A second fragment entry may omit work under a checked, fixed set of
+/// tests on the current uploads. Count-only hosts keep the primary entry.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FragmentVariant {
+    pub entry: String,
+    pub inputs: Vec<u32>,
+    pub tests: Vec<WordTest>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WordTest {
+    pub source: String,
+    pub word: u32,
+    pub mask: u32,
+    pub expected: u32,
+}
+
+impl FragmentVariant {
+    #[allow(dead_code)] // Shared schema, evaluated by hosts with uploaded words.
+    pub fn matches(&self, read: impl Fn(&str, usize) -> Option<u32>) -> bool {
+        !self.tests.is_empty() && self.tests.iter().all(|test| {
+            read(&test.source, test.word as usize).is_some_and(|v| v & test.mask == test.expected)
+        })
+    }
 }
 
 /// Attribute and cached fragment variants name the read-only binding.

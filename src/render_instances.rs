@@ -6,6 +6,9 @@ use crate::{graphics::Program, LangResult};
 use naga::{AddressSpace, ArraySize, ShaderStage, StorageAccess, TypeInner};
 use std::collections::BTreeSet;
 
+#[path = "render_variants.rs"]
+mod variants;
+
 fn find(shader: &Program, name: &str, stage: ShaderStage) -> Option<usize> {
     shader
         .module
@@ -52,7 +55,11 @@ fn quad(shader: &Program, original: &str) -> LangResult<Option<String>> {
     Ok(Some(name))
 }
 
-fn stage(shader: &Program, pass: &Pass) -> LangResult<Option<InstanceStage>> {
+fn stage(
+    shader: &Program,
+    pass: &Pass,
+    expansions: &[super::schema::Expansion],
+) -> LangResult<Option<InstanceStage>> {
     use super::schema::PreparedOutput;
     let pair = |a: &str, b: &str, stage: ShaderStage| -> LangResult<_> {
         let key = if stage == ShaderStage::Vertex {
@@ -315,9 +322,14 @@ fn stage(shader: &Program, pass: &Pass) -> LangResult<Option<InstanceStage>> {
     {
         return Err("instance array exceeds portable dispatch or storage limits".into());
     }
+    let fragment = if cached { prepared } else { fs };
+    let variant = variants::fragment(
+        shader, pass, fragment, if cached { vs } else { prepared }, expansions,
+    )?;
     Ok(Some(InstanceStage {
         kernel,
         entry,
+        variant,
         workgroup,
         capacity,
         stride,
@@ -493,7 +505,7 @@ pub(crate) fn prepare_instances(frame: &mut Frame, shader: &Program) -> LangResu
         {
             return Err("banked vertices require a four-vertex triangle strip".into());
         }
-        let info = stage(shader, pass)?;
+        let info = stage(shader, pass, &frame.expansions)?;
         if let Some(s) = &info {
             used += u64::from(s.capacity) * u64::from(s.stride);
             if s.visibility.is_some() {

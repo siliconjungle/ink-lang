@@ -163,6 +163,34 @@ by calling `track_writes()` on the bindings and `invalidate(name)` after
 each write, including updates between presentations. Without tracking,
 each draw computes the table. A pass may select one compute entry pair.
 
+### Selecting a prepared fragment
+
+An application can supply a second fragment when some work is unnecessary
+for specific input values. For `cached_grass`, declare `fast_cached_grass`
+with the same arguments and result, and declare its condition in the
+graphics block. For an indexed or prepared vertex, use the original
+fragment name after `fast_`. For example, a scene with one camera and no
+cutout mask could use the following condition.
+
+```ink
+fn when_fast_cached_grass()->Bool {
+    return (view.screen.x==1.0) & ((flags[0u] & 1u)==0u);
+}
+```
+
+Use one return expression with up to eight equality tests joined by
+eager `&`. On the left, use a field or constant element of a uniform or
+read-only storage buffer in the pass. An unsigned word can have a literal
+bit mask. On the right, use a u32 or f32 literal. The compiler derives
+offsets from the checked shader layout. Textures, expanded tables,
+dynamic indices and shader calls cannot drive selection.
+
+The native host checks the current uploaded words before each draw.
+Missing values, different float bits and count-only hosts use the
+ordinary prepared fragment. Both entries share the same geometry, tables
+and draw order. The author is responsible for image equivalence whenever
+the condition holds. Test entering and leaving the condition.
+
 ### Ordered visible quads
 
 When a prepared, banked strip has many hidden instances, its compute
