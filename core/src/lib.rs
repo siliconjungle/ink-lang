@@ -9,6 +9,7 @@ pub mod analysis;
 mod abstraction;
 pub mod bitproof;
 pub mod check;
+pub mod declarations;
 pub mod diagnostics;
 pub mod origins;
 pub mod collection_facts;

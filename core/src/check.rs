@@ -406,6 +406,10 @@ pub fn reserved_function_names() -> impl Iterator<Item = &'static str> {
 }
 
 fn check_impl(p: &Program, authoring: bool, prior: Option<Prior<'_>>) -> LangResult<usize> {
+    crate::declarations::indexed(p, || check_program(p, authoring, prior))
+}
+
+fn check_program(p: &Program, authoring: bool, prior: Option<Prior<'_>>) -> LangResult<usize> {
     let mut names = BTreeSet::new();
     let mut reused = 0;
     for (index, f) in p.functions.iter().enumerate() {
@@ -793,10 +797,7 @@ fn infer_call(e: &Expr, env: &Env, p: &Program, want: Option<&Type>) -> LangResu
             Ok(result)
         }
         Expr::Call(n, args) => {
-            let f = p
-                .functions
-                .iter()
-                .find(|f| &f.name == n)
+            let f = crate::declarations::function(p, n)
                 .ok_or_else(|| format!("unknown function {n}"))?;
             if args.len() != f.params.len() {
                 return Err(format!("{n}: argument count mismatch"));

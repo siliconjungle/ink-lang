@@ -6,12 +6,12 @@ use crate::{
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-// Linked programs can spend additional visits on types and lowered expressions
-// before they reach the independently bounded executable image. A whole game
-// session with its tests passed the earlier 800,000 and 400,000 at about 3.3 MB
-// of source, so the trusted development bounds leave room for several times that.
+// The default and restricted loaders keep the existing finite budgets.
+// A trusted application may link the game, tools, graphics and tests at once.
+// The executable core still has its own independent limits.
 const MAX_ELABORATION_STEPS: usize = 6_400_000;
 const MAX_NAME_VISITS: usize = 3_200_000;
+const DEVELOPMENT_SCALE: usize = 4;
 
 #[derive(Clone, Default)]
 pub struct SurfaceProgram {
@@ -43,13 +43,27 @@ impl SurfaceProgram {
         crate::abstraction::mark(&mut self.program, &mut self.access_origins, names)
     }
     pub fn elaborate(self) -> LangResult<Program> {
-        self.elaborate_impl(None)
+        self.elaborate_impl(None, MAX_ELABORATION_STEPS, MAX_NAME_VISITS)
+    }
+
+    /// Larger traversal budgets for the trusted development loader only.
+    pub fn elaborate_for_development(self) -> LangResult<Program> {
+        self.elaborate_impl(
+            None,
+            MAX_ELABORATION_STEPS * DEVELOPMENT_SCALE,
+            MAX_NAME_VISITS * DEVELOPMENT_SCALE,
+        )
     }
     /// Observe the ordinary elaborator without adding metadata to the program.
     pub fn elaborate_observed(self, origins: &mut crate::origins::Origins) -> LangResult<Program> {
-        self.elaborate_impl(Some(origins))
+        self.elaborate_impl(Some(origins), MAX_ELABORATION_STEPS, MAX_NAME_VISITS)
     }
-    fn elaborate_impl(mut self, origins: Option<&mut crate::origins::Origins>) -> LangResult<Program> {
+    fn elaborate_impl(
+        mut self,
+        origins: Option<&mut crate::origins::Origins>,
+        steps: usize,
+        name_visits: usize,
+    ) -> LangResult<Program> {
         if !self.effects.is_empty() || !self.tasks.is_empty() {
             let effects = std::mem::take(&mut self.effects);
             let tasks = std::mem::take(&mut self.tasks);
@@ -64,7 +78,7 @@ impl SurfaceProgram {
         // Parsed modules have already resolved their own lexical calls. This
         // also covers source-law tools that construct a surface program directly.
         crate::contracts::collections::resolve(&mut self.program)?;
-        let occupied = surface_names(&self.program)?;
+        let occupied = surface_names(&self.program, name_visits)?;
         let reserved_fresh = occupied.iter().filter_map(|name| fresh_serial(name)).collect();
         let wide_arithmetic=crate::float64::needed(&self.program)
             || self.aliases.values().any(crate::float64::type_needed)
@@ -80,7 +94,7 @@ impl SurfaceProgram {
             output: self.program,
             instances: BTreeMap::new(),
             pending_functions: Vec::new(),
-            work: MAX_ELABORATION_STEPS,
+            work: steps,
             prepared_records: BTreeMap::new(),
             locals: BTreeSet::new(),
             callback_types: self.callback_types,
@@ -1906,7 +1920,7 @@ fn constant(t: &Type) -> Option<u32> {
     }
 }
 
-fn surface_names(p: &Program) -> LangResult<BTreeSet<String>> {
+fn surface_names(p: &Program, mut remaining: usize) -> LangResult<BTreeSet<String>> {
     // Literal leaves cannot reserve an identifier. Do not enqueue them for a
     // second visit; ordinary elaboration/checking still processes every value.
     // All name-bearing forms and their children retain the existing bound.
@@ -1941,7 +1955,6 @@ fn surface_names(p: &Program) -> LangResult<BTreeSet<String>> {
         push(&mut expressions,&r.from);
         push(&mut expressions,&r.to);
     }
-    let mut remaining = MAX_NAME_VISITS;
     while let Some(s) = statements.pop() {
         remaining = remaining
             .checked_sub(1)
@@ -2037,11 +2050,14 @@ mod tests {
 
     #[test]
     fn elaborating_types_still_spends_a_bounded_budget() {
-        // Keep the original inputs and test the new finite ceiling as well.
+        // Use the actual traversal with a small budget. Making a test input
+        // larger than a whole game's budget would allocate millions of nodes.
         let module=CheckedModule::from_source(large_surface(1400).elaborate().unwrap()).unwrap();
         assert_eq!(module.program().functions.len(),1400);
         assert!(large_surface(2800).elaborate().is_ok());
-        let error = large_surface(11_200).elaborate().unwrap_err();
+        // Each function alone has 16 nested parameter types.
+        assert!(large_surface(1).elaborate_impl(None, 256, MAX_NAME_VISITS).is_ok());
+        let error = large_surface(1).elaborate_impl(None, 16, MAX_NAME_VISITS).unwrap_err();
         assert!(error.contains("surface elaboration budget exceeded"), "{error}");
     }
 
@@ -2064,13 +2080,14 @@ mod tests {
         p.functions[0].params=vec![("parameter".into(),Type::U32)];
         p.functions[0].body=Expr::Call("callee".into(),args);
         let expected=["entry_0","parameter","callee","__ink_surface_1","__ink_surface_2_base","local","__ink_surface_3","lambda_body","negated","tried","receiver","left","right","list","argument","RecordType","field_value"].into_iter().map(str::to_owned).collect();
-        assert_eq!(surface_names(&p).unwrap(),expected);
+        assert_eq!(surface_names(&p, MAX_NAME_VISITS).unwrap(),expected);
     }
 
     #[test]
     fn name_bearing_nodes_still_exhaust_the_collection_bound(){
         let mut p=large_surface(1).program;
-        p.functions[0].body=Expr::Call("callee".into(),vec![Expr::Var("same_name".into());MAX_NAME_VISITS]);
-        assert_eq!(surface_names(&p).unwrap_err(),"surface node budget exceeded");
+        p.functions[0].body=Expr::Call("callee".into(),vec![Expr::Var("same_name".into());64]);
+        assert!(surface_names(&p,65).is_ok());
+        assert_eq!(surface_names(&p,64).unwrap_err(),"surface node budget exceeded");
     }
 }

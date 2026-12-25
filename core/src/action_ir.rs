@@ -248,11 +248,13 @@ impl CheckedActions {
         };
         // Exact source reconstruction is an admission invariant, including
         // scopes, record field order, original annotations and unreachable code.
-        let mut rebuilt = p.clone();
-        rebuilt.actions = out.actions(false)?;
-        rebuilt.keeps = out.keeps()?;
+        // These two lists are the entire reconstructed portion. The
+        // remaining declarations belong to the same immutable module,
+        // including potentially large constants and pure function bodies.
+        let original = (&p.actions, &p.keeps);
+        let rebuilt = (out.actions(false)?, out.keeps()?);
         if serde_json::to_vec(&rebuilt).map_err(|e| e.to_string())?
-            != serde_json::to_vec(p).map_err(|e| e.to_string())?
+            != serde_json::to_vec(&original).map_err(|e| e.to_string())?
         {
             return Err("action IR source reconstruction mismatch".into());
         }
