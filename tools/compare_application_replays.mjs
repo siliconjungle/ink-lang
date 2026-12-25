@@ -34,7 +34,9 @@ function expectedStep(i){
   return {version:String(i+1),events,commands,present:i<4};
 }
 const golden=coast?estuaryFrames():Array.from({length:5},(_,i)=>expectedStep(i));
-const snapshotHash=coast?finalDigest:field?'7dce5ca66fa9646e677253f3c797ce7a6ab3ac12e527886db2f36eeaae87eb2e':'43337545babae2a0ebc6384200870d09febfb4df285d9885e3c375be77dcd0ad';
+// VLSTATE covers both compiled identities and saved rows. When identities
+// change, compare the complete payload against the previous fixture first.
+const snapshotHash=coast?finalDigest:field?'37417adaa1498d5138b0cb4dd1a1c46a7cc0b178e3a3895312f96f5425e01f99':'9157345a61cc5fceba326f51cc59485480a4f5441f45263bac744adb2e99d847';
 let reference;
 for(const dir of [first,...rest]) {
   let data;

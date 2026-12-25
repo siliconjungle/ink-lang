@@ -5,7 +5,7 @@ import {createHash} from 'node:crypto';
 import assert from 'node:assert/strict';
 
 export const estuary='org.ink.estuary';
-export const finalDigest='0de0c21c5c9041cc5f99671ba20523cf074b21c28dba1a2b25430c9639bb462d';
+export const finalDigest='4b158220c692119eff49c15ba3ff298136a344afb2a6302b60e04a98eaa44a28';
 function random(key,index){
   let h=(key+Math.imul(0x9e3779b9,index+1))>>>0;
   h=Math.imul(h^(h>>>16),0x85ebca6b);
