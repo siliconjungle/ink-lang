@@ -7,9 +7,11 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 // Linked programs can spend additional visits on types and lowered expressions
-// before they reach the independently bounded executable image.
-const MAX_ELABORATION_STEPS: usize = 800_000;
-const MAX_NAME_VISITS: usize = 400_000;
+// before they reach the independently bounded executable image. A whole game
+// session with its tests passed the earlier 800,000 and 400,000 at about 3.3 MB
+// of source, so the trusted development bounds leave room for several times that.
+const MAX_ELABORATION_STEPS: usize = 6_400_000;
+const MAX_NAME_VISITS: usize = 3_200_000;
 
 #[derive(Clone, Default)]
 pub struct SurfaceProgram {

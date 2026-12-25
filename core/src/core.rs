@@ -872,7 +872,7 @@ pub(crate) fn validate_value_groups<'a>(
 pub const MAX_DECLARATIONS: usize = 32_768;
 // The total includes linked application and engine modules. Each value still
 // shares the existing nesting bound enforced by Bounds::step.
-const MAX_EXECUTABLE_STRUCTURE: usize = 2_048_000;
+const MAX_EXECUTABLE_STRUCTURE: usize = 8_192_000;
 
 pub(crate) fn validate(p: &Program) -> LangResult<(bool, bool)> {
     if !p.rules.is_empty() {

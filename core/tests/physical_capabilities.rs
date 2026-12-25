@@ -3,6 +3,40 @@ const SOURCE: &str = include_str!("fixtures/physical-capabilities.ink");
 fn module() -> CheckedModule {
     CheckedModule::from_source(syntax::parse(SOURCE).unwrap()).unwrap()
 }
+
+#[test]
+fn parameter_only_and_mixed_borrow_requests_recheck_every_site() {
+    let m = module();
+    let parameter = physical::parameter_read_site("guarded", "xs").unwrap();
+    let mut p: physical::Plan = serde_json::from_value(serde_json::json!({
+        "schema": 1, "semantics": physical::SEMANTICS,
+        "input_core_sha256": m.identity().unwrap(), "borrow_reads": [&parameter],
+    }))
+    .unwrap();
+    physical::check(&m, None, &p).unwrap();
+
+    // A valid immutable formal cannot vouch for another parameter, a forged
+    // expression, or a table row with a coincidentally identical identifier.
+    p.borrow_rows = vec![parameter.clone()];
+    assert!(physical::check(&m, None, &p).is_err());
+    p.borrow_rows.clear();
+    let expr = syntax::Expr::Var("xs".into());
+    p.borrow_reads.push(physical::expression_read_site("guarded", &expr).unwrap());
+    p.borrow_reads.sort();
+    physical::check(&m, None, &p).unwrap();
+    for bad in [
+        physical::parameter_read_site("guarded", "i").unwrap(),
+        physical::parameter_read_site("absent", "xs").unwrap(),
+        physical::expression_read_site("absent", &expr).unwrap(),
+        parameter,
+    ] {
+        let mut wrong = p.clone();
+        wrong.borrow_reads.push(bad);
+        wrong.borrow_reads.sort();
+        assert!(physical::check(&m, None, &wrong).is_err());
+    }
+}
+
 fn plan() -> physical::Plan {
     let p: planning::Package =
         serde_json::from_str(include_str!("fixtures/physical-capabilities.plan.json")).unwrap();
