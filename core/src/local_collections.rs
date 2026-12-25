@@ -15,10 +15,10 @@ pub fn owned(t: &Type, p: &Program) -> bool {
             Type::Buffer(_) | Type::Map(..) => true,
             Type::List(t) | Type::Option(t) | Type::Vector(t, _) => walk(t, p, seen),
             Type::Result(a, b) | Type::Table(a, b) => walk(a, p, seen) || walk(b, p, seen),
-            Type::Named(n) if seen.insert(n.clone()) => p
-                .records
-                .get(n)
-                .is_some_and(|fs| fs.iter().any(|(_, t)| walk(t, p, seen))),
+            Type::Named(n) => crate::declarations::record_owns(p, n).unwrap_or_else(|| {
+                seen.insert(n.clone()) && p.records.get(n)
+                    .is_some_and(|fs| fs.iter().any(|(_, t)| walk(t, p, seen)))
+            }),
             _ => false,
         }
     }
@@ -600,7 +600,7 @@ impl Uses {
                 self.callback(&a[2], env, p, &[*inner, t.clone()], &t, false)?;
             }
             Expr::Call(n, a) => {
-                let ts = if let Some(f) = p.functions.iter().find(|f| &f.name == n) {
+                let ts = if let Some(f) = crate::declarations::function(p, n) {
                     f.params.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>()
                 } else if crate::word::primitive(n) {
                     crate::word::arguments(n, &t)
@@ -769,7 +769,7 @@ pub fn check_ownership(p: &Program) -> LangResult<()> {
     fn action_expr(e: &Expr, p: &Program) -> LangResult<()> {
         match e {
             Expr::Call(n, a) => {
-                if p.functions.iter().find(|f| &f.name == n).is_some_and(|f| {
+                if crate::declarations::function(p, n).is_some_and(|f| {
                     owned(&f.result, p) || f.params.iter().any(|(_, t)| owned(t, p))
                 }) {
                     return Err("temporary helpers cannot escape into action execution".into());

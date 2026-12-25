@@ -70,6 +70,133 @@ fn web(source: &str) -> [&str; 8] {
     ]
 }
 #[test]
+fn cached_applications_refresh_assets_and_recover_after_damage() {
+    let temp = Temp::new("cache-app");
+    let source = temp.0.join("swatch.ink");
+    fs::copy(SOURCE, &source).unwrap();
+    let assets = temp.0.join("settings.bin");
+    fs::copy("examples/graphics/settings.bin", &assets).unwrap();
+    let cache = temp.0.join("cache");
+    let build = |name: &str, decision: &str| {
+        let out = temp.0.join(name);
+        let result = Command::new(env!("CARGO_BIN_EXE_ink"))
+            .args(web(source.to_str().unwrap()))
+            .arg("-o")
+            .arg(&out)
+            .env("INK_BUILD_CACHE", &cache)
+            .env("INK_BUILD_CACHE_LOG", "1")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success() && log.contains(decision), "{log}");
+        (
+            fs::read(out.join("web/model.mjs")).unwrap(),
+            json(out.join("app.json")),
+        )
+    };
+    let (model, first) = build("one", "miss app-javascript");
+    let mut data = fs::read(&assets).unwrap();
+    data[0] ^= 1;
+    fs::write(&assets, data).unwrap();
+    let (second, changed) = build("two", "hit app-javascript");
+    assert_eq!(model, second);
+    assert_ne!(first["assets"], changed["assets"]);
+    let folder = cache.join("ink-emissions-v1/app-javascript");
+    let entry = fs::read_dir(folder)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::write(entry, b"truncated").unwrap();
+    assert_eq!(model, build("three", "damaged app-javascript").0);
+    assert_eq!(model, build("four", "hit app-javascript").0);
+    let edited = fs::read_to_string(&source)
+        .unwrap()
+        .replace("org.ink.swatch", "org.ink.other");
+    fs::write(&source, edited).unwrap();
+    assert_ne!(first["id"], build("five", "miss app-javascript").1["id"]);
+}
+
+#[test]
+fn cached_rust_projects_bind_storage_and_rewrite_requested_outputs() {
+    let temp = Temp::new("cache-rust");
+    let cache = temp.0.join("cache");
+    let build = |name: &str, storage: &str, decision: &str| {
+        let out = temp.0.join(name);
+        let result = Command::new(env!("CARGO_BIN_EXE_ink"))
+            .args([
+                "build",
+                SOURCE,
+                "--target",
+                "rust",
+                "--table-storage",
+                storage,
+                "-o",
+            ])
+            .arg(&out)
+            .env("INK_BUILD_CACHE", &cache)
+            .env("INK_BUILD_CACHE_LOG", "1")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success() && log.contains(decision), "{log}");
+        fs::read(out.join("src/lib.rs")).unwrap()
+    };
+    let a = build("one", "ordered", "miss rust-project");
+    let b = build("two", "ordered", "hit rust-project");
+    assert_eq!(a, b);
+    let c = build("three", "indexed-slots", "miss rust-project");
+    assert_ne!(a, c);
+    assert_eq!(c, build("four", "indexed-slots", "hit rust-project"));
+}
+
+#[test]
+fn temporary_build_roots_share_outputs_but_revalidate_edited_graphics() {
+    let temp = Temp::new("graphs");
+    let cache = temp.0.canonicalize().unwrap().join("cache");
+    let shader = fs::read_to_string(SOURCE).unwrap();
+    let build = |dir: &str, graphics: &str, success: bool| {
+        let path = temp.0.join(dir);
+        fs::create_dir(&path).unwrap();
+        fs::copy(SOURCE, path.join("game.ink")).unwrap();
+        fs::copy("examples/graphics/settings.bin", path.join("settings.bin")).unwrap();
+        fs::write(path.join("graphics.ink"), graphics).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_ink"))
+            .current_dir(&path)
+            .args(web("game.ink"))
+            .args(["--graphics", "graphics.ink", "-o", "result"])
+            .env("INK_BUILD_CACHE", &cache)
+            .env("INK_BUILD_CACHE_LOG", "1")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.success(), success, "{log}");
+        assert_eq!(path.join("result").is_dir(), success);
+        log
+    };
+    let cold = build("a", &shader, true);
+    assert!(
+        cold.contains("miss app-javascript") && cold.contains("miss app-graphics"),
+        "{cold}"
+    );
+    let warm = build("b", &shader, true);
+    assert!(
+        warm.contains("hit app-javascript") && warm.contains("hit app-graphics"),
+        "{warm}"
+    );
+    assert_eq!(
+        json(temp.0.join("a/result/app.json")),
+        json(temp.0.join("b/result/app.json"))
+    );
+    let edit = build("c", &shader.replace("fn paint()", "fn other()"), false);
+    assert!(
+        edit.contains("hit app-javascript") && edit.contains("miss app-graphics"),
+        "{edit}"
+    );
+}
+
+#[test]
 fn commands_events_and_replay_match_the_independent_model() {
     let tmp = Temp::new("web");
     for (source, name) in [(SOURCE, "swatch"), (FIELD, "field"), (ESTUARY, "estuary")] {

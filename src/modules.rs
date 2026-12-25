@@ -19,10 +19,10 @@ pub struct ModuleLimits {
 
 impl ModuleLimits {
     pub const DEVELOPMENT: Self = Self {
-        files: 8192,
-        file_bytes: 16_000_000,
-        total_bytes: 256_000_000,
-        tokens: 8_000_000,
+        files: 32_768,
+        file_bytes: 64_000_000,
+        total_bytes: 512_000_000,
+        tokens: 32_000_000,
     };
     pub const RESTRICTED: Self = Self {
         files: 128,
@@ -1290,6 +1290,30 @@ fn function_error_origin<'a>(
     }
     None
 }
+/// The application host needs a checked module as well as the loader's
+/// source records. Admit it inside the diagnostic context once. Admission
+/// runs the full checker, including frozen state and core wire validation.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn load_checked(path: &Path) -> LangResult<(Loaded, crate::core::CheckedModule)> {
+    use crate::core::CheckedModule;
+    if path.extension().is_none_or(|ext| ext != "ink") {
+        let source = load(path)?;
+        let checked = CheckedModule::from_source(source.program.clone())?;
+        return Ok((source, checked));
+    }
+    let mut checked = None;
+    let source = load_impl(
+        path,
+        &FileSources,
+        ModuleLimits::default(),
+        None,
+        &mut |program| {
+            checked = Some(CheckedModule::from_source(program.clone())?);
+            Ok(())
+        },
+    )?;
+    Ok((source, checked.ok_or("source admission did not run")?))
+}
 pub fn load(path: impl AsRef<Path>) -> LangResult<Loaded> {
     let path = path.as_ref();
     #[cfg(not(target_arch = "wasm32"))]
@@ -1511,7 +1535,11 @@ fn load_impl(
             (!matches!(ty, Type::Table(..))).then(|| state.name.clone())
         })
         .collect();
-    let program = surface.elaborate().map_err(|e| {
+    let program = if limits == ModuleLimits::DEVELOPMENT {
+        surface.elaborate_for_development()
+    } else {
+        surface.elaborate()
+    }.map_err(|e| {
         let site = diagnostic::elaboration(&loader, &e);
         diagnostic::format(&loader, site, e)
     })?;

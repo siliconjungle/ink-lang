@@ -199,13 +199,13 @@ struct Size {
     width: u32,
     height: u32,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Asset {
     name: String,
     path: PathBuf,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Configuration {
     id: String,
@@ -446,12 +446,14 @@ fn validate_buffers(frame: &Frame, graphics: &graphics::Program, files: &Files) 
 fn write(dir: &Path, name: &str, bytes: impl AsRef<[u8]>) -> LangResult<()> {
     fs::write(dir.join(name), bytes).map_err(|e| format!("{name}: {e}"))
 }
-fn captures<'a>(files: impl Iterator<Item = &'a modules::SourceFile>) -> LangResult<Vec<Value>> {
+mod sources;
+
+fn captures<'a>(files: impl Iterator<Item = &'a sources::Source>) -> LangResult<Vec<Value>> {
     let mut views = BTreeMap::new();
     let mut ids = vec![];
     for file in files {
-        if let Some(prior) = views.insert(&file.path, &file.source) {
-            if prior != &file.source {
+        if let Some(prior) = views.insert(&file.path, &file.sha256) {
+            if prior != &file.sha256 {
                 return Err("CPU and graphics dependencies changed during capture".into());
             }
             continue;
@@ -595,35 +597,8 @@ fn borrow_parameters(
 
 pub fn command(args: &[String]) -> LangResult<()> {
     let req = Request::parse(args)?;
-    let loaded = modules::load(req.source)?;
-    let module = CheckedModule::from_source(loaded.program)?;
-    let timed = verify_entries(&module, &loaded.files, &req)?;
-    let parameters = borrow_parameters(
-        &module,
-        &loaded.type_names,
-        &req.rust_borrows,
-        &req.borrow_types,
-    )?;
-    let plan = requested_borrows(&module, &parameters)?;
-    let mut shared = BTreeSet::new();
-    for name in &req.shared_records {
-        let linked = loaded
-            .type_names
-            .resolve(name)
-            .ok_or_else(|| format!("unknown --native-share-records type {name}"))?;
-        if name.starts_with("Ink.Application.") || !module.program().records.contains_key(linked) {
-            return Err(format!("expected a private native record {name}"));
-        }
-        shared.insert(linked.to_owned());
-    }
-    let rust_project = || match &plan {
-        Some(plan) => state_native::project_planned(plan),
-        None => state_native::project_checked(&module, state_native::TableStorage::Ordered),
-    };
-    let config: Configuration = serde_json::from_value(
-        eval::call_checked(&module, req.config, vec![], &mut 2_000_000)?.json(),
-    )
-    .map_err(|e| format!("application configuration: {e}"))?;
+    let mut loaded = sources::cpu(&req)?;
+    let sources::Cpu { config, timed, core, frame: frame_value, borrows, javascript, mut rust, exports, typed } = loaded.code;
     let canonical = fs::canonicalize(req.source).map_err(|e| e.to_string())?;
     let stage = Staging::start(req.output)?;
     let out = stage.0.as_ref().unwrap();
@@ -634,44 +609,27 @@ pub fn command(args: &[String]) -> LangResult<()> {
         &config,
         &assets_dir,
     )?;
-    let external = req.graphics.map(modules::load).transpose()?;
-    let external_module = external
-        .as_ref()
-        .map(|ext| CheckedModule::from_source(ext.program.clone()))
+    let mut external = req.graphics.map(|path| sources::graphics(path, req.source_map)).transpose()?;
+    let maps = loaded.debug.as_ref()
+        .map(|debug| Maps::new(&debug.files, &debug.module))
         .transpose()?;
-    let maps = req
-        .source_map
-        .then(|| Maps::new(&loaded.files, &module))
-        .transpose()?;
-    let raw = req
-        .shader
-        .map(|path| -> LangResult<_> {
-            graphics::validate(
-                String::from_utf8(read_asset(path, 16_000_000)?).map_err(|e| e.to_string())?,
-                vec![],
-            )
-        })
-        .transpose()?;
-    let shader = raw
-        .as_ref()
-        .or_else(|| {
-            if let Some(ext) = &external {
-                ext.graphics.as_ref()
-            } else {
-                loaded.graphics.as_ref()
-            }
-        })
-        .ok_or("application needs a graphics block, --graphics SOURCE or --shader FILE")?;
+    let (wgsl, origins) = if let Some(path) = req.shader {
+        (String::from_utf8(read_asset(path, 16_000_000)?).map_err(|e| e.to_string())?, vec![])
+    } else {
+        match &mut external {
+            Some(ext) => ext.graphics.take(),
+            None => loaded.graphics.take(),
+        }
+        .ok_or("application needs a graphics block, --graphics SOURCE or --shader FILE")?
+    };
+    let shader = graphics::validate(wgsl, origins)?;
     let sources = captures(
-        loaded
-            .files
-            .iter()
-            .chain(external.iter().flat_map(|m| m.files.iter())),
+        loaded.sources.iter().chain(external.iter().flat_map(|m| m.sources.iter())),
     )?;
-    let mut frame = render::checked_frame(&module, req.frame, &shader.wgsl)?;
-    validate_buffers(&frame, shader, &files)?;
+    let mut frame = render::frame_from_value(frame_value, &shader.wgsl)?;
+    validate_buffers(&frame, &shader, &files)?;
     if req.typed {
-        render::prepare_instances(&mut frame,shader)?;
+        render::prepare_instances(&mut frame, &shader)?;
     }
     let selected: BTreeSet<String> = std::iter::once(&frame)
         .chain(frame.fallback.as_deref())
@@ -685,11 +643,10 @@ pub fn command(args: &[String]) -> LangResult<()> {
     };
     let mut manifest = json!({"schema":1,"id":config.id,"title":config.title,"size":config.size,"render_size":config.render_size,"assets":files.manifest,
         "step":req.step,"configuration":req.config,"timed":timed,"frame":frame,"frame_entry":req.frame,"native":req.native,
-        "web_cpu":req.web.then_some(req.cpu),"web_transfer":req.web.then_some(req.transfer),"web_graphics":req.web.then_some(req.graphics_api),"sources":sources,"core_sha256":module.identity()?,
+        "web_cpu":req.web.then_some(req.cpu),"web_transfer":req.web.then_some(req.transfer),"web_graphics":req.web.then_some(req.graphics_api),"sources":sources,"core_sha256":core,
         "shader_sha256":shader.identity(),"shader_origins":shader.origins});
-    if let Some(plan) = &plan {
-        let physical = plan.physical().ok_or("missing physical borrow plan")?;
-        manifest["rust_borrows"] = json!({"parameters":parameters,"plan":physical.plan()});
+    if let Some(borrows) = borrows {
+        manifest["rust_borrows"] = borrows;
     }
     if req.typed {
         manifest["native_typed"] = json!({"shared_records":req.shared_records,"buffers":"assets"});
@@ -698,11 +655,12 @@ pub fn command(args: &[String]) -> LangResult<()> {
     write(out, "app.json", &descriptor)?;
     let art = out.join("render");
     render::emit(&frame, &shader.wgsl, &art)?;
-    if req.source_map && raw.is_none() {
-        let graphics = match (&external, &external_module) {
-            (Some(ext), Some(checked)) => ShaderMaps::new(&ext.files, checked.identity()?)?,
-            _ => ShaderMaps::new(&loaded.files, module.identity()?)?,
-        };
+    if req.source_map && req.shader.is_none() {
+        let debug = match &external {
+            Some(ext) => ext.debug.as_ref(),
+            None => loaded.debug.as_ref(),
+        }.ok_or("missing shader source data")?;
+        let graphics = ShaderMaps::new(&debug.files, debug.module.identity()?)?;
         graphics.wgsl(&art.join("shader.wgsl"))?;
         debug_map(out, "render/shader.wgsl")?;
         if let Some(stages) = &glsl {
@@ -732,22 +690,22 @@ pub fn command(args: &[String]) -> LangResult<()> {
                 .map_err(|e| e.to_string())?;
         }
         if req.cpu == "javascript" {
-            write(
-                &web,
-                "model.mjs",
-                crate::javascript::lower_application(&module)?,
-            )?;
+            write(&web, "model.mjs", javascript.ok_or("missing JavaScript model")?)?;
             if let Some(maps) = &maps {
                 maps.javascript(&web.join("model.mjs"))?;
                 debug_map(out, "web/model.mjs")?;
             }
         } else {
             let project = out.join("wasm");
-            let mut model = rust_project()?;
+            let model = rust.as_mut().ok_or("missing Wasm model")?;
             if req.source_map {
-                model.source = Maps::keep_symbols(&model.source);
+                let debug = Maps::keep_symbols(&model.source);
+                let source = std::mem::replace(&mut model.source, debug);
+                runtime::emit_rust_project(model, &project)?;
+                model.source = source;
+            } else {
+                runtime::emit_rust_project(model, &project)?;
             }
-            runtime::emit_rust_project(&model, &project)?;
             if req.transfer == "words" {
                 runtime::application::word_uploads(&project, req.step)?;
             }
@@ -761,20 +719,15 @@ pub fn command(args: &[String]) -> LangResult<()> {
         }
     }
     if req.typed {
-        let mut model = ink_lowering_rust::native_app::project(&module, plan.as_ref(), &shared)?;
-        model
-            .source
-            .push_str(&loaded.type_names.rust_exports(module.program()));
-        // The generated project owns its inputs. Release the checked trees
-        // and linked shader before rustc starts its own memory-intensive work.
-        drop((plan, module, external_module, external, raw, loaded.graphics, loaded.files));
+        let mut model = typed.ok_or("missing native model")?;
+        model.source.push_str(&exports);
+        // Release all other large model sources and the linked shader before Cargo.
+        drop((shader, rust, external));
         runtime::application::emit_typed_native(out, req.step, timed, &req.cargo, model)?;
     } else if req.native {
         let project = out.join("native");
-        let mut model = rust_project()?;
-        model
-            .source
-            .push_str(&loaded.type_names.rust_exports(module.program()));
+        let mut model = rust.ok_or("missing native project")?;
+        model.source.push_str(&exports);
         if req.source_map {
             model.source = Maps::keep_symbols(&model.source);
         }

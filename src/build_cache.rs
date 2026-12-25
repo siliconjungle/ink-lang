@@ -1,4 +1,4 @@
-//! An opt-in local cache of complete command results.
+//! An opt-in local cache of complete command results and generated sources.
 //!
 //! `INK_BUILD_CACHE=DIRECTORY` lets two exact command shapes return a stored
 //! result when the compiler executable and every source file a load would
@@ -7,14 +7,18 @@
 //! * `ink check SOURCE.ink --json`
 //! * `ink build SOURCE.ink --target javascript -o OUTPUT`
 //!
-//! Every other command, option or source kind bypasses the cache. The
+//! Rust and application builds can reuse individual source emissions after
+//! checking. They always run the rest of the command. The
 //! directory is trusted exactly as the output directory is: whoever can write
 //! it can already replace the generated program. An entry grants no proof,
-//! selection or equality authority and is never read by another command.
+//! selection or equality authority.
 //! Outputs are stored deflated and are checked against their recorded lengths
 //! and digests before use, which detects damage, not a deliberate edit. Any failure here falls back to the
 //! ordinary command.
 use crate::modules;
+mod emission;
+pub(crate) use emission::stage;
+pub use emission::{rust_project, rust_source};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -207,8 +211,16 @@ fn key(compiler: &str, shape: &Shape, source: &str) -> Option<String> {
         field(input.path.to_string_lossy().as_bytes());
         field(input.sha256.as_bytes());
     }
-    // No setting is known to change these two commands. Binding all of them
-    // keeps that true if one ever does.
+    let settings = settings();
+    field(&(settings.len() as u64).to_le_bytes());
+    for (name, value) in &settings {
+        field(name.as_bytes());
+        field(value.as_bytes());
+    }
+    Some(format!("{:x}", hasher.finalize()))
+}
+
+fn settings() -> Vec<(String, String)> {
     let mut settings: Vec<(String, String)> = env::vars_os()
         .map(|(name, value)| {
             (
@@ -219,12 +231,7 @@ fn key(compiler: &str, shape: &Shape, source: &str) -> Option<String> {
         .filter(|(name, _)| name.starts_with("INK_") && !name.starts_with(SETTINGS_PREFIX))
         .collect();
     settings.sort();
-    field(&(settings.len() as u64).to_le_bytes());
-    for (name, value) in &settings {
-        field(name.as_bytes());
-        field(value.as_bytes());
-    }
-    Some(format!("{:x}", hasher.finalize()))
+    settings
 }
 
 /// One cached command line, bound to the inputs it had when opened.

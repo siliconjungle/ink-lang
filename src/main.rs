@@ -197,20 +197,14 @@ fn emit_state_rust(
     args: &[String],
 ) -> LangResult<String> {
     let storage = state_table_storage(args)?;
-    match selected {
-        Some(s) => state_native::emit_selected_with_table_storage(s, storage),
-        None => state_native::emit_checked_with_table_storage(checked, storage),
-    }
+    verified_language::build_cache::rust_source(checked, selected, storage)
 }
 fn emit_state_project_source(
     checked: &core::CheckedModule,
     selected: Option<&verified_language::optimisation::CheckedSelection>,
     storage: state_native::TableStorage,
 ) -> LangResult<state_native::ProjectSource> {
-    match selected {
-        Some(s) => state_native::project_selected(s, storage),
-        None => state_native::project_checked(checked, storage),
-    }
+    verified_language::build_cache::rust_project(checked, selected, storage)
 }
 fn state_table_storage(args: &[String]) -> LangResult<state_native::TableStorage> {
     match arg_value(args, "--table-storage")?.as_deref() {

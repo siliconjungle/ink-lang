@@ -27,7 +27,12 @@ pub fn build(module: &CheckedModule, function: &str, shader: &str, output: &Path
 }
 
 pub(crate) fn checked_frame(module:&CheckedModule,function:&str,shader:&str)->LangResult<Frame>{
-    let mut rendered = eval::call_checked(module, function, vec![], &mut 200_000)?.json();
+    let rendered = eval::call_checked(module, function, vec![], &mut 200_000)?.json();
+    frame_from_value(rendered, shader)
+}
+
+/// Resolve even previously generated frame data against the current shader.
+pub(crate) fn frame_from_value(mut rendered:Value,shader:&str)->LangResult<Frame>{
     normalize(&mut rendered);
     let mut frame = match serde_json::from_value(rendered)
         .map_err(|error| format!("expected a std:render frame: {error}"))?

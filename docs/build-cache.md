@@ -1,75 +1,73 @@
 # Build cache
 
-`ink build` and `ink check` start from nothing on every run. A project that
-builds hundreds of separate programs, or rebuilds one large program that has
-not changed, repeats work whose result is already known. The build cache
-returns that stored result.
-
-It is off by default. Set a directory to turn it on:
+Choose a local directory that only trusted users can write. Caching is
+optional. An unset or empty `INK_BUILD_CACHE` leaves it off.
 
 ~~~sh
-export INK_BUILD_CACHE=$PWD/build/ink-cache
-ink build game.ink --target javascript -o build/game.mjs   # compiles and stores
-ink build game.ink --target javascript -o build/game.mjs   # restores
+export INK_BUILD_CACHE="$PWD/build/ink-cache"
+export INK_BUILD_CACHE_LOG=1
+ink build game.ink --target javascript -o build/game.mjs
+ink build game.ink --target native -o build/game
 ~~~
 
-Set `INK_BUILD_CACHE_LOG=1` to see each decision (`hit`, `miss`, `stored`,
-`damaged`) on standard error.
+The log reports hits, misses, stores, damage and reused Rust inputs on standard
+error. Application packages still require a fresh output directory on every run.
 
-## What is cached
+## Which work can be reused?
 
-Exactly two command lines:
+| Build | Reused work | Work performed again |
+| --- | --- | --- |
+| `check SOURCE.ink --json` | The successful output line | Import walk and input hashing |
+| Plain `build SOURCE.ink --target javascript -o OUTPUT` | JavaScript and plan file | Import walk, hashing and output publication |
+| `emit-rust` and state builds targeting Rust, native or Wasm | Generated source and, for projects, the ABI and wire contracts | Admission, selection, exports, requested initial state, maps, packaging and any required Cargo invocation |
+| `build-app` with a plain Ink entry | CPU emission, evaluated configuration and frame data, and generated shader source | Asset validation and hashing, shader validation, matching the frame to that shader, instance preparation, packaging and Cargo where required |
+| Applications with a separate `--graphics` entry | A separate entry for each source graph | A changed file invalidates each graph that imports it |
+| Rust-backed builds using the runtime toolchain | Cargo dependencies and fresh compilation units | Cargo resolves the applicable flags, dependencies, compiler and target |
 
-| Command | Stored result |
-| --- | --- |
-| `ink check SOURCE.ink --json` | The line printed on success |
-| `ink build SOURCE.ink --target javascript -o OUTPUT` | `OUTPUT` and `OUTPUT.plan.json` |
+The first two rows match exact command shapes. Extra options bypass whole-command
+reuse. Source-map application builds and package inputs bypass the corresponding
+application source lookup. The compiler always reads an external `--shader` file
+again. Output bundles are assembled in a fresh staging directory even on a hit.
+No executable, saved game, asset bytes, checked module or proof is restored from a
+source entry. The application runtime still reads the assets for this build.
 
-Any other command, target, option or source kind (a package manifest or
-archive, `--core`, `--optimise`, `--selection`, `--source-map` and so on) runs
-as it always has and neither reads nor writes the cache. Failures are never
-stored.
+## Identity and invalidation
 
-## When a stored result is used
+Entries include the SHA-256 of the running compiler and the `INK_*` environment
+except for the cache controls. An executable's digest is remembered by its path,
+size, modification time and inode where available. Clear the cache if replacing
+a compiler in place while retaining all those attributes.
 
-A request is identified by all of:
+Whole-command keys cover source arguments and the path and digest of every
+input, including standard modules. Application keys cover the import walk and
+source hashes, entry names, CPU target, requested read loans and shared record
+choices. Paths inside the working directory are relative to it, so generating
+the same source tree in a new staging directory can hit. The compiler compares
+the files actually loaded with that walk before storing. Settings applied
+after source generation, such as the browser transfer mode, are applied again.
+Standalone Rust emissions use the checked core identity, table representation
+and any checked selection's input, result and package. Selection and proof
+checking retain their ordinary validation.
 
-* the SHA-256 of the running `ink` executable;
-* the command shape and the source argument as written;
-* the path and SHA-256 of every file the load reads, found by the loader's own
-  import walk, including embedded standard modules;
-* every `INK_*` environment variable other than the cache's own.
+## Cargo
 
-Change any byte of any imported file, or the compiler, and the request is a
-different one. The output path is not part of the identity, so the same
-program can be restored to another location. Paths are, so two checkouts do
-not share entries.
+`INK_COMPILED_TARGET_DIR` still takes precedence. Otherwise cached builds
+share `$INK_BUILD_CACHE/cargo-v1`. The runtime holds a lock through compilation
+and copying out the requested artifact. For applications it maintains the
+latest generated inputs per native or Wasm workspace under that target.
+Unchanged files retain their modification times after a byte comparison.
+Changed files get fresh writes. Stale files do not enter the new workspace.
+Published project files are independent copies. External GPU buffers stay
+outside this workspace. Cargo still runs on a hit and determines freshness.
 
-The executable's digest is remembered against its path, length, modification
-time and inode so that it is not rehashed on every command. A compiler
-replaced in place without changing any of those is not noticed; delete the
-cache directory if you do that.
+## Trust and storage
 
-## Trust
+The cache is as trusted as a build directory. Length and digest checks detect
+accidental corruption. They do not authenticate a writer. If a source entry is
+missing, damaged or unreadable, the compiler runs the normal source generator.
+A failing compiler or Cargo invocation remains a build failure.
 
-The cache directory is trusted exactly as the output directory is. Anyone who
-can write it can already replace the generated program. Entries are checked
-against their recorded lengths and digests before use, which detects damage
-and truncation, not a deliberate edit. A damaged entry is removed and rebuilt.
-
-A stored result is the output of an earlier run of the same compiler on the
-same bytes. It carries no proof, selection, equality or profitability
-authority, and no other command reads it. Commands that replay proofs or
-select implementations are outside the cached shapes and still do all of
-their own checking.
-
-## Granularity and limits
-
-One entry is one whole program. That suits a project made of many independent
-programs: editing one source rebuilds only the programs that import it. It
-does nothing for a single large program after an edit, and an edit to a module
-that every program imports rebuilds every program. Reuse inside one program
-needs incremental checking and lowering, which this does not provide.
-
-Entries are deflated. There is no eviction: delete the directory, or any part
-of it, at any time. See the [measurements](../reports/build-cache-2026-12-24/README.md).
+Source entries are compressed. Individual emission entries over 256 MiB are
+skipped. Storage has no automatic eviction. Remove unused entries or the
+whole directory while builds are idle. The [original benchmark](../reports/build-cache-2026-12-24/README.md)
+covers only the two whole-command paths.

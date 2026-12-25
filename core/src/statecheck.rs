@@ -635,7 +635,7 @@ impl Context<'_> {
                     }
                     return Ok(a.result.clone());
                 }
-                if let Some(f) = self.p.functions.iter().find(|f| &f.name == n) {
+                if let Some(f) = crate::declarations::function(self.p, n) {
                     if args.len() != f.params.len() {
                         return Err(format!("{n} argument count mismatch"));
                     }
