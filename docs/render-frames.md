@@ -308,3 +308,25 @@ table size and draw counts share one allocation and one dispatch until
 an input changes. A different packed count source, texture inputs or a
 visibility mask keep the tables separate. Each view still counts towards
 the frame storage budget, including on devices without sharing.
+
+### Retaining offscreen passes
+
+The native typed build records where an offscreen prefix can end. Its
+color targets must survive all later writes. For every depth extent, the
+first later use must clear depth. The surface always draws. A light map
+can therefore survive a camera move without relying on a declaration by
+the application.
+
+Each uploaded input names its earliest affected pass. This includes
+packed draw counts, expanded tables, preparation kernels, alternate
+entries and fragment selection tests. For direct uniform field reads the
+compiler follows calls and checks the field ranges against WGSL layout.
+The host compares the uploaded bits of those words. A whole-structure
+load or unresolved selection makes the entire buffer a dependency.
+Unavailable words force the dependent passes to run.
+
+Only callers using both `track_writes` and `draw_with_inputs` reuse
+offscreen passes. Invalidate after every write, including updates on
+steps with no presentation. Submit every recorded draw in order.
+Switching bindings, a count-only draw, resize or device recovery forces
+a new full draw. Reuse requires no extra color or depth allocation.

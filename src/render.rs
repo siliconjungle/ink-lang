@@ -203,6 +203,9 @@ fn resolve_colors(frame: &mut Frame, module: &naga::Module) -> LangResult<()> {
 }
 
 fn check_frame(frame: &mut Frame, module: &naga::Module, info: &naga::valid::ModuleInfo) -> LangResult<()> {
+    if frame.retention.is_some() {
+        return Err("pass retention must come from checked graphics entries".into());
+    }
     if !frame.expansions.is_empty() {
         return Err("buffer expansions must come from checked graphics entries".into());
     }

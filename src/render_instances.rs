@@ -6,6 +6,8 @@ use crate::{graphics::Program, LangResult};
 use naga::{AddressSpace, ArraySize, ShaderStage, StorageAccess, TypeInner};
 use std::collections::BTreeSet;
 
+#[path = "render_cache.rs"]
+mod cache;
 #[path = "render_variants.rs"]
 mod variants;
 
@@ -533,6 +535,7 @@ pub(crate) fn prepare_instances(frame: &mut Frame, shader: &Program) -> LangResu
         }
         pass.prepare = info;
     }
+    frame.retention = cache::plan(frame, shader);
     if let Some(f) = frame.fallback.as_mut() {
         prepare_instances(f, shader)?;
     }

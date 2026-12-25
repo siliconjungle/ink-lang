@@ -8,7 +8,49 @@ pub struct Frame {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub expansions: Vec<Expansion>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention: Option<Retention>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<Box<Frame>>,
+}
+
+/// Eligible offscreen pass counts and the earliest pass that reads each
+/// uploaded buffer or uniform word. Generated only from checked entries.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Retention {
+    pub cuts: Vec<usize>,
+    pub inputs: Vec<(String, usize)>,
+    pub uniforms: Vec<(String, Vec<(u32, usize)>)>,
+}
+
+impl Retention {
+    /// Compare the actual upload bits, including signed zero and padding.
+    /// A missing word must prevent reuse both now and when it reappears.
+    #[allow(dead_code)]
+    pub fn prefix(
+        &self,
+        mut first: usize,
+        previous: &mut Vec<Option<u32>>,
+        words: &std::collections::BTreeMap<String, Vec<u32>>,
+    ) -> usize {
+        let mut cursor = 0;
+        for (name, fields) in &self.uniforms {
+            let buffer = words.get(name);
+            for &(word, pass) in fields {
+                let current = buffer.and_then(|v| v.get(word as usize)).copied();
+                if current.is_none() || previous.get(cursor) != Some(&current) {
+                    first = first.min(pass);
+                }
+                if let Some(slot) = previous.get_mut(cursor) {
+                    *slot = current;
+                } else {
+                    previous.push(current);
+                }
+                cursor += 1;
+            }
+        }
+        self.cuts.iter().rev().copied().find(|n| *n <= first).unwrap_or(0)
+    }
 }
 
 /// Compiler-derived cache replacing one uploaded array for the draw.

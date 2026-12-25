@@ -1180,6 +1180,8 @@ graphics {
     let out = tmp.0.join("game");
     success(&args, &out);
     let plan = json(out.join("native/src/frame.json"));
+    assert_eq!(plan["retention"]["cuts"], serde_json::json!([1]));
+    assert_eq!(plan["retention"]["inputs"], serde_json::json!([["words", 0]]));
     assert_eq!(plan["expansions"][0]["source"], "words");
     assert_eq!(plan["expansions"][0]["capacity"], 8192);
     assert_eq!(plan["expansions"][0]["inputs"], serde_json::json!([[0, "words"]]));

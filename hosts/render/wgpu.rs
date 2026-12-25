@@ -1,7 +1,7 @@
 //! Ink render host for wgpu.
 use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use wgpu::util::DeviceExt;
 
 #[path = "schema.rs"]
@@ -49,7 +49,17 @@ struct ExpandedBuffer {
     valid: AtomicBool,
 }
 
+// Offscreen textures belong to the frame. Switching the binding set must
+// force a complete draw even when both sets have unchanged input words.
+#[derive(Default)]
+struct History {
+    owner: Weak<AtomicUsize>,
+    words: Vec<Option<u32>>,
+}
+
 pub struct RenderFrame {
+    retention: Option<schema::Retention>,
+    history: Mutex<History>,
     expansions: Vec<Expansion>,
     textures: BTreeMap<String, wgpu::TextureView>,
     passes: Vec<Pass>,
@@ -64,17 +74,23 @@ pub struct RenderBindings {
     packed_sources: Vec<wgpu::Buffer>,
     prepared: Vec<Option<InstanceBindings>>,
     dependencies: Vec<(String, usize)>,
+    watched: Vec<(String, usize)>,
+    dirty: Arc<AtomicUsize>,
     tracked: bool,
 }
 
 impl RenderBindings {
-    /// Enable reuse of computed tables. Call invalidate before recording the
-    /// next draw after changing any buffer, including non-presented steps.
+    /// Enable reuse of computed tables and offscreen passes. Submit draws
+    /// in recording order. Call invalidate before recording the next draw
+    /// after changing any buffer, including non-presented steps.
     pub fn track_writes(&mut self) {
         self.tracked = true;
     }
 
     pub fn invalidate(&self, source: &str) {
+        if let Some((_, first)) = self.watched.iter().find(|(name, _)| name == source) {
+            self.dirty.fetch_min(*first, Ordering::Relaxed);
+        }
         for stage in self.expanded.iter().flatten() {
             if stage.inputs.iter().any(|s| s == source) {
                 stage.valid.store(false, Ordering::Relaxed);
@@ -559,7 +575,8 @@ impl RenderFrame {
             });
             passes.push(Pass { pipeline, prepare, banked, backdrop, blend: pass.blend, depth: pass.depth, depth_view, bindings, attachments, targets, viewport, draw: pass.draw, packed: slot });
         }
-        Ok(Self { textures, passes, layouts, packed, quads, expansions })
+        Ok(Self { textures, passes, layouts, packed, quads, expansions,
+            retention: frame.retention, history: Mutex::default() })
     }
 
     /// Rebind only when the allocations supplying named inputs change.
@@ -696,7 +713,25 @@ impl RenderFrame {
                 scratch, stream, reusable, prepared_count,
             }))
         }).collect::<Result<Vec<_>,String>>()?;
-        Ok(RenderBindings { groups, packed_sources, prepared, dependencies, tracked: false, expanded })
+        let watched = self.retention.as_ref().map(|p| p.inputs.clone()).unwrap_or_default();
+        Ok(RenderBindings { groups, packed_sources, prepared, dependencies, tracked: false, expanded,
+            watched, dirty: Arc::new(AtomicUsize::new(0)) })
+    }
+
+    fn retained(&self, bindings: &RenderBindings, words: Option<&BTreeMap<String, Vec<u32>>>) -> usize {
+        let Some(plan) = &self.retention else { return 0 };
+        let mut history = self.history.lock().unwrap();
+        let Some(words) = words.filter(|_| bindings.tracked) else {
+            history.owner = Weak::new();
+            return 0;
+        };
+        let owner = Arc::downgrade(&bindings.dirty);
+        let mut first = bindings.dirty.swap(usize::MAX, Ordering::Relaxed);
+        if !history.owner.ptr_eq(&owner) {
+            history.owner = owner;
+            first = 0;
+        }
+        plan.prefix(first, &mut history.words, words)
     }
 
     #[allow(dead_code)] // Count-only hosts keep the original entry point.
@@ -707,7 +742,7 @@ impl RenderFrame {
         bindings: &RenderBindings,
         capacity: impl Fn(&str) -> u32,
     ) {
-        self.record(encoder, target, bindings, capacity, |_, _| None)
+        self.record(encoder, target, bindings, self.retained(bindings, None), capacity, |_, _| None)
     }
 
     /// The host must pass the current contents of its uploaded buffers,
@@ -720,7 +755,7 @@ impl RenderFrame {
         bindings: &RenderBindings,
         words: &BTreeMap<String, Vec<u32>>,
     ) {
-        self.record(encoder, target, bindings, |name| words[name][0],
+        self.record(encoder, target, bindings, self.retained(bindings, Some(words)), |name| words[name][0],
             |name, word| words.get(name)?.get(word).copied())
     }
 
@@ -729,6 +764,7 @@ impl RenderFrame {
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
         bindings: &RenderBindings,
+        skip: usize,
         capacity: impl Fn(&str) -> u32,
         read: impl Fn(&str, usize) -> Option<u32>,
     ) {
@@ -748,7 +784,7 @@ impl RenderFrame {
                 encoder.copy_buffer_to_buffer(source, 0, args, 4, 4);
             }
         }
-        let mut remaining = self.passes.as_slice();
+        let mut remaining = &self.passes[skip..];
         let instances = |pass: &Pass| pass.draw.packed_count.as_deref()
             .map(&capacity).unwrap_or(pass.draw.instances);
         while let Some((pass, following)) = remaining.split_first() {
