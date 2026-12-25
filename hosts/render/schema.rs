@@ -127,6 +127,38 @@ pub struct FragmentVariant {
     pub entry: String,
     pub inputs: Vec<u32>,
     pub tests: Vec<WordTest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<FragmentSpan>,
+}
+
+/// An optional further specialization within an indexed fast draw.
+/// The tested word is relative to the first instance of the entire draw.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FragmentSpan {
+    pub entry: String,
+    pub test: WordTest,
+}
+
+impl FragmentSpan {
+    #[allow(dead_code)]
+    pub fn runs<'a>(&'a self, count: u32, read: impl Fn(&str, usize) -> Option<u32> + 'a)
+        -> impl Iterator<Item = (std::ops::Range<u32>, bool)> + 'a
+    {
+        let test = &self.test;
+        let selected = move |i: u32| test.word.checked_add(i)
+            .and_then(|j| read(&test.source, j as usize))
+            .is_some_and(|word| word & test.mask == test.expected);
+        let mut next = 0;
+        std::iter::from_fn(move || {
+            if next == count { return None; }
+            let start = next;
+            let active = selected(start);
+            next += 1;
+            while next < count && selected(next) == active { next += 1; }
+            Some((start..next, active))
+        })
+    }
 }
 
 #[derive(Deserialize, Serialize)]

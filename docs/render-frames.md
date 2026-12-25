@@ -215,6 +215,33 @@ ordinary prepared fragment. Both entries share the same geometry, tables
 and draw order. The author is responsible for image equivalence whenever
 the condition holds. Test entering and leaving the condition.
 
+### Specializing contiguous indexed draws
+
+A prepared indexed draw can further specialize the fast fragment for
+groups of adjacent instances. For a fragment named `finish`, declare
+`span_finish` with the original fragment signature, in addition to
+`fast_finish` and its fixed condition. Supply the per-instance test in
+the same graphics block.
+
+```ink
+fn when_span_finish(j:u32)->Bool {
+    return (jobs[2u+j] & 512u)==512u;
+}
+```
+
+The native host first tests `when_fast_finish`. If it passes, the host
+checks one uploaded word per instance. Use a bound, read-only runtime
+array of u32 words. Index it by the zero-based instance number, with an
+optional unsigned constant offset. An optional mask and the comparison
+value must also be unsigned literals. The compiler rejects other
+expressions. A missing word or an overflowing offset uses `fast_finish`.
+
+Adjacent instances with the same result form one draw. The host changes
+only the fragment pipeline and the range in the existing index buffer.
+Instance order, triangle order and index values are unchanged. This works
+best with long runs. Ensure the indexed geometry actually corresponds
+to the tested words for every view covered by the fixed condition.
+
 ### Ordered visible quads
 
 When a prepared, banked strip has many hidden instances, its compute

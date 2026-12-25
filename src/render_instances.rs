@@ -333,7 +333,7 @@ fn stage(
     }
     let fragment = if cached { prepared } else { fs };
     let variant = variants::fragment(
-        shader, pass, fragment, if cached { vs } else { prepared }, expansions,
+        shader, pass, fragment, if cached { vs } else { prepared }, expansions, indices,
     )?;
     Ok(Some(InstanceStage {
         kernel,

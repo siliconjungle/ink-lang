@@ -1,7 +1,7 @@
 //! Trusted graphics may provide a faster fragment for a prepared draw.
 //! The author supplies both implementations. Only the input predicate is
 //! lowered here. It is a bounded conjunction of literal comparisons.
-use super::super::schema::{Expansion, FragmentVariant, Pass, WordTest};
+use super::super::schema::{Expansion, FragmentSpan, FragmentVariant, Pass, WordTest};
 use crate::{graphics::Program, LangResult};
 use naga::{
     BinaryOperator as Op, Expression as E, Function, Handle, Literal, ShaderStage, Statement,
@@ -62,12 +62,85 @@ fn address(module: &naga::Module, f: &Function, mut pointer: Expr) -> Option<(u3
     }
 }
 
+// Only accept a direct word per instance, optionally after a fixed header.
+// Never run user shader code on the host to choose a pipeline.
+fn span_address(module: &naga::Module, f: &Function, pointer: Expr) -> Option<(u32, u32)> {
+    let code = &f.expressions;
+    let E::Access { base, index } = code[pointer] else {
+        return None;
+    };
+    let E::GlobalVariable(global) = code[base] else {
+        return None;
+    };
+    let input = &module.global_variables[global];
+    let binding = input.binding.as_ref()?;
+    if binding.group != 0
+        || !matches!(input.space, naga::AddressSpace::Storage { access } if access == naga::StorageAccess::LOAD)
+    {
+        return None;
+    }
+    let TypeInner::Array {
+        base,
+        size: naga::ArraySize::Dynamic,
+        stride: 4,
+    } = module.types[input.ty].inner
+    else {
+        return None;
+    };
+    if !matches!(
+        module.types[base].inner,
+        TypeInner::Scalar(naga::Scalar::U32)
+    ) {
+        return None;
+    }
+    let offset = match code[index] {
+        E::FunctionArgument(0) => 0,
+        E::Binary {
+            op: Op::Add,
+            left,
+            right,
+        } => match (&code[left], &code[right]) {
+            (E::Literal(Literal::U32(n)), E::FunctionArgument(0))
+            | (E::FunctionArgument(0), E::Literal(Literal::U32(n))) => *n,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some((binding.binding, offset))
+}
+
+fn span_test(
+    module: &naga::Module,
+    f: &Function,
+    pass: &Pass,
+    expansions: &[Expansion],
+) -> Option<WordTest> {
+    let [arg] = f.arguments.as_slice() else {
+        return None;
+    };
+    if !matches!(
+        module.types[arg.ty].inner,
+        TypeInner::Scalar(naga::Scalar::U32)
+    ) || !f.local_variables.is_empty()
+    {
+        return None;
+    }
+    let (Statement::Return { value: Some(id) }, prefix) = f.body.split_last()? else {
+        return None;
+    };
+    if !prefix.iter().all(|s| matches!(s, Statement::Emit(_))) {
+        return None;
+    }
+    test(module, f, *id, pass, expansions, span_address)
+}
+
 fn test(
     module: &naga::Module,
     f: &Function,
     id: Expr,
     pass: &Pass,
     expansions: &[Expansion],
+    address: fn(&naga::Module, &Function, Expr) -> Option<(u32, u32)>,
 ) -> Option<WordTest> {
     let code = &f.expressions;
     let E::Binary {
@@ -103,9 +176,7 @@ fn test(
     };
     let (slot, word) = address(module, f, pointer)?;
     let input = pass.bindings.iter().find(|b| b.slot == slot)?;
-    if input.resource.is_texture()
-        || expansions.iter().any(|e| e.source == input.source)
-    {
+    if input.resource.is_texture() || expansions.iter().any(|e| e.source == input.source) {
         return None;
     }
     Some(WordTest {
@@ -148,22 +219,22 @@ fn tests(
                 pending.push(right);
                 pending.push(left);
             }
-            _ => tests.push(test(module, f, value, pass, expansions)?),
+            _ => tests.push(test(module, f, value, pass, expansions, address)?),
         }
     }
     Some(tests)
 }
 
-pub(super) fn fragment(
+fn pair(
     shader: &Program,
     pass: &Pass,
     original: usize,
     vertex: usize,
-    expansions: &[Expansion],
-) -> LangResult<Option<FragmentVariant>> {
+    prefix: &str,
+) -> LangResult<Option<(String, Handle<Function>, Vec<u32>)>> {
     let module = &shader.module;
     let before = &module.entry_points[original];
-    let name = format!("fast_{}", before.name);
+    let name = format!("{prefix}_{}", before.name);
     let guard = format!("when_{name}");
     let enabled = module
         .functions
@@ -172,7 +243,7 @@ pub(super) fn fragment(
     let alternate = super::find(shader, &name, ShaderStage::Fragment);
     let (i, condition) = match (alternate, enabled) {
         (None, None) => return Ok(None),
-        (Some(i), Some((_, f))) => (i, f),
+        (Some(i), Some((handle, _))) => (i, handle),
         _ => return Err(format!("{name} and {guard} must be supplied together")),
     };
     let after = &module.entry_points[i].function;
@@ -208,13 +279,42 @@ pub(super) fn fragment(
             inputs.insert(b.binding);
         }
     }
-    let tests = tests(module, condition, pass, expansions).ok_or_else(|| {
-        format!("{guard} requires fixed comparisons of uploaded words with u32 or f32 literals, joined with &")
+    Ok(Some((name, condition, inputs.into_iter().collect())))
+}
+
+pub(super) fn fragment(
+    shader: &Program,
+    pass: &Pass,
+    original: usize,
+    vertex: usize,
+    expansions: &[Expansion],
+    indexed: bool,
+) -> LangResult<Option<FragmentVariant>> {
+    let module = &shader.module;
+    let fast = pair(shader, pass, original, vertex, "fast")?;
+    let specialized = pair(shader, pass, original, vertex, "span")?;
+    if specialized.is_some() && (!indexed || fast.is_none()) {
+        return Err("span fragments require an indexed draw and a fast fragment".into());
+    }
+    let Some((entry, condition, inputs)) = fast else {
+        return Ok(None);
+    };
+    let tests = tests(module, &module.functions[condition], pass, expansions).ok_or_else(|| {
+        format!("when_{entry} requires fixed comparisons of uploaded words with u32 or f32 literals, joined with &")
     })?;
+    let span = if let Some((entry, condition, _)) = specialized {
+        let test = span_test(module, &module.functions[condition], pass, expansions).ok_or_else(|| {
+            format!("when_{entry} requires one u32 instance parameter and a masked or plain comparison on a read-only word array indexed by that instance plus a constant")
+        })?;
+        Some(FragmentSpan { entry, test })
+    } else {
+        None
+    };
     Ok(Some(FragmentVariant {
-        entry: name,
+        entry,
         tests,
-        inputs: inputs.into_iter().collect(),
+        inputs,
+        span,
     }))
 }
 
@@ -258,6 +358,7 @@ mod checks {
         let tests = tests(&module, f, &pass, &expansions)?;
         Some(FragmentVariant {
             entry: "fast_draw".into(),
+            span: None,
             tests,
             inputs: vec![],
         })
@@ -278,6 +379,34 @@ mod checks {
         assert!(!matches(1.0, 0x75));
         assert!(!variant.matches(|_, _| None));
         assert!(matches(1.0, 0x84));
+    }
+
+    #[test]
+    fn span_runs_preserve_order_and_fall_back_on_missing_words() {
+        let mut span = FragmentSpan {
+            entry: "span_draw".into(),
+            test: WordTest {
+                source: "data".into(),
+                word: 2,
+                mask: 8,
+                expected: 8,
+            },
+        };
+        let rows = [8, 8, 0, 0, 9, 11, 1, 8];
+        let runs = |s: &FragmentSpan, n| s.runs(n, |_, i| rows.get(i).copied()).collect::<Vec<_>>();
+        assert!(runs(&span, 0).is_empty());
+        assert_eq!(
+            runs(&span, 8),
+            [
+                (0..2, false),
+                (2..4, true),
+                (4..5, false),
+                (5..6, true),
+                (6..8, false)
+            ]
+        );
+        span.test.word = u32::MAX;
+        assert_eq!(runs(&span, 4), [(0..4, false)]);
     }
 
     #[test]

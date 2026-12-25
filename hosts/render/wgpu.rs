@@ -264,6 +264,7 @@ struct InstanceStage {
     compute: wgpu::ComputePipeline,
     raster: wgpu::RenderPipeline,
     variant: Option<wgpu::RenderPipeline>,
+    span: Option<wgpu::RenderPipeline>,
 }
 
 impl InstanceStage {
@@ -315,6 +316,15 @@ impl InstanceStage {
             }
         };
         let raster = device.create_render_pipeline(&prepared);
+        let span = if let Some(s) = plan.variant.as_ref().and_then(|v| v.span.as_ref()) {
+            // Indexed pipelines share the original explicit bind group layout.
+            if !indexed { return None; }
+            let mut desc = prepared.clone();
+            desc.fragment.as_mut()?.entry_point = Some(&s.entry);
+            Some(device.create_render_pipeline(&desc))
+        } else {
+            None
+        };
         let variant = if let Some(v) = &plan.variant {
             Some(device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 fragment: Some(wgpu::FragmentState {
@@ -326,7 +336,7 @@ impl InstanceStage {
             None
         };
         let scan = plan.visibility.map(|_| QuadScan::new(device));
-        Some(Self {plan,compute,raster,variant,scan})
+        Some(Self {plan,compute,raster,variant,span,scan})
     }
 }
 
@@ -822,9 +832,10 @@ impl RenderFrame {
                     let n=instances(pass);
                     if n==0 {continue;}
                     if n <= stage.plan.capacity || matches!(stage.plan.output, PreparedOutput::Fragment(_)) {
-                        let (pipeline, draw) = match (&stage.variant, &stage.plan.variant) {
-                            (Some(pipeline), Some(v)) if v.matches(&read) => (pipeline, &groups.variant),
-                            _ => (&stage.raster, &groups.draw),
+                        let (pipeline, draw, span) = match (&stage.variant, &stage.plan.variant) {
+                            (Some(pipeline), Some(v)) if v.matches(&read) =>
+                                (pipeline, &groups.variant, v.span.as_ref().zip(stage.span.as_ref())),
+                            _ => (&stage.raster, &groups.draw, None),
                         };
                         raster.set_pipeline(pipeline);
                         if let Some(draw) = draw {
@@ -840,7 +851,15 @@ impl RenderFrame {
                         } else {
                             raster.set_bind_group(0, &bindings.groups[pass.bindings], &[]);
                             raster.set_index_buffer(groups.scratch.slice(..), wgpu::IndexFormat::Uint32);
-                            raster.draw_indexed(0..pass.draw.vertices * n, 0, 0..1);
+                            let size = pass.draw.vertices;
+                            if let Some((choice, alternate)) = span {
+                                for (range, selected) in choice.runs(n, &read) {
+                                    raster.set_pipeline(if selected {alternate} else {pipeline});
+                                    raster.draw_indexed(size*range.start..size*range.end, 0, 0..1);
+                                }
+                            } else {
+                                raster.draw_indexed(0..size * n, 0, 0..1);
+                            }
                         }
                         continue;
                     }

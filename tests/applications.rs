@@ -932,6 +932,40 @@ graphics {
         reject(&args, &tmp.0.join("invalid"), err);
     }
 
+    let index = r#"
+graphics {
+    @group(0) @binding(200) var<storage,read_write> triangles:Array<u32,6>;
+    @compute @workgroup_size(1,1,1)
+    fn index_screen(@builtin(global_invocation_id) id:Vec3<u32>) {
+        triangles[id.x+id.y*3u]=id.x;
+    }
+    @vertex @builtin(position)
+    fn indexed_screen(@builtin(vertex_index) i:u32)->Vec4<f32> {
+        return Vec4<f32>(f32((i << 1u)&2u)*2.0-1.0,f32(i&2u)*2.0-1.0,0.0,1.0);
+    }
+}
+"#;
+    let span = r#"
+graphics {
+    fn when_span_field(j:u32)->Bool {return (colors[2u+j] & 8u)==8u;}
+    @fragment @location(0)
+    fn span_field(@builtin(position) p:Vec4<f32>)->Vec4<f32> {
+        return Vec4<f32>(1.0);
+    }
+}
+"#;
+    for (extra, message) in [
+        (format!("{stage}{guard}{span}"), "require an indexed draw"),
+        (format!("{index}{span}"), "require an indexed draw and a fast fragment"),
+        (format!("{index}{guard}{span}").replace("fn when_span_field", "fn guard"), "must be supplied together"),
+        (format!("{index}{guard}{span}").replace("2u+j", "colors[j]"), "one u32 instance"),
+        (format!("{index}{guard}{span}").replace("2u+j", "2u*j"), "one u32 instance"),
+        (format!("{index}{guard}{span}").replace("2u+j", "2u"), "one u32 instance"),
+    ] {
+        fs::write(&source, original.clone() + &extra).unwrap();
+        reject(&args, &tmp.0.join("invalid"), message);
+    }
+
     for (entries, message) in [
         (
             stage.replace("prepared_screen", "prepared_screen_using_corners"),
@@ -995,6 +1029,15 @@ graphics {
     assert!(data.contains("pub type l_Session=InkShared<InkFields_Session>"));
     assert!(out.join("native/inkbatch0/lib.rs").is_file());
     assert!(out.join("native/src/initial-state.rs").is_file());
+
+    fs::write(&source, original.clone() + index + guard + span).unwrap();
+    let indexed = tmp.0.join("spans");
+    success(&args, &indexed);
+    let frame = json(indexed.join("native/src/frame.json"));
+    let choice = &frame["passes"][0]["prepare"]["variant"]["span"];
+    assert_eq!(choice["entry"], "span_field");
+    assert_eq!(choice["test"]["word"], 2);
+    assert_eq!(choice["test"]["mask"], 8);
 
     let shared = stage.replace("prepare_screen", "prepare_corners")
         .replace("prepared_screen", "prepared_screen_using_corners");
