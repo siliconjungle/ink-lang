@@ -1,7 +1,7 @@
 //! Trusted graphics may provide a faster fragment for a prepared draw.
 //! The author supplies both implementations. Only the input predicate is
 //! lowered here. It is a bounded conjunction of literal comparisons.
-use super::super::schema::{Expansion, FragmentVariant, Pass, Resource, WordTest};
+use super::super::schema::{Expansion, FragmentVariant, Pass, WordTest};
 use crate::{graphics::Program, LangResult};
 use naga::{
     BinaryOperator as Op, Expression as E, Function, Handle, Literal, ShaderStage, Statement,
@@ -103,7 +103,7 @@ fn test(
     };
     let (slot, word) = address(module, f, pointer)?;
     let input = pass.bindings.iter().find(|b| b.slot == slot)?;
-    if input.resource == Resource::FloatTexture
+    if input.resource.is_texture()
         || expansions.iter().any(|e| e.source == input.source)
     {
         return None;

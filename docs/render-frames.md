@@ -28,6 +28,19 @@ to a named value supplied by the adapter, or load the preceding pass's image.
 The builder checks the WGSL module, shader slots and stages, output locations,
 attachment sizes, and order of texture reads and writes.
 
+For exact object IDs or packed shadow layers, write a scalar `u32` to
+an offscreen `Rgba8Unorm` attachment. Every writer must use this form.
+Keep the ordinary image binding (`Resource.FloatTexture`) in the frame.
+The compiler resolves the attachment and its readers to `R32Uint` and
+`UintTexture` in the host plan. Read `textureLoad(map, cell, 0).x` from a
+`Texture2D<u32>`. Red occupies the low byte of a packed shader word, as in
+`pack4x8unorm`. The usual `render.clear("labels", 0xRRGGBBAA)` color
+therefore reads back as `0xAABBGGRR`.
+`render.load` preserves the preceding contents. Blending and named color
+clears are rejected on these targets. The two passes in
+[words.ink](../examples/graphics/words.ink) test both a write and a
+preserved clear value. The result should be solid green.
+
 A `ViewportFrame` can scale a texture's width and height independently and
 restrict a draw to an integer rectangle measured in output-size units. The
 hosts encode consecutive draws that load the same attachments in one render

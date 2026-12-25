@@ -31,6 +31,7 @@ export async function createRenderFrame(device, surfaceFormat, width, height, cl
       let format;
       switch (descriptor.format) {
         case 'Rgba8Unorm': format = 'rgba8unorm'; break;
+        case 'R32Uint': format = 'r32uint'; break;
         case 'Rgba16Float':
         case 'Rgba16FloatOr8Unorm': format = 'rgba16float'; break;
         default: throw new Error('Unknown render target format ' + descriptor.format);
@@ -60,8 +61,10 @@ export async function createRenderFrame(device, surfaceFormat, width, height, cl
         if (parameter !== null && !Object.hasOwn(clearParameters, parameter)) {
           throw new Error(`Missing render clear value ${parameter}`);
         }
-        return { view, loadOp: attachment.load ? 'load' : 'clear', storeOp: 'store',
-          clearValue: parameter === null ? rgba(attachment.rgba) : clearParameters[parameter] };
+        const clearValue = formats.get(attachment.target) === 'r32uint'
+          ? [attachment.rgba, 0, 0, 0]
+          : parameter === null ? rgba(attachment.rgba) : clearParameters[parameter];
+        return { view, loadOp: attachment.load ? 'load' : 'clear', storeOp: 'store', clearValue };
       });
       const descriptor = { colorAttachments };
       const targets = pass.attachments.map(attachment => attachment.target);
@@ -128,7 +131,7 @@ export async function createRenderFrame(device, surfaceFormat, width, height, cl
         for (const [key, { layout, bindings }] of layouts) {
           groups.set(key, device.createBindGroup({
             layout, entries: bindings.map(binding => ({ binding: binding.slot,
-              resource: binding.resource === 'FloatTexture' ? textures.get(binding.source) :
+              resource: isTexture(binding) ? textures.get(binding.source) :
                 { buffer: buffer(binding.source) } })),
           }));
         }
@@ -164,12 +167,16 @@ export async function createRenderFrame(device, surfaceFormat, width, height, cl
   }
 }
 
+function isTexture(binding) {
+  return binding.resource === 'FloatTexture' || binding.resource === 'UintTexture';
+}
+
 function layoutEntry(binding) {
   const visibility = (binding.vertex ? GPUShaderStage.VERTEX : 0) |
     (binding.fragment ? GPUShaderStage.FRAGMENT : 0);
   const slot = { binding: binding.slot, visibility };
-  if (binding.resource === 'FloatTexture') {
-    return { ...slot, texture: { sampleType: 'unfilterable-float' } };
+  if (isTexture(binding)) {
+    return { ...slot, texture: { sampleType: binding.resource === 'UintTexture' ? 'uint' : 'unfilterable-float' } };
   }
   return { ...slot, buffer: { type: binding.resource === 'Uniform' ? 'uniform' : 'read-only-storage' } };
 }

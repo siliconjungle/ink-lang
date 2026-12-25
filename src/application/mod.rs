@@ -402,7 +402,7 @@ fn validate_buffers(frame: &Frame, graphics: &graphics::Program, files: &Files) 
                 return Err("application passes require literal clear values".into());
             }
             for binding in &pass.bindings {
-                if binding.resource == Resource::FloatTexture {
+                if binding.resource.is_texture() {
                     continue;
                 }
                 let asset = files

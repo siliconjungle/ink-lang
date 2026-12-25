@@ -1147,6 +1147,43 @@ graphics {
 }
 
 #[test]
+fn integer_targets_preserve_clear_words_and_check_both_sides_of_the_pass() {
+    let tmp = Temp::new("word-target");
+    let source = "examples/graphics/words.ink";
+    let out = tmp.0.join("target");
+    success(&["build-render", source, "frame"], &out);
+    let frame = json(out.join("frame.json"));
+    assert_eq!(frame["textures"][0]["format"], "R32Uint");
+    assert_eq!(frame["passes"][0]["attachments"][0]["rgba"], 0x98badcfeu32);
+    assert_eq!(frame["passes"][1]["bindings"][0]["resource"], "UintTexture");
+
+    let gl = tmp.0.join("gl");
+    success(&["emit-shader", source, "--target", "webgl2"], &gl);
+    let stages = json(gl.join("shader-webgl2.json"));
+    let code = stages["stages"]["verifyWord"]["source"].as_str().unwrap();
+    assert!(code.contains("usampler2D") && code.contains("texelFetch"));
+
+    let ok = fs::read_to_string(source).unwrap();
+    for (old, new, reason) in [
+        ("Rgba8Unorm", "Rgba16Float", "packed output requires RGBA8"),
+        ("Resource.FloatTexture", "Resource.Uniform", "compatible render binding"),
+        (r#"clear("surface",255)"#, r#"clear("labels",255)"#, "inconsistent render output"),
+        (r#"clear("labels",0xfedcba98)"#, r#"clear("surface",0)"#, "inconsistent render output"),
+        ("blend:false", "blend:true", "unblended pass"),
+        (r#"clear("labels",0xfedcba98)"#, r#"clear_with("labels","tint")"#, "constant clear word"),
+    ] {
+        let bad = tmp.0.join("invalid.ink");
+        fs::write(&bad, ok.replacen(old, new, 1)).unwrap();
+        reject(&["build-render", bad.to_str().unwrap(), "frame"], &tmp.0.join("rejected"), reason);
+    }
+    let reader = tmp.0.join("reader.ink");
+    fs::write(&reader, ok.replace("Texture2D<u32>", "Texture2D<f32>")
+        .replace("if value!=expected", "if value!=f32(expected)")).unwrap();
+    reject(&["build-render", reader.to_str().unwrap(), "frame"],
+        &tmp.0.join("bad-reader"), "compatible render binding");
+}
+
+#[test]
 fn native_unorm_graphics_calls_also_lower_to_webgl2() {
     let tmp = Temp::new("unorm");
     let file = tmp.0.join("lanes.ink");

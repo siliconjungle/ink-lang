@@ -410,6 +410,7 @@ impl RenderFrame {
         let formats: BTreeMap<_, _> = frame.textures.iter()
             .map(|texture| (texture.name.as_str(), match texture.format {
                 TextureFormat::Rgba8Unorm => wgpu::TextureFormat::Rgba8Unorm,
+                TextureFormat::R32Uint => wgpu::TextureFormat::R32Uint,
                 TextureFormat::Rgba16Float | TextureFormat::Rgba16FloatOr8Unorm => {
                     wgpu::TextureFormat::Rgba16Float
                 }
@@ -513,7 +514,9 @@ impl RenderFrame {
                 let load = if attachment.load {
                     wgpu::LoadOp::Load
                 } else {
-                    let value = if let Some(name) = &attachment.clear_parameter {
+                    let value = if formats.get(attachment.target.as_str()) == Some(&wgpu::TextureFormat::R32Uint) {
+                        wgpu::Color { r: f64::from(attachment.rgba), g: 0.0, b: 0.0, a: 0.0 }
+                    } else if let Some(name) = &attachment.clear_parameter {
                         clear_parameters.iter().find(|(key, _)| *key == name)
                             .map(|(_, value)| *value).ok_or_else(|| format!("missing render clear value {name}"))?
                     } else {
@@ -592,7 +595,7 @@ impl RenderFrame {
         }).collect::<Result<Vec<_>, String>>()?;
         let groups = self.layouts.iter().map(|layout| {
             let entries = layout.resources.iter().map(|binding| {
-                let resource = if binding.resource == Resource::FloatTexture {
+                let resource = if binding.resource.is_texture() {
                     wgpu::BindingResource::TextureView(&self.textures[&binding.source])
                 } else {
                     buffer(&binding.source)?.as_entire_binding()
@@ -612,7 +615,7 @@ impl RenderFrame {
             let indexed = matches!(plan.output, PreparedOutput::Indices);
             let inputs: Vec<_> = self.layouts[pass.bindings].resources.iter()
                 .filter(|b| plan.inputs.contains(&b.slot)).collect();
-            let reusable = inputs.iter().all(|b| b.resource != Resource::FloatTexture);
+            let reusable = inputs.iter().all(|b| !b.resource.is_texture());
             if reusable {
                 for b in &inputs {
                     if let Some(stage) = replacement(&b.source) {
@@ -648,7 +651,7 @@ impl RenderFrame {
                 let mut entries = Vec::with_capacity(slots.len()+1);
                 for binding in &self.layouts[pass.bindings].resources {
                     if !slots.contains(&binding.slot) {continue;}
-                    let resource = if binding.resource == Resource::FloatTexture {
+                    let resource = if binding.resource.is_texture() {
                         wgpu::BindingResource::TextureView(&self.textures[&binding.source])
                     } else {
                         buffer(&binding.source)?.as_entire_binding()
@@ -866,8 +869,12 @@ fn layout_entry(binding: &schema::Binding) -> wgpu::BindGroupLayoutEntry {
     visibility.set(wgpu::ShaderStages::VERTEX, binding.vertex);
     visibility.set(wgpu::ShaderStages::FRAGMENT, binding.fragment);
     let ty = match binding.resource {
-        Resource::FloatTexture => wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+        Resource::FloatTexture | Resource::UintTexture => wgpu::BindingType::Texture {
+            sample_type: if binding.resource == Resource::UintTexture {
+                wgpu::TextureSampleType::Uint
+            } else {
+                wgpu::TextureSampleType::Float { filterable: false }
+            },
             view_dimension: wgpu::TextureViewDimension::D2,
             multisampled: false,
         },

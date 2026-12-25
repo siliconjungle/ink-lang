@@ -12,7 +12,7 @@ pub(crate) mod schema;
 #[path = "render_instances.rs"]
 mod instances;
 pub(crate) use instances::prepare_instances;
-use schema::{Depth, Extent, Frame, Pass, Resource};
+use schema::{Depth, Extent, Frame, Pass, Resource, TextureFormat};
 
 #[derive(serde::Deserialize)]
 #[serde(untagged)]
@@ -50,7 +50,7 @@ pub(crate) fn frame_from_value(mut rendered:Value,shader:&str)->LangResult<Frame
             pass.bindings.sort_by_key(|binding| binding.slot);
         }
     }
-    check(&frame, shader)?;
+    check(&mut frame, shader)?;
     Ok(frame)
 }
 
@@ -105,14 +105,14 @@ fn identifier(name: &str) -> bool {
     })
 }
 
-fn check(frame: &Frame, shader: &str) -> LangResult<()> {
+fn check(frame: &mut Frame, shader: &str) -> LangResult<()> {
     use naga::valid::{Capabilities, ValidationFlags, Validator};
     let module = naga::front::wgsl::parse_str(shader)
         .map_err(|error| error.emit_to_string(shader))?;
     let info = Validator::new(ValidationFlags::all(), Capabilities::empty())
         .validate(&module).map_err(|error| error.emit_to_string(shader))?;
     check_frame(frame, &module, &info)?;
-    if let Some(fallback) = &frame.fallback {
+    if let Some(fallback) = &mut frame.fallback {
         if fallback.fallback.is_some() {
             return Err("render frame fallback must be a single frame".into());
         }
@@ -129,15 +129,93 @@ const RENDER_BINDING_LIMIT: u32 = 1000;
 // its length independently from the number of allocated render textures.
 const RENDER_PASS_LIMIT: usize = 128;
 
-fn check_frame(frame: &Frame, module: &naga::Module, info: &naga::valid::ModuleInfo) -> LangResult<()> {
+// The checked scalar output is an explicit request for a packed RGBA8
+// word. Resolve the physical format here, before binding validation, so
+// the model and its snapshot identity are independent of the texture ABI.
+fn resolve_colors(frame: &mut Frame, module: &naga::Module) -> LangResult<()> {
+    use naga::{ScalarKind, TypeInner};
+    let mut outputs = BTreeMap::new();
+    for pass in &frame.passes {
+        let name = &pass.fragment;
+        let ep = module.entry_points.iter()
+            .find(|ep| ep.stage == naga::ShaderStage::Fragment && ep.name == *name)
+            .ok_or_else(|| format!("missing Fragment shader entry {name}"))?;
+        let result = ep.function.result.as_ref().ok_or("fragment requires color outputs")?;
+        let mut locations = BTreeMap::new();
+        let mut insert = |binding: &Option<naga::Binding>, ty| {
+            if let Some(naga::Binding::Location { location, .. }) = binding {
+                locations.insert(*location, ty);
+            }
+        };
+        insert(&result.binding, result.ty);
+        if let TypeInner::Struct { members, .. } = &module.types[result.ty].inner {
+            for member in members {
+                insert(&member.binding, member.ty);
+            }
+        }
+        if !locations.keys().copied().eq(0..pass.attachments.len() as u32) {
+            return Err(format!("fragment {name} must write one color per declared attachment"));
+        }
+        for (attachment, ty) in pass.attachments.iter().zip(locations.values()) {
+            let target = &attachment.target;
+            let word = match &module.types[*ty].inner {
+                TypeInner::Scalar(s) if *s == naga::Scalar::U32 => true,
+                TypeInner::Scalar(s) | TypeInner::Vector { scalar: s, .. }
+                    if s.kind == ScalarKind::Float => false,
+                _ => return Err(format!("fragment {name} has incompatible output for {target}")),
+            };
+            if (word && target == "surface")
+                || outputs.insert(target.clone(), word).is_some_and(|previous| previous != word)
+            {
+                return Err(format!("inconsistent render output for {target}"));
+            }
+        }
+    }
+    let mut packed = BTreeSet::new();
+    for texture in &mut frame.textures {
+        if outputs.get(&texture.name) == Some(&true) {
+            match texture.format {
+                TextureFormat::Rgba8Unorm => {
+                    packed.insert(texture.name.as_str());
+                    texture.format = TextureFormat::R32Uint;
+                }
+                TextureFormat::R32Uint => (),
+                _ => return Err(format!("packed output requires RGBA8 for {}", texture.name)),
+            }
+        } else if matches!(texture.format, TextureFormat::R32Uint) {
+            return Err(format!("expected a u32 output for {}", texture.name));
+        }
+    }
+    for pass in &mut frame.passes {
+        for attachment in &mut pass.attachments {
+            if packed.contains(attachment.target.as_str()) {
+                // render.clear writes 0xRRGGBBAA. Packed shader words put R in the low byte.
+                attachment.rgba = attachment.rgba.swap_bytes();
+            }
+        }
+        for binding in &mut pass.bindings {
+            if packed.contains(binding.source.as_str()) && binding.resource == Resource::FloatTexture {
+                binding.resource = Resource::UintTexture;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_frame(frame: &mut Frame, module: &naga::Module, info: &naga::valid::ModuleInfo) -> LangResult<()> {
     if !frame.expansions.is_empty() {
         return Err("buffer expansions must come from checked graphics entries".into());
     }
     if frame.textures.len() > 32 || !(1..=RENDER_PASS_LIMIT).contains(&frame.passes.len()) {
         return Err(format!("render frame requires 1 to {RENDER_PASS_LIMIT} passes and at most 32 textures"));
     }
+    resolve_colors(frame, module)?;
     let mut extents = BTreeMap::from([("surface", Extent::Relative([1, 1]))]);
+    let mut words = BTreeSet::new();
     for texture in &frame.textures {
+        if matches!(texture.format, TextureFormat::R32Uint) {
+            words.insert(texture.name.as_str());
+        }
         let extent = texture.extent();
         let valid = match extent {
             Extent::Relative(scales) => scales.into_iter().all(|n| (1..=4).contains(&n)),
@@ -166,6 +244,9 @@ fn check_frame(frame: &Frame, module: &naga::Module, info: &naga::valid::ModuleI
         for attachment in &pass.attachments {
             let target = attachment.target.as_str();
             let extent = extents.get(target).ok_or_else(|| format!("unknown render target {target}"))?;
+            if words.contains(target) && (pass.blend || attachment.clear_parameter.is_some()) {
+                return Err(format!("R32Uint target {target} requires an unblended pass and a constant clear word"));
+            }
             if !targets.insert(target) || target_extent.is_some_and(|previous| previous != extent)
                 || attachment.clear_parameter.as_deref().is_some_and(|name| !identifier(name))
                 || (attachment.load && (attachment.clear_parameter.is_some() || !written.contains(target)))
@@ -199,9 +280,12 @@ fn check_frame(frame: &Frame, module: &naga::Module, info: &naga::valid::ModuleI
             {
                 return Err(format!("invalid render binding {} in {}", binding.slot, pass.fragment));
             }
-            if binding.resource == Resource::FloatTexture {
+            if binding.resource.is_texture() {
                 if source == "surface" || !written.contains(source) || targets.contains(source) {
                     return Err(format!("texture {source} must come from a prior pass and cannot be its own target"));
+                }
+                if words.contains(source) != (binding.resource == Resource::UintTexture) {
+                    return Err(format!("texture {source} has an incompatible sample type"));
                 }
             } else if extents.contains_key(source)
                 || buffer_kinds.insert(source, binding.resource).is_some_and(|previous| previous != binding.resource)
@@ -231,25 +315,6 @@ fn check_shader(pass: &Pass, module: &naga::Module, info: &naga::valid::ModuleIn
     for (name, stage) in [(&pass.vertex, ShaderStage::Vertex), (&pass.fragment, ShaderStage::Fragment)] {
         let index = module.entry_points.iter().position(|entry| entry.name == *name && entry.stage == stage)
             .ok_or_else(|| format!("missing {stage:?} shader entry {name}"))?;
-        if stage == ShaderStage::Fragment {
-            let ep = &module.entry_points[index];
-            let result = ep.function.result.as_ref().ok_or("fragment requires color outputs")?;
-            let mut locations = BTreeSet::new();
-            let mut insert = |binding: &Option<naga::Binding>| {
-                if let Some(naga::Binding::Location { location, .. }) = binding {
-                    locations.insert(*location);
-                }
-            };
-            insert(&result.binding);
-            if let TypeInner::Struct { members, .. } = &module.types[result.ty].inner {
-                for member in members {
-                    insert(&member.binding);
-                }
-            }
-            if !locations.iter().copied().eq(0..pass.attachments.len() as u32) {
-                return Err(format!("fragment {name} must write one color per declared attachment"));
-            }
-        }
         let entry = info.get_entry_point(index);
         for (handle, global) in module.global_variables.iter() {
             if entry[handle].is_empty() {
@@ -265,6 +330,9 @@ fn check_shader(pass: &Pass, module: &naga::Module, info: &naga::valid::ModuleIn
                         Resource::FloatTexture => matches!(module.types[global.ty].inner,
                             TypeInner::Image { dim: ImageDimension::D2, arrayed: false,
                                 class: ImageClass::Sampled { kind: ScalarKind::Float, multi: false } }),
+                        Resource::UintTexture => matches!(module.types[global.ty].inner,
+                            TypeInner::Image { dim: ImageDimension::D2, arrayed: false,
+                                class: ImageClass::Sampled { kind: ScalarKind::Uint, multi: false } }),
                     }
             });
             if !valid {

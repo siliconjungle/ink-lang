@@ -67,6 +67,8 @@ pub enum TextureFormat {
     Rgba16Float,
     /// Prefer half precision. Clients explicitly allow UNORM8 on WebGL2.
     Rgba16FloatOr8Unorm,
+    /// A word read with textureLoad. Its clear value is a raw u32.
+    R32Uint,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -209,6 +211,13 @@ pub enum Resource {
     Uniform,
     ReadOnlyStorage,
     FloatTexture,
+    UintTexture,
+}
+
+impl Resource {
+    pub fn is_texture(self) -> bool {
+        matches!(self, Self::FloatTexture | Self::UintTexture)
+    }
 }
 
 #[derive(Deserialize, Serialize)]
