@@ -26,14 +26,28 @@ pub(super) fn for_gl(original: &Program) -> LangResult<Option<Program>> {
             globals.insert(g.name.as_deref().ok_or("unnamed storage global")?);
         }
     }
-    if globals.is_empty() {
+    let text = &original.wgsl;
+    // GLSL ES 3.00 has only the 2x16 forms. Do this after checking the
+    // original program so WebGPU, Metal and SPIR-V keep the native forms.
+    let builtin = |key: &str| {
+        text.contains(key)
+            && !original
+                .module
+                .functions
+                .iter()
+                .any(|(_, f)| f.name.as_deref() == Some(key))
+    };
+    let pack = builtin("pack4x8unorm");
+    let unpack = builtin("unpack4x8unorm");
+    if globals.is_empty() && !pack && !unpack {
         return Ok(None);
     }
-    let text = &original.wgsl;
     let ts = tokens(text, 8_000_000)?;
     let mut edits = BTreeMap::new();
     let mut declared = BTreeSet::new();
     let mut functions = String::new();
+    let mut use_pack = false;
+    let mut use_unpack = false;
     let mut unmatched = vec![];
     let mut close = BTreeMap::new();
     for (i, t) in ts.iter().enumerate() {
@@ -48,10 +62,22 @@ pub(super) fn for_gl(original: &Program) -> LangResult<Option<Program>> {
     }
     for (i, t) in ts.iter().enumerate() {
         let key = t.text.as_str();
-        if !globals.contains(key) {
+        if i > 0 && ts[i - 1].text == "." {
             continue;
         }
-        if i > 0 && ts[i - 1].text == "." {
+        if name(&ts, i + 1) == "(" {
+            if pack && key == "pack4x8unorm" {
+                edits.insert(t.start, (t.end, "inkTexel_pack4".to_owned()));
+                use_pack = true;
+                continue;
+            }
+            if unpack && key == "unpack4x8unorm" {
+                edits.insert(t.start, (t.end, "inkTexel_unpack4".to_owned()));
+                use_unpack = true;
+                continue;
+            }
+        }
+        if !globals.contains(key) {
             continue;
         }
         if i >= 6
@@ -116,6 +142,28 @@ fn inkTexel_read_{key}(i:u32)->u32{{
                 "unsupported WebGL2 use of {key}, use direct indexing or arrayLength(&{key})"
             ));
         }
+    }
+    // Evaluate arguments once, in the same lane order as WGSL.
+    if use_pack {
+        functions.push_str(
+            r#"
+fn inkTexel_pack4(value:vec4<f32>)->u32{
+    let v=clamp(value,vec4<f32>(0.0),vec4<f32>(1.0));
+    let b=vec4<u32>(floor(v*255.0+vec4<f32>(0.5)));
+    return b.x|(b.y<<8u)|(b.z<<16u)|(b.w<<24u);
+}
+"#,
+        );
+    }
+    if use_unpack {
+        functions.push_str(
+            r#"
+fn inkTexel_unpack4(word:u32)->vec4<f32>{
+    let lanes=vec4<u32>(word,word>>8u,word>>16u,word>>24u)&vec4<u32>(255u);
+    return vec4<f32>(lanes)/255.0;
+}
+"#,
+        );
     }
     if declared != globals {
         return Err("missing WebGL2 storage declaration".into());

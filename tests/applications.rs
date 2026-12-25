@@ -797,3 +797,115 @@ graphics {
     assert!(out.join("native/inkbatch0/lib.rs").is_file());
     assert!(out.join("native/src/initial-state.rs").is_file());
 }
+
+#[test]
+fn native_ordered_quads_and_storage_expansions_use_checked_bindings() {
+    let tmp = Temp::new("ordered-quads");
+    let source = tmp.0.join("estuary.ink");
+    let original = fs::read_to_string(ESTUARY).unwrap()
+        .replace("Topology.Triangles", "Topology.TriangleStrip")
+        .replace("direct(3,1)", "direct(4,1)")
+        .replace("x*2.0-1.0,y*2.0-1.0", "x-1.0,y-1.0")
+        .replace("let word=colors[index];",
+                 "let word=colors[index+select(0u,4096u,arrayLength(&colors)==8192u)];");
+    for file in ["field.bin", "chime.wav"] {
+        fs::copy(Path::new(ESTUARY).with_file_name(file), tmp.0.join(file)).unwrap();
+    }
+    let mut args = web(source.to_str().unwrap()).to_vec();
+    args[7] = "native";
+    args.push("--native-typed");
+    let graphics = r#"
+graphics {
+    @group(0) @binding(204) var<storage,read_write> expanded:Array<u32,8192>;
+    @compute @workgroup_size(64,1,1)
+    fn expand_colors(@builtin(global_invocation_id) id:Vec3<u32>) {
+        expanded[id.x]=colors[id.x%4096u];
+    }
+    @group(0) @binding(200) var<storage,read_write> stageOut:Array<Vec4<f32>,32>;
+    @group(0) @binding(201) storage stageIn:Array<Vec4<f32>,32>;
+    @group(0) @binding(207) var<storage,read_write> visible_screen:Array<atomic<u32>,1>;
+    @compute @workgroup_size(1,1,1)
+    fn prepare_screen(@builtin(global_invocation_id) id:Vec3<u32>) {
+        atomicOr(&visible_screen[0],1u<<id.x);
+        stageOut[id.x]=Vec4<f32>(2.0,2.0,0.0,1.0);
+    }
+    fn screenQuad(c:u32)->Vec4<f32> {
+        return Vec4<f32>(f32(c&1u)*2.0-1.0,f32((c>>1u)&1u)*2.0-1.0,0.0,1.0);
+    }
+    @vertex @builtin(position)
+    fn banked_screen(@builtin(vertex_index) c:u32,@builtin(instance_index) b:u32)->Vec4<f32> {
+        return screenQuad(c);
+    }
+    fn prepared(c:u32,j:u32)->Vec4<f32> {
+        let scale=stageIn[j];
+        return Vec4<f32>(f32(c&1u)*scale.x-1.0,f32((c>>1u)&1u)*scale.y-1.0,scale.z,scale.w);
+    }
+    @vertex @builtin(position)
+    fn prepared_screen(@builtin(vertex_index) c:u32,@builtin(instance_index) j:u32)->Vec4<f32> {
+        return prepared(c,j);
+    }
+    @vertex @builtin(position)
+    fn banked_prepared_screen(@builtin(vertex_index) c:u32,@builtin(instance_index) b:u32)->Vec4<f32> {
+        return prepared(c&3u,(b<<14u)+(c>>2u));
+    }
+}
+"#;
+    for (from, to, err) in [
+        ("expand_colors", "expand_absent", "must name a read-only storage array"),
+        ("64,1,1", "64,2,1", "bounded 1D dispatch"),
+        ("atomic<u32>,1", "atomic<u32>,2", "one atomic u32 per 32 instances"),
+        ("colors[id.x%4096u]", "id.x", "must read the array it expands"),
+    ] {
+        fs::write(&source, original.clone() + &graphics.replace(from, to)).unwrap();
+        reject(&args, &tmp.0.join("invalid"), err);
+    }
+    if std::env::var_os("INK_TEST_NATIVE").is_none() {
+        return;
+    }
+    fs::write(&source, original + graphics).unwrap();
+    let out = tmp.0.join("game");
+    success(&args, &out);
+    let plan = json(out.join("native/src/frame.json"));
+    assert_eq!(plan["expansions"][0]["source"], "words");
+    assert_eq!(plan["expansions"][0]["capacity"], 8192);
+    assert_eq!(plan["expansions"][0]["inputs"], serde_json::json!([[0, "words"]]));
+    for pass in plan["passes"].as_array().unwrap() {
+        assert_eq!(pass["prepare"]["visibility"], 207);
+        assert_eq!(pass["prepare"]["entry"], "banked_prepared_screen");
+    }
+}
+
+#[test]
+fn native_unorm_graphics_calls_also_lower_to_webgl2() {
+    let tmp = Temp::new("unorm");
+    let file = tmp.0.join("lanes.ink");
+    let source = file.to_str().unwrap();
+    for (case, input, value) in [
+        ("no-words", "", "p"),
+        ("with-words", "@group(0) @binding(0) storage data:Array<u32>;",
+         "unpack4x8unorm(data[u32(p.x)])"),
+    ] {
+        fs::write(&file, format!(r#"
+module Lanes;
+graphics {{
+    {input}
+    @vertex @builtin(position)
+    fn point()->Vec4<f32> {{return Vec4<f32>(0.0,0.0,0.0,1.0);}}
+    @fragment @location(0)
+    fn color(@builtin(position) p:Vec4<f32>)->Vec4<f32> {{
+        return unpack4x8unorm(pack4x8unorm({value}));
+    }}
+}}
+"#)).unwrap();
+        let gl = tmp.0.join(format!("{case}-gl"));
+        success(&["emit-shader", source, "--target", "webgl2"], &gl);
+        let doc = json(gl.join("shader-webgl2.json"));
+        let stage = doc["stages"]["color"]["source"].as_str().unwrap();
+        assert!(stage.contains("255.0"));
+        assert!(!stage.contains("packUnorm4x8"));
+        let gpu = tmp.0.join(format!("{case}-wgsl"));
+        success(&["emit-shader", source, "--target", "wgsl"], &gpu);
+        let raw = fs::read_to_string(gpu.join("shader.wgsl")).unwrap();
+        assert!(raw.contains("unpack4x8unorm(pack4x8unorm("));
+    }
+}

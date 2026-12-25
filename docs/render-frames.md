@@ -154,3 +154,57 @@ of those buffers, and after recovery. Other wgpu hosts can opt into reuse
 by calling `track_writes()` on the bindings and `invalidate(name)` after
 each write, including updates between presentations. Without tracking,
 each draw computes the table. A pass may select one compute entry pair.
+
+### Ordered visible quads
+
+When a prepared, banked strip has many hidden instances, its compute
+entry can also write a visibility mask. For `prepare_blade`, name this
+binding `visible_blade`. Use a group-zero read-write storage array of
+atomic u32 words, one word per 32 instances rounded up. Its capacity is
+determined by the scratch array. Guard all rounded lanes before setting
+bits. The host clears the mask before each dispatch.
+
+```ink
+atomicOr(&visible_blade[j>>5u],1u<<(j&31u));
+```
+
+Set the bit for each instance that produces a quad. Hidden instances
+can now skip writing their other fields. The device counts the set bits
+and emits indices in ascending instance order, preserving strip winding
+and transparent blending. The banked prepared vertex receives the full
+corner address and bank zero for this indirect draw. Keep the unprepared
+path available for devices with fewer storage slots.
+
+### Expanding uploaded tables
+
+For a read-only runtime-sized storage array named `colors`, an optional
+compute entry named `expand_colors` can extend the array once per upload.
+Read `colors` and any other required read-only storage arrays from the
+checked render passes. Each input must identify one application buffer.
+Write one fixed-size array of the same element type and stride at a
+different group-zero binding. Use a fixed one-dimensional workgroup
+of at most 256 invocations. Each index must be safe to compute without
+reading another invocation's result.
+
+The original and prepared passes share the expanded binding. Retain the
+original elements in the prefix and test `arrayLength(&colors)` before
+using the extra data. On an unsupported device, or when the original
+allocation already fills the requested capacity, the original buffer
+stays bound. Packed draw counters cannot be expanded.
+
+Expansion kernels always read the original buffers. An update to any
+input invalidates the expansion and dependent fragment tables. Device
+recovery starts with a new set of bindings. Expanded tables, instance
+arrays, masks and indirect index buffers share the frame storage budget.
+
+### Reusing prepared data
+
+With write tracking enabled, vertex and index preparation can reuse the
+previous result if every input comes from a buffer and the instance
+count is unchanged. Any write to an input, including an input of an
+expanded table, forces recomputation before the next draw. Texture
+inputs always require fresh preparation. Distinct passes may share one
+index buffer only when their kernel, input bindings, vertex and instance
+counts, and packed count source match. Each pass still uses its own
+vertex shader inputs, so a moving light can reuse an unchanged mesh
+index buffer while generating new shadow coordinates.

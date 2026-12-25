@@ -125,6 +125,9 @@ const RENDER_BINDING_LIMIT: u32 = 1000;
 const RENDER_PASS_LIMIT: usize = 128;
 
 fn check_frame(frame: &Frame, module: &naga::Module, info: &naga::valid::ModuleInfo) -> LangResult<()> {
+    if !frame.expansions.is_empty() {
+        return Err("buffer expansions must come from checked graphics entries".into());
+    }
     if frame.textures.len() > 32 || !(1..=RENDER_PASS_LIMIT).contains(&frame.passes.len()) {
         return Err(format!("render frame requires 1 to {RENDER_PASS_LIMIT} passes and at most 32 textures"));
     }

@@ -121,6 +121,8 @@ fn stage(shader: &Program, pass: &Pass) -> LangResult<Option<InstanceStage>> {
     let mut inputs = BTreeSet::new();
     let mut draw_inputs = BTreeSet::new();
     let mut reads = [0u32; 2];
+    let mask_name = format!("visible_{}", pass.vertex);
+    let mut visibility = None;
     let mut write = None;
     let mut read = None;
     let active = |i: usize, handle: naga::Handle<naga::GlobalVariable>| {
@@ -175,9 +177,15 @@ fn stage(shader: &Program, pass: &Pass) -> LangResult<Option<InstanceStage>> {
             && !in_replacement
             && access == (StorageAccess::STORE | StorageAccess::LOAD)
             && shader.info.get_entry_point(compute)[handle].contains(naga::valid::GlobalUse::WRITE)
-            && write.is_none()
         {
-            write = Some((slot, g.ty));
+            if g.name.as_ref() == Some(&mask_name) {
+                if cached || indices || pass.quad_vertex.is_none() || visibility.is_some() {
+                    return Err(format!("{mask_name} is reserved for prepared banked quads"));
+                }
+                visibility = Some((slot, g.ty));
+            } else if write.replace((slot, g.ty)).is_some() {
+                return Err(format!("{kernel} must write only one instance array"));
+            }
         } else if in_replacement && !in_kernel && access == StorageAccess::LOAD && read.is_none() {
             read = Some((slot, g.ty));
         } else {
@@ -197,6 +205,34 @@ fn stage(shader: &Program, pass: &Pass) -> LangResult<Option<InstanceStage>> {
         return Err("instance storage requires a fixed-size array".into());
     };
     let elements = count.get();
+    let visibility = if let Some((slot, ty)) = visibility {
+        let TypeInner::Array {
+            size: ArraySize::Constant(words),
+            base,
+            stride: 4,
+        } = shader.module.types[ty].inner
+        else {
+            return Err(format!(
+                "{mask_name} requires a fixed atomic bit per instance"
+            ));
+        };
+        if !matches!(
+            shader.module.types[base].inner,
+            TypeInner::Atomic(naga::Scalar::U32)
+        ) || words.get() != elements.div_ceil(32)
+            || slot == write
+            || read.is_some_and(|(s, _)| s == slot)
+            || elements.div_ceil(128) > 65_535
+            || 20 + u64::from(words.get()) * 768 > 128 * 1024 * 1024
+        {
+            return Err(format!(
+                "{mask_name} requires one atomic u32 per 32 instances within the index budget"
+            ));
+        }
+        Some(slot)
+    } else {
+        None
+    };
     let (output, capacity, stride, entry) = if indices {
         if !matches!(
             shader.module.types[base].inner,
@@ -265,6 +301,7 @@ fn stage(shader: &Program, pass: &Pass) -> LangResult<Option<InstanceStage>> {
         capacity,
         stride,
         output,
+        visibility,
         raster_storage: reads[0].max(reads[1]),
         write,
         inputs: inputs.into_iter().collect(),
@@ -272,8 +309,161 @@ fn stage(shader: &Program, pass: &Pass) -> LangResult<Option<InstanceStage>> {
     }))
 }
 
+// A storage expansion reads the uploaded arrays and fills a larger
+// array of the same element type. The original binding, including its
+// length, remains available to callers when no compute path is available.
+fn expansions(frame: &Frame, shader: &Program) -> LangResult<Vec<super::schema::Expansion>> {
+    use super::schema::{Expansion, Resource};
+    use std::collections::BTreeMap;
+
+    let mut result = Vec::new();
+    let mut targets = BTreeSet::new();
+    let globals = &shader.module.global_variables;
+    let entries = &shader.module.entry_points;
+    for (index, entry) in entries.iter().enumerate() {
+        let name = &entry.name;
+        let Some(target) = name.strip_prefix("expand_") else {
+            continue;
+        };
+        if entry.stage != ShaderStage::Compute {
+            continue;
+        }
+        let Some((key, source)) = globals
+            .iter()
+            .find(|(_, g)| g.name.as_deref() == Some(target))
+        else {
+            return Err(format!("{name} must name a read-only storage array"));
+        };
+        // Resolve the global itself, not the number alone. A different
+        // shader may reuse that slot for an unrelated resource.
+        let mut inputs = BTreeMap::new();
+        let mut output = None;
+        let mut destination = None;
+        for (handle, g) in globals.iter() {
+            let Some(binding) = &g.binding else { continue };
+            let usage = shader.info.get_entry_point(index)[handle];
+            if usage.is_empty() {
+                continue;
+            }
+            let slot = binding.binding;
+            if binding.group != 0 || slot >= super::RENDER_BINDING_LIMIT {
+                return Err(format!("invalid expansion resource in {name}"));
+            }
+            let AddressSpace::Storage { access } = g.space else {
+                return Err(format!("{name} may only access storage buffers"));
+            };
+            if access == (StorageAccess::LOAD | StorageAccess::STORE)
+                && usage.contains(naga::valid::GlobalUse::WRITE)
+                && output.is_none()
+                && handle != key
+            {
+                output = Some((slot, g.ty));
+                continue;
+            }
+            if access != StorageAccess::LOAD {
+                return Err(format!("{name} must write exactly one scratch array"));
+            }
+            let mut sources = BTreeSet::new();
+            for pass in &frame.passes {
+                let Some(b) = pass
+                    .bindings
+                    .iter()
+                    .find(|b| b.slot == slot && b.resource == Resource::ReadOnlyStorage)
+                else {
+                    continue;
+                };
+                if [
+                    (&pass.vertex, ShaderStage::Vertex),
+                    (&pass.fragment, ShaderStage::Fragment),
+                ]
+                .iter()
+                .any(|(s, k)| {
+                    find(shader, s, *k)
+                        .is_some_and(|i| !shader.info.get_entry_point(i)[handle].is_empty())
+                }) {
+                    sources.insert(b.source.as_str());
+                }
+            }
+            if sources.len() != 1 {
+                return Err(format!(
+                    "{name} needs one unambiguous draw input for binding {slot}"
+                ));
+            }
+            let buffer = sources.pop_first().unwrap();
+            if handle == key {
+                destination = Some(buffer.to_owned());
+            }
+            if inputs.insert(slot, buffer.to_owned()).is_some() {
+                return Err(format!("duplicate expansion binding {slot}"));
+            }
+        }
+        let (write, ty) = output.ok_or_else(|| format!("{name} must write one scratch array"))?;
+        let buffer = destination.ok_or_else(|| format!("{name} must read the array it expands"))?;
+        if inputs.contains_key(&write)
+            || !targets.insert(buffer.clone())
+            || frame
+                .passes
+                .iter()
+                .any(|p| p.draw.packed_count.as_ref() == Some(&buffer))
+        {
+            return Err(format!(
+                "{name} has an overlapping output or packed draw counter"
+            ));
+        }
+        let TypeInner::Array {
+            size: ArraySize::Dynamic,
+            base,
+            stride,
+        } = shader.module.types[source.ty].inner
+        else {
+            return Err(format!("{name} requires a runtime-sized input array"));
+        };
+        let TypeInner::Array {
+            size: ArraySize::Constant(count),
+            base: out,
+            stride: step,
+        } = shader.module.types[ty].inner
+        else {
+            return Err(format!("{name} requires a fixed output array"));
+        };
+        let [workgroup, y, z] = entry.workgroup_size;
+        let capacity = count.get();
+        if base != out
+            || stride != step
+            || !(1..=256).contains(&workgroup)
+            || y != 1
+            || z != 1
+            || entry.workgroup_size_overrides.is_some()
+            || capacity.div_ceil(workgroup) > 65_535
+            || u64::from(capacity) * u64::from(stride) > 128 * 1024 * 1024
+        {
+            return Err(format!(
+                "{name} needs matching element types and a bounded 1D dispatch"
+            ));
+        }
+        result.push(Expansion {
+            kernel: name.clone(),
+            source: buffer,
+            capacity,
+            stride,
+            workgroup,
+            write,
+            inputs: inputs.into_iter().collect(),
+        });
+    }
+    Ok(result)
+}
+
 pub(crate) fn prepare_instances(frame: &mut Frame, shader: &Program) -> LangResult<()> {
-    let mut used = 0u64;
+    frame.expansions = expansions(frame, shader)?;
+    let mut used = frame
+        .expansions
+        .iter()
+        .map(|s| u64::from(s.capacity) * u64::from(s.stride))
+        .sum::<u64>();
+    if used > 256 * 1024 * 1024 {
+        return Err("frame expansion storage budget exceeded".into());
+    }
     for pass in &mut frame.passes {
         pass.quad_vertex = quad(shader, &pass.vertex)?;
         if pass.quad_vertex.is_some()
@@ -285,6 +475,10 @@ pub(crate) fn prepare_instances(frame: &mut Frame, shader: &Program) -> LangResu
         let info = stage(shader, pass)?;
         if let Some(s) = &info {
             used += u64::from(s.capacity) * u64::from(s.stride);
+            if s.visibility.is_some() {
+                // Two bit/offset arrays and room for a padded quad stream.
+                used += 20 + u64::from(s.capacity.div_ceil(32)) * (8 + 32 * 24);
+            }
             if used > 256 * 1024 * 1024 {
                 return Err("frame instance storage budget exceeded".into());
             }

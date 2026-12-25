@@ -1,6 +1,7 @@
 //! Ink render host for wgpu.
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use wgpu::util::DeviceExt;
 
 #[path = "schema.rs"]
@@ -14,7 +15,42 @@ fn dimensions(extent: Extent, size: [u32; 2]) -> [u32; 2] {
     }
 }
 
+struct Expansion {
+    plan: schema::Expansion,
+    kernel: wgpu::ComputePipeline,
+}
+
+impl Expansion {
+    fn create(device: &wgpu::Device, shader: &wgpu::ShaderModule, plan: schema::Expansion) -> Option<Self> {
+        let limits = device.limits();
+        let size = u64::from(plan.capacity) * u64::from(plan.stride);
+        if !matches!(device.adapter_info().backend,
+                wgpu::Backend::Metal | wgpu::Backend::Vulkan | wgpu::Backend::Dx12)
+            || size > limits.max_buffer_size || size > u64::from(limits.max_storage_buffer_binding_size)
+            || plan.workgroup > limits.max_compute_workgroup_size_x
+            || plan.workgroup > limits.max_compute_invocations_per_workgroup
+            || plan.capacity.div_ceil(plan.workgroup) > limits.max_compute_workgroups_per_dimension
+            || plan.inputs.len() as u32 + 1 > limits.max_storage_buffers_per_shader_stage {
+            return None;
+        }
+        let kernel = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(&plan.kernel), layout: None, module: shader,
+            entry_point: Some(&plan.kernel), compilation_options: Default::default(), cache: None,
+        });
+        Some(Self { plan, kernel })
+    }
+}
+
+struct ExpandedBuffer {
+    source: String,
+    inputs: Vec<String>,
+    table: wgpu::Buffer,
+    group: wgpu::BindGroup,
+    valid: AtomicBool,
+}
+
 pub struct RenderFrame {
+    expansions: Vec<Expansion>,
     textures: BTreeMap<String, wgpu::TextureView>,
     passes: Vec<Pass>,
     layouts: Vec<BindingLayout>,
@@ -23,6 +59,7 @@ pub struct RenderFrame {
 }
 
 pub struct RenderBindings {
+    expanded: Vec<Option<ExpandedBuffer>>,
     groups: Vec<wgpu::BindGroup>,
     packed_sources: Vec<wgpu::Buffer>,
     prepared: Vec<Option<InstanceBindings>>,
@@ -38,19 +75,26 @@ impl RenderBindings {
     }
 
     pub fn invalidate(&self, source: &str) {
+        for stage in self.expanded.iter().flatten() {
+            if stage.inputs.iter().any(|s| s == source) {
+                stage.valid.store(false, Ordering::Relaxed);
+            }
+        }
         for (name, index) in &self.dependencies {
             if name == source {
-                self.prepared[*index].as_ref().unwrap().valid.store(false, Ordering::Relaxed);
+                self.prepared[*index].as_ref().unwrap().prepared_count.store(0, Ordering::Relaxed);
             }
         }
     }
 }
 
 struct InstanceBindings {
+    stream: Option<QuadStream>,
     compute: wgpu::BindGroup,
     draw: Option<wgpu::BindGroup>,
     scratch: wgpu::Buffer,
-    valid: AtomicBool,
+    reusable: bool,
+    prepared_count: Arc<AtomicU32>,
 }
 
 // Preserve winding and primitive order. The last index fits in a u16.
@@ -76,7 +120,126 @@ fn draw_quads(raster: &mut wgpu::RenderPass<'_>, indices: &wgpu::Buffer, n: u32)
     if tail > 0 { raster.draw_indexed(0..6 * tail, 0, banks..banks + 1); }
 }
 
+// Optional compaction for ordered four-vertex strips. These programs
+// only see visibility bits and indices, never application state.
+const ORDERED_QUADS: &str = r#"
+// Prefix sums stay on the device. Each of 256 lanes owns a contiguous
+// block of visibility words. The final scatter visits only the draw's
+// instances and preserves both translucent order and strip winding.
+struct DrawStream {
+    count:u32, instances:u32, first:u32, base:u32, start:u32, indices:array<u32>,
+}
+@group(0) @binding(0) var<storage,read> bits:array<u32>;
+@group(0) @binding(1) var<storage,read_write> offsets:array<u32>;
+@group(0) @binding(2) var<storage,read_write> commands:DrawStream;
+var<workgroup> scan:array<u32,256>;
+
+@compute @workgroup_size(256)
+fn integrate(@builtin(local_invocation_index) i:u32) {
+    let size=arrayLength(&bits);
+    let width=(size+255u)/256u;
+    let start=i*width;
+    let end=min(start+width,size);
+    var total=0u;
+    for(var j=start;j<end;j+=1u) {
+        offsets[j]=total;
+        total+=countOneBits(bits[j]);
+    }
+    scan[i]=total;
+    workgroupBarrier();
+    for(var delta=1u;delta<256u;delta*=2u) {
+        var subtotal=0u;
+        if i>=delta {subtotal=scan[i-delta];}
+        workgroupBarrier();
+        scan[i]+=subtotal;
+        workgroupBarrier();
+    }
+    let prev=scan[i]-total;
+    for(var j=start;j<end;j+=1u) {offsets[j]+=prev;}
+    if i==255u {
+        commands.count=6u*scan[i];
+        commands.instances=1u;
+        commands.first=0u;
+        commands.base=0u;
+        commands.start=0u;
+    }
+}
+
+@compute @workgroup_size(128)
+fn scatter(@builtin(global_invocation_id) id:vec3<u32>) {
+    let word=id.x>>5u;
+    if word>=arrayLength(&bits) {return;}
+    let mask=bits[word];
+    let bit=1u<<(id.x&31u);
+    if (mask&bit)==0u {return;}
+    let row=6u*(offsets[word]+countOneBits(mask&(bit-1u)));
+    let v=4u*id.x;
+    commands.indices[row]=v;
+    commands.indices[row+1u]=v+1u;
+    commands.indices[row+2u]=v+2u;
+    commands.indices[row+3u]=v+2u;
+    commands.indices[row+4u]=v+1u;
+    commands.indices[row+5u]=v+3u;
+}
+"#;
+
+struct QuadScan {
+    integrate: wgpu::ComputePipeline,
+    scatter: wgpu::ComputePipeline,
+}
+
+struct QuadStream {
+    bits: wgpu::Buffer,
+    commands: wgpu::Buffer,
+    integrate: wgpu::BindGroup,
+    scatter: wgpu::BindGroup,
+}
+
+impl QuadScan {
+    fn new(device: &wgpu::Device) -> Self {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Ink ordered quads"),
+            source: wgpu::ShaderSource::Wgsl(ORDERED_QUADS.into()),
+        });
+        let pipeline = |name| device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(name), layout: None, module: &module, entry_point: Some(name),
+            compilation_options: Default::default(), cache: None,
+        });
+        Self { integrate: pipeline("integrate"), scatter: pipeline("scatter") }
+    }
+
+    fn bind(&self, device: &wgpu::Device, count: u32) -> QuadStream {
+        use wgpu::BufferUsages as Usage;
+        let buffer = |name, size, extra| device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(name), size, usage: Usage::STORAGE | extra, mapped_at_creation: false,
+        });
+        let words = u64::from(count.div_ceil(32));
+        let bits = buffer("Ink visible bits", words * 4, Usage::COPY_DST);
+        let offsets = buffer("Ink visible offsets", words * 4, Usage::empty());
+        let commands = buffer("Ink quad indices", 20 + words * 32 * 24, Usage::INDEX | Usage::INDIRECT);
+        let group = |p: &wgpu::ComputePipeline| device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Ink ordered quads"), layout: &p.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {binding: 0, resource: bits.as_entire_binding()},
+                wgpu::BindGroupEntry {binding: 1, resource: offsets.as_entire_binding()},
+                wgpu::BindGroupEntry {binding: 2, resource: commands.as_entire_binding()},
+            ],
+        });
+        QuadStream { integrate: group(&self.integrate), scatter: group(&self.scatter), bits, commands }
+    }
+
+    fn run(&self, pass: &mut wgpu::ComputePass<'_>, stream: &QuadStream, n: u32) {
+        pass.set_pipeline(&self.integrate);
+        pass.set_bind_group(0, &stream.integrate, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+        pass.set_pipeline(&self.scatter);
+        pass.set_bind_group(0, &stream.scatter, &[]);
+        pass.dispatch_workgroups(n.div_ceil(128), 1, 1);
+    }
+}
+
 struct InstanceStage {
+    scan: Option<QuadScan>,
     plan: schema::InstanceStage,
     compute: wgpu::ComputePipeline,
     raster: wgpu::RenderPipeline,
@@ -102,7 +265,13 @@ impl InstanceStage {
             || plan.workgroup > limits.max_compute_invocations_per_workgroup
             || (indexed && (plan.capacity > dispatch_limit || (plan.stride / 4).div_ceil(plan.workgroup) > dispatch_limit))
             || (!indexed && plan.capacity.div_ceil(plan.workgroup) > dispatch_limit)
-            || storage(&plan.inputs) > limits.max_storage_buffers_per_shader_stage
+            || storage(&plan.inputs) + u32::from(plan.visibility.is_some()) > limits.max_storage_buffers_per_shader_stage
+            || (plan.visibility.is_some() && (
+                limits.max_compute_workgroup_size_x < 256 || limits.max_compute_invocations_per_workgroup < 256
+                || limits.max_compute_workgroup_storage_size < 1024 || limits.max_storage_buffers_per_shader_stage < 3
+                || plan.capacity.div_ceil(128) > dispatch_limit
+                || 20 + u64::from(plan.capacity.div_ceil(32)) * 768 >
+                    limits.max_buffer_size.min(u64::from(limits.max_storage_buffer_binding_size))))
             || plan.raster_storage > limits.max_storage_buffers_per_shader_stage {
             return None;
         }
@@ -124,7 +293,8 @@ impl InstanceStage {
                 ..descriptor
             })
         };
-        Some(Self {plan,compute,raster})
+        let scan = plan.visibility.map(|_| QuadScan::new(device));
+        Some(Self {plan,compute,raster,scan})
     }
 }
 
@@ -165,11 +335,15 @@ impl RenderFrame {
         let mut slots = 0;
         let mut current = Some(&frame);
         while let Some(frame) = current {
+            for expansion in &frame.expansions {
+                slots = slots.max(expansion.inputs.len() as u32 + 1);
+            }
             for pass in &frame.passes {
                 if let Some(plan) = &pass.prepare {
                     let reads = pass.bindings.iter().filter(|b|
                         b.resource == Resource::ReadOnlyStorage && plan.inputs.contains(&b.slot)).count();
-                    slots = slots.max(plan.raster_storage).max(reads as u32 + 1);
+                    slots = slots.max(plan.raster_storage).max(reads as u32 + 1 + u32::from(plan.visibility.is_some()));
+                    if plan.visibility.is_some() { slots = slots.max(3); }
                 }
             }
             current = frame.fallback.as_deref();
@@ -197,6 +371,8 @@ impl RenderFrame {
             label: Some("Ink render frame"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
         });
+        let expansions = frame.expansions.into_iter()
+            .filter_map(|plan| Expansion::create(device, &shader, plan)).collect();
         let formats: BTreeMap<_, _> = frame.textures.iter()
             .map(|texture| (texture.name.as_str(), match texture.format {
                 TextureFormat::Rgba8Unorm => wgpu::TextureFormat::Rgba8Unorm,
@@ -334,13 +510,43 @@ impl RenderFrame {
             });
             passes.push(Pass { pipeline, prepare, banked, depth: pass.depth, depth_view, bindings, attachments, targets, viewport, draw: pass.draw, packed: slot });
         }
-        Ok(Self { textures, passes, layouts, packed, quads })
+        Ok(Self { textures, passes, layouts, packed, quads, expansions })
     }
 
     /// Rebind only when the allocations supplying named inputs change.
     pub fn bind(&self, device: &wgpu::Device, buffers: &[(&str, &wgpu::Buffer)]) -> Result<RenderBindings, String> {
         let buffer = |source: &str| buffers.iter().find(|(name, _)| *name == source)
             .map(|(_, buffer)| *buffer).ok_or_else(|| format!("missing render buffer {source}"));
+        // Always bind uploaded inputs to the expansion itself. This avoids
+        // order-dependent chains or a read/write alias between expansions.
+        let expanded = self.expansions.iter().map(|stage| {
+            let plan = &stage.plan;
+            let size = u64::from(plan.capacity) * u64::from(plan.stride);
+            if buffer(&plan.source)?.size() >= size { return Ok(None); }
+            let table = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&plan.source), size,
+                usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false,
+            });
+            let mut entries = Vec::with_capacity(plan.inputs.len() + 1);
+            for (slot, source) in &plan.inputs {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: *slot, resource: buffer(source)?.as_entire_binding(),
+                });
+            }
+            entries.push(wgpu::BindGroupEntry { binding: plan.write, resource: table.as_entire_binding() });
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(&plan.kernel), layout: &stage.kernel.get_bind_group_layout(0), entries: &entries,
+            });
+            Ok(Some(ExpandedBuffer {
+                source: plan.source.clone(), inputs: plan.inputs.iter().map(|(_, s)| s.clone()).collect(),
+                group, table, valid: AtomicBool::new(false),
+            }))
+        }).collect::<Result<Vec<_>, String>>()?;
+        let replacement = |source: &str| expanded.iter().flatten().find(|s| s.source == source);
+        let buffer = |source: &str| match replacement(source) {
+            Some(stage) => Ok(&stage.table),
+            None => buffer(source),
+        };
         let packed_sources = self.packed.iter().map(|packed| {
             let source = buffer(&packed.source)?;
             if packed.args.is_some() && (!source.usage().contains(wgpu::BufferUsages::COPY_SRC) || source.size() < 4) {
@@ -362,26 +568,44 @@ impl RenderFrame {
             }))
         }).collect::<Result<Vec<_>, String>>()?;
         let mut dependencies = Vec::new();
+        let mut index_streams = BTreeMap::new();
         let prepared = self.passes.iter().enumerate().map(|(index, pass)| {
             let Some(stage) = &pass.prepare else { return Ok(None); };
             let plan = &stage.plan;
             let bytes = u64::from(plan.capacity) * u64::from(plan.stride);
             let indexed = matches!(plan.output, PreparedOutput::Indices);
-            if matches!(plan.output, PreparedOutput::Fragment(_)) {
-                for b in &self.layouts[pass.bindings].resources {
-                    if plan.inputs.contains(&b.slot) {
+            let inputs: Vec<_> = self.layouts[pass.bindings].resources.iter()
+                .filter(|b| plan.inputs.contains(&b.slot)).collect();
+            let reusable = inputs.iter().all(|b| b.resource != Resource::FloatTexture);
+            if reusable {
+                for b in &inputs {
+                    if let Some(stage) = replacement(&b.source) {
+                        dependencies.extend(stage.inputs.iter().map(|s| (s.clone(), index)));
+                    } else {
                         dependencies.push((b.source.clone(), index));
                     }
                 }
             }
-            // A frame may have several sets of application buffers. Each
-            // set owns its own computed data and invalidation state.
-            let scratch = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(&plan.kernel), size: bytes,
-                usage: if indexed { wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDEX }
-                       else { wgpu::BufferUsages::STORAGE },
-                mapped_at_creation: false,
-            });
+            let allocate = || {
+                let scratch = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(&plan.kernel), size: bytes,
+                    usage: if indexed { wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDEX }
+                           else { wgpu::BufferUsages::STORAGE },
+                    mapped_at_creation: false,
+                });
+                (scratch, Arc::new(AtomicU32::new(0)))
+            };
+            // Multiple views can share one index stream in the same set
+            // of application bindings. Distinct counters and inputs stay
+            // separate, even if both passes use the same vertex entry.
+            let (scratch, prepared_count) = if indexed && reusable {
+                let slots: Vec<_> = inputs.iter().map(|b| (b.slot, &b.source)).collect();
+                let key = (&plan.kernel, slots, pass.draw.vertices, pass.draw.instances, &pass.draw.packed_count);
+                index_streams.entry(key).or_insert_with(allocate).clone()
+            } else {
+                allocate()
+            };
+            let stream = stage.scan.as_ref().map(|scan| scan.bind(device, plan.capacity));
             let group = |layout: wgpu::BindGroupLayout, slots: &[u32], slot: u32| -> Result<_,String> {
                 let mut entries = Vec::with_capacity(slots.len()+1);
                 for binding in &self.layouts[pass.bindings].resources {
@@ -392,6 +616,11 @@ impl RenderFrame {
                         buffer(&binding.source)?.as_entire_binding()
                     };
                     entries.push(wgpu::BindGroupEntry { binding: binding.slot, resource });
+                }
+                if slot == plan.write {
+                    if let (Some(binding), Some(stream)) = (plan.visibility, &stream) {
+                        entries.push(wgpu::BindGroupEntry { binding, resource: stream.bits.as_entire_binding() });
+                    }
                 }
                 entries.push(wgpu::BindGroupEntry {binding:slot,resource:scratch.as_entire_binding()});
                 Ok(device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -406,11 +635,10 @@ impl RenderFrame {
                         stage.raster.get_bind_group_layout(0), &plan.draw_inputs, slot,
                     )?),
                 },
-                scratch,
-                valid: AtomicBool::new(false),
+                scratch, stream, reusable, prepared_count,
             }))
         }).collect::<Result<Vec<_>,String>>()?;
-        Ok(RenderBindings { groups, packed_sources, prepared, dependencies, tracked: false })
+        Ok(RenderBindings { groups, packed_sources, prepared, dependencies, tracked: false, expanded })
     }
 
     pub fn draw(
@@ -420,6 +648,17 @@ impl RenderFrame {
         bindings: &RenderBindings,
         capacity: impl Fn(&str) -> u32,
     ) {
+        for (stage, data) in self.expansions.iter().zip(&bindings.expanded) {
+            let Some(data) = data else { continue; };
+            if bindings.tracked && data.valid.swap(true, Ordering::Relaxed) { continue; }
+            let plan = &stage.plan;
+            let mut compute = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(&plan.kernel), timestamp_writes: None,
+            });
+            compute.set_pipeline(&stage.kernel);
+            compute.set_bind_group(0, &data.group, &[]);
+            compute.dispatch_workgroups(plan.capacity.div_ceil(plan.workgroup), 1, 1);
+        }
         for (packed, source) in self.packed.iter().zip(&bindings.packed_sources) {
             if let Some(args) = &packed.args {
                 encoder.copy_buffer_to_buffer(source, 0, args, 4, 4);
@@ -445,20 +684,30 @@ impl RenderFrame {
                     if n == 0 { continue; }
                     let plan = &stage.plan;
                     let (items, rows) = match plan.output {
-                        PreparedOutput::Fragment(_) => {
-                            if bindings.tracked && groups.valid.swap(true, Ordering::Relaxed) { continue; }
-                            (plan.capacity, 1)
-                        }
+                        PreparedOutput::Fragment(_) => (plan.capacity, 1),
                         _ if n > plan.capacity => continue,
                         PreparedOutput::Vertex(_) => (n, 1),
                         PreparedOutput::Indices => (pass.draw.vertices, n),
                     };
+                    // An untracked host must always rebuild. Texture inputs
+                    // can also change without an application buffer write.
+                    let count = if matches!(plan.output, PreparedOutput::Fragment(_)) { plan.capacity } else { n };
+                    if bindings.tracked && groups.reusable
+                        && groups.prepared_count.swap(count, Ordering::Relaxed) == count {
+                        continue;
+                    }
+                    if let Some(stream) = &groups.stream {
+                        encoder.clear_buffer(&stream.bits, 0, None);
+                    }
                     let mut compute = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                         label:Some(&stage.plan.kernel),timestamp_writes:None,
                     });
                     compute.set_pipeline(&stage.compute);
                     compute.set_bind_group(0,&groups.compute,&[]);
                     compute.dispatch_workgroups(items.div_ceil(plan.workgroup),rows,1);
+                    if let (Some(scan), Some(stream)) = (&stage.scan, &groups.stream) {
+                        scan.run(&mut compute, stream, items);
+                    }
                 }
             }
             let attachments: [_; 4] = std::array::from_fn(|index| pass.attachments.get(index).map(|attachment|
@@ -493,7 +742,10 @@ impl RenderFrame {
                         raster.set_pipeline(&stage.raster);
                         if let Some(draw) = &groups.draw {
                             raster.set_bind_group(0, draw, &[]);
-                            if pass.banked {
+                            if let Some(stream) = &groups.stream {
+                                raster.set_index_buffer(stream.commands.slice(20..), wgpu::IndexFormat::Uint32);
+                                raster.draw_indexed_indirect(&stream.commands, 0);
+                            } else if pass.banked {
                                 draw_quads(&mut raster, self.quads.as_ref().unwrap(), n);
                             } else {
                                 raster.draw(0..pass.draw.vertices,0..n);

@@ -5,8 +5,24 @@ use serde::{Deserialize, Serialize};
 pub struct Frame {
     pub textures: Vec<Texture>,
     pub passes: Vec<Pass>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expansions: Vec<Expansion>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<Box<Frame>>,
+}
+
+/// Compiler-derived cache replacing one uploaded array for the draw.
+/// Inputs always refer to the original application buffers.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Expansion {
+    pub kernel: String,
+    pub source: String,
+    pub capacity: u32,
+    pub stride: u32,
+    pub workgroup: u32,
+    pub write: u32,
+    pub inputs: Vec<(u32, String)>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -85,6 +101,8 @@ pub struct InstanceStage {
     pub stride: u32,
     pub write: u32,
     pub output: PreparedOutput,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<u32>,
     pub raster_storage: u32,
     pub inputs: Vec<u32>,
     pub draw_inputs: Vec<u32>,
