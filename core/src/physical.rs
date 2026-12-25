@@ -374,7 +374,51 @@ pub fn check(
             return Err("dense prefix lacks a supported source table/capacity".into());
         }
     }
-    let mut read_sites = parameter_read_sites(module)?;
+    // A checked parameter already establishes a lexical identity and immutable
+    // type. Only expression requests need a second walk of function bodies.
+    // Only row requests require the independently bounded table-site scan.
+    if !plan.borrow_reads.is_empty() {
+        let mut sites = parameter_read_sites(module)?;
+        if plan.borrow_reads.iter().any(|id| !sites.contains(id)) {
+            expression_read_sites(p, &mut sites)?;
+            if plan.borrow_reads.iter().any(|id| !sites.contains(id)) {
+                return Err("physical borrow site lacks a typed source carrier".into());
+            }
+        }
+    }
+    if !plan.borrow_rows.is_empty() {
+        let sites = row_read_sites(p)?;
+        if plan.borrow_rows.iter().any(|id| !sites.contains(id)) {
+            return Err("physical borrow site lacks a typed source carrier".into());
+        }
+    }
+    if let Some(r) = representation {
+        definitions(plan, r.definition())?;
+    } else if !plan.packed_datatypes.is_empty()
+        || !plan.memo_functions.is_empty()
+        || plan.definitions != Definitions::Shared
+    {
+        return Err("physical definition sites require a checked representation".into());
+    }
+    if plan.columns.len()>64 || !plan.columns.windows(2).all(|w|w[0].record<w[1].record){return Err("column layout ordering/count limit".into())}
+    if representation.is_some()&&(!plan.columns.is_empty()||plan.bounds.is_some()||plan.column_maps.is_some()||plan.buffers!=Buffers::Scoped){return Err("source column choices do not apply to definition representations".into())}
+    if plan.record_elisions.len()>256 || !plan.record_elisions.windows(2).all(|w|w[0].record<w[1].record) {return Err("record elision ordering/count limit".into());}
+    if representation.is_some() && !plan.record_elisions.is_empty() {return Err("source record elision does not apply to definition representations".into());}
+    for layout in &plan.record_elisions {crate::record_codec::check(module,layout)?;}
+    let sum_keys=plan.sum_spines.iter().map(|layout|serde_json::to_string(&layout.sum_type).map_err(|e|e.to_string())).collect::<LangResult<Vec<_>>>()?;
+    if sum_keys.len()>256 || !sum_keys.windows(2).all(|w|w[0]<w[1]) { return Err("sum spine ordering/count limit".into()); }
+    if representation.is_some() && !plan.sum_spines.is_empty() { return Err("source sum spines do not apply to definition representations".into()); }
+    for layout in &plan.sum_spines {crate::sum_codec::check(module,layout)?;}
+    for layout in &plan.columns {crate::column_codec::check(module.program(),layout)?;}
+    let bounds=plan.bounds.as_ref().map(|p|crate::bounds::check(module,p)).transpose()?.unwrap_or_default();
+    let column_maps=plan.column_maps.as_ref().map(|p|crate::column_codec::check_maps(module,&plan.columns,p)).transpose()?.unwrap_or_default();
+    Ok(CheckedPhysicalPlan { plan: plan.clone(),bounds,column_maps })
+}
+
+fn expression_read_sites(
+    p: &crate::core::Program,
+    read_sites: &mut BTreeSet<String>,
+) -> LangResult<()> {
     for f in &p.functions {
         let mut failure = None;
         crate::analysis::typed_walk(p, f, |e, env| {
@@ -389,6 +433,10 @@ pub fn check(
         })?;
         if let Some(error) = failure {return Err(error)}
     }
+    Ok(())
+}
+
+fn row_read_sites(p: &crate::core::Program) -> LangResult<BTreeSet<String>> {
     let program = serde_json::to_value(p).map_err(|e| e.to_string())?;
     let tables: BTreeSet<_> = p
         .states
@@ -437,32 +485,7 @@ pub fn check(
             _ => (),
         }
     }
-    if plan.borrow_reads.iter().any(|id| !read_sites.contains(id))
-        || plan.borrow_rows.iter().any(|id| !row_sites.contains(id))
-    {
-        return Err("physical borrow site lacks a typed source carrier".into());
-    }
-    if let Some(r) = representation {
-        definitions(plan, r.definition())?;
-    } else if !plan.packed_datatypes.is_empty()
-        || !plan.memo_functions.is_empty()
-        || plan.definitions != Definitions::Shared
-    {
-        return Err("physical definition sites require a checked representation".into());
-    }
-    if plan.columns.len()>64 || !plan.columns.windows(2).all(|w|w[0].record<w[1].record){return Err("column layout ordering/count limit".into())}
-    if representation.is_some()&&(!plan.columns.is_empty()||plan.bounds.is_some()||plan.column_maps.is_some()||plan.buffers!=Buffers::Scoped){return Err("source column choices do not apply to definition representations".into())}
-    if plan.record_elisions.len()>256 || !plan.record_elisions.windows(2).all(|w|w[0].record<w[1].record) {return Err("record elision ordering/count limit".into());}
-    if representation.is_some() && !plan.record_elisions.is_empty() {return Err("source record elision does not apply to definition representations".into());}
-    for layout in &plan.record_elisions {crate::record_codec::check(module,layout)?;}
-    let sum_keys=plan.sum_spines.iter().map(|layout|serde_json::to_string(&layout.sum_type).map_err(|e|e.to_string())).collect::<LangResult<Vec<_>>>()?;
-    if sum_keys.len()>256 || !sum_keys.windows(2).all(|w|w[0]<w[1]) { return Err("sum spine ordering/count limit".into()); }
-    if representation.is_some() && !plan.sum_spines.is_empty() { return Err("source sum spines do not apply to definition representations".into()); }
-    for layout in &plan.sum_spines {crate::sum_codec::check(module,layout)?;}
-    for layout in &plan.columns {crate::column_codec::check(module.program(),layout)?;}
-    let bounds=plan.bounds.as_ref().map(|p|crate::bounds::check(module,p)).transpose()?.unwrap_or_default();
-    let column_maps=plan.column_maps.as_ref().map(|p|crate::column_codec::check_maps(module,&plan.columns,p)).transpose()?.unwrap_or_default();
-    Ok(CheckedPhysicalPlan { plan: plan.clone(),bounds,column_maps })
+    Ok(row_sites)
 }
 
 #[cfg(test)]
