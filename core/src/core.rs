@@ -2,6 +2,7 @@
 //! semantic checking, reference execution and lowering. No optimisation laws.
 use crate::LangResult;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -160,7 +161,7 @@ struct WireModule {
 /// Constructed only after bounded structural, type, effect and dependency checks.
 /// Executable IR contains no inline proof-authoring/optimisation directives.
 #[derive(Clone, Debug)]
-pub struct CheckedModule(WireModule, String);
+pub struct CheckedModule(Arc<WireModule>, String);
 
 // New fixed value operations have an explicit execution version. Surface forms
 // that elaborate entirely into older meanings retain those older versions.
@@ -572,7 +573,7 @@ impl CheckedModule {
         // goes through admission again, including all the checks below.
         use sha2::{Digest, Sha256};
         let digest = Sha256::digest(Self::encode(&wire)?);
-        let module = Self(wire, format!("{digest:x}"));
+        let module = Self(Arc::new(wire), format!("{digest:x}"));
         crate::contracts::check(&module)?;
         crate::protocol::check_source(&module)?;
         Ok((module, reused))
@@ -623,7 +624,9 @@ impl CheckedModule {
     }
 
     pub fn into_program(self) -> Program {
-        self.0.program
+        // Most lowerings only need a shared view. Give an editor its own
+        // copy only when another consumer still holds the checked program.
+        Arc::unwrap_or_clone(self.0).program
     }
 
     /// Compact declaration-order JSON; named maps are BTreeMaps. The format is
@@ -1051,6 +1054,24 @@ fn control_needed(p: &Program) -> bool {
 #[cfg(test)]
 mod control_domain_tests {
     use super::*;
+    #[test]
+    fn checked_clones_share_code_until_consumed_for_editing() {
+        let checked = CheckedModule::from_source(
+            crate::syntax::parse("module Game;query step()->u32{return 3;}").unwrap(),
+        )
+        .unwrap();
+        let ir = crate::action_ir::CheckedActions::elaborate(&checked).unwrap();
+        assert!(std::ptr::eq(checked.program(), ir.module().program()));
+
+        let mut edited = checked.into_program();
+        edited.actions[0].name = "changed".into();
+        assert_eq!(ir.module().program().actions[0].name, "step");
+        assert_eq!(ir.execution_actions().unwrap()[0].name, "step");
+        let restored =
+            crate::action_ir::CheckedActions::from_bytes(ir.module(), &ir.bytes().unwrap()).unwrap();
+        assert_eq!(restored.source_identity(), ir.source_identity());
+    }
+
     #[test]
     fn identity_tracks_canonical_bytes_across_decode_and_recheck() {
         use sha2::{Digest, Sha256};
