@@ -52,6 +52,50 @@ fn bounded_loops_use_only_their_assigned_owners() {
     );
 }
 #[test]
+fn while_stop_reads_the_carried_owner_without_moving_it() {
+    let source = "fn run(n:u32)->List<u32>{
+        var todo:Buffer<u32>=buffer([0]);
+        var seen:Buffer<u32>=Buffer.empty();
+        var head:u32=0;
+        while head<todo.len() && head<n limit 6 {
+            let item=todo.at_or(head,99);
+            seen=seen.push(item);
+            if item<3 {todo=todo.push(item+1);}
+            head=head+1;
+        }
+        return seen.freeze().concat(todo.freeze());
+    }";
+    assert_eq!(result(source, serde_json::json!([0])), serde_json::json!([0]));
+    assert_eq!(result(source, serde_json::json!([2])), serde_json::json!([0,1,0,1,2]));
+    assert_eq!(result(source, serde_json::json!([7])), serde_json::json!([0,1,2,3,0,1,2,3]));
+}
+
+#[test]
+fn while_stop_keeps_lexical_shadowing_and_record_borrows() {
+    let source = "record Pair{data:Buffer<u32>,n:u32,}
+        fn run()->List<u32>{
+            var pair:Pair=Pair{data:Buffer.empty(),n:3};
+            while pair.data.len()<pair.n && [1].map(fn(pair)=>pair+2).at_or(0,0)==3 limit 5 {
+                pair=Pair{data:pair.data.push(pair.n),n:pair.n};
+            }
+            return pair.data.freeze();
+        }";
+    assert_eq!(result(source, serde_json::json!([])), serde_json::json!([3,3,3]));
+}
+
+#[test]
+fn while_stop_cannot_consume_a_carried_buffer() {
+    for predicate in ["length(buf.freeze())==0", "buf.push(1).len()<4"] {
+        let source = format!(
+            "module bad;fn run()->List<u32>{{var buf:Buffer<u32>=Buffer.empty();
+             while {predicate} limit 4 {{buf=buf.push(7);}}return buf.freeze();}}"
+        );
+        let err = CheckedModule::from_source(syntax::parse(&source).unwrap()).err().unwrap();
+        assert!(err.contains("cannot consume"), "{err}");
+    }
+}
+
+#[test]
 fn consuming_an_uncarried_capture_still_rejects() {
     let source="module bad;fn run(xs:List<u32>)->List<u32>{var buffer:Buffer<u32>=Buffer.empty();for x in xs {let moved=buffer.push(x);}return buffer.freeze();}";
     assert!(CheckedModule::from_source(syntax::parse(source).unwrap()).is_err());

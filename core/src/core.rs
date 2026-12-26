@@ -706,11 +706,14 @@ const MAX_EXPRESSION_DEPTH: usize = 32;
 /// in the bounded JSON decoder. This allowance applies only at function entry.
 pub const MAX_LEADING_BINDINGS: usize = 48;
 const LEADING_VALUE_DEPTH: usize = 4;
+const NESTING_ERROR: &str = "executable core nesting limit exceeded";
+const LEADING_ERROR: &str = "executable core leading binding limit exceeded";
+const MAX_BODY_DIAGNOSTICS: usize = 16;
 
 impl Bounds {
     fn step(&mut self, depth: usize) -> LangResult<()> {
         if depth > MAX_EXPRESSION_DEPTH {
-            return Err("executable core nesting limit exceeded".into());
+            return Err(NESTING_ERROR.into());
         }
         if self.remaining == 0 {
             return Err("executable core structure size limit exceeded".into());
@@ -764,7 +767,7 @@ impl Bounds {
         let mut depth = 0;
         while let Expr::Let(name, annotation, initial, next) = body {
             if bindings == MAX_LEADING_BINDINGS {
-                return Err("executable core leading binding limit exceeded".into());
+                return Err(LEADING_ERROR.into());
             }
             self.step(depth)?;
             self.extended = true;
@@ -941,12 +944,23 @@ pub(crate) fn validate(p: &Program) -> LangResult<(bool, bool)> {
     if !p.module.is_empty() {
         b.name(&p.module)?;
     }
+    // A local depth failure doesn't exhaust the module's shared work budget.
+    // Report other affected declarations in the same bounded pass. Never
+    // descend into a rejected body again or continue past a global failure.
+    let mut failures = Vec::new();
     for f in &p.functions {
         b.name(&f.name)?;
         b.params(&f.params)?;
         b.ty(&f.result, 0)?;
-        b.function_body(&f.body)
-            .map_err(|why| format!("{why} in function {}", f.name))?;
+        if let Err(why) = b.function_body(&f.body) {
+            failures.push(format!("{why} in function {}", f.name));
+            if !matches!(why.as_str(), NESTING_ERROR | LEADING_ERROR)
+                || failures.len() == MAX_BODY_DIAGNOSTICS
+            {
+                return Err(failures.join("\n"));
+            }
+            continue;
+        }
         fn new_record_expr(e: &Expr) -> bool {
             match e {
                 Expr::Record(..) | Expr::Field(..) => true,
@@ -958,6 +972,9 @@ pub(crate) fn validate(p: &Program) -> LangResult<(bool, bool)> {
             }
         }
         b.extended |= new_record_expr(&f.body);
+    }
+    if !failures.is_empty() {
+        return Err(failures.join("\n"));
     }
     for n in &p.ids {
         b.name(n)?;
@@ -1084,6 +1101,33 @@ fn control_needed(p: &Program) -> bool {
 #[cfg(test)]
 mod control_domain_tests {
     use super::*;
+    #[test]
+    fn report_bounded_body_limits_in_declaration_order() {
+        let mut p = crate::syntax::parse(
+            "module Demo;fn deep()->u32{return 1;}fn ok()->u32{return 2;}fn long()->u32{return 3;}",
+        ).unwrap();
+        let deep = (0..=MAX_EXPRESSION_DEPTH)
+            .fold(Expr::Num(1), |e, _| Expr::Neg(Box::new(e)));
+        p.functions[0].body = deep;
+        let first = format!("{NESTING_ERROR} in function deep");
+        assert_eq!(validate(&p).unwrap_err(), first);
+        p.functions[2].body = (0..=MAX_LEADING_BINDINGS).fold(Expr::Num(1), |e, i| {
+            Expr::Let(format!("a{i}"), None, Box::new(Expr::Num(0)), Box::new(e))
+        });
+        assert_eq!(validate(&p).unwrap_err(), format!("{first}\n{LEADING_ERROR} in function long"));
+        for i in 0..MAX_BODY_DIAGNOSTICS {
+            let mut f = p.functions[0].clone();
+            f.name = format!("another{i}");
+            p.functions.push(f);
+        }
+        let errors = validate(&p).unwrap_err();
+        assert_eq!(errors.lines().count(), MAX_BODY_DIAGNOSTICS);
+        assert!(errors.starts_with(&first));
+        p.functions[1].body = Expr::Double(f64::NAN.to_bits());
+        let errors = validate(&p).unwrap_err();
+        assert_eq!(errors, format!("{first}\nnon-finite binary64 literal in function ok"));
+    }
+
     #[test]
     fn checked_clones_share_code_until_consumed_for_editing() {
         let checked = CheckedModule::from_source(
