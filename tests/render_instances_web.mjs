@@ -1,0 +1,682 @@
+// Run with node --max-old-space-size=96 --test tests/render_instances_web.mjs.
+// The emitted host supplies GPUBufferUsage and the companion banked draw.
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import test from 'node:test';
+
+const usage = { COPY_SRC: 4, COPY_DST: 8, INDEX: 16, STORAGE: 128, INDIRECT: 256 };
+const source = await readFile(new URL('../hosts/render/instances.mjs', import.meta.url), 'utf8');
+const host = 'const GPUBufferUsage=' + JSON.stringify(usage) +
+  ';\nfunction drawQuads(raster,...args){raster.quads(...args)}\n' + source;
+const { createInstanceStage } = await import('data:text/javascript;base64,' + Buffer.from(host).toString('base64'));
+const module = { label: 'original' };
+const scan = 'shared ordered quad WGSL';
+const quadBuffer = { label: 'bank' };
+
+test('pipeline queue caps live compiles, preserves draw order and drains after failure', async () => {
+  const web = await readFile(new URL('../hosts/render/webgpu.mjs', import.meta.url), 'utf8');
+  const { buildPipelines } = await import('data:text/javascript;base64,' +
+    Buffer.from(web + '\nexport { buildPipelines };').toString('base64'));
+  let live = 0, peak = 0;
+  let release;
+  const slot = new Promise(resolve => { release = resolve; });
+  const entries = Array.from({length: 61}, (_, i) => i);
+  const output = await buildPipelines(entries, 2, async i => {
+    peak = Math.max(peak, ++live);
+    if (i === 0) await slot;
+    if (i === 60) release();
+    live--;
+    return i;
+  });
+  assert.equal(peak, 2);
+  assert.deepEqual(output, entries);
+  const started = [];
+  const failure = new Error('shader rejected');
+  await assert.rejects(buildPipelines(entries, 2, async i => {
+    started.push(i);
+    if (i === 0) throw failure;
+    live++;
+    await new Promise(resolve => setImmediate(resolve));
+    live--;
+  }), error => error === failure);
+  assert.deepEqual(started, [0, 1]);
+  assert.equal(live, 0);
+});
+const descriptor = Object.freeze({
+  layout: 'original-layout',
+  vertex: Object.freeze({ module, entryPoint: 'screen' }),
+  primitive: Object.freeze({ topology: 'triangle-strip', stripIndexFormat: 'uint16', cullMode: 'none' }),
+  fragment: { module, entryPoint: 'shade', targets: [{ format: 'rgba8unorm' }] },
+  depthStencil: { format: 'depth24plus', depthCompare: 'less-equal' },
+});
+const plan = {
+  kernel: 'prepare_screen', entry: 'prepared_screen', workgroup: 64, capacity: 257,
+  stride: 16, write: 8, output: { Vertex: 0 }, raster_storage: 2, inputs: [2, 7], draw_inputs: [4, 7],
+};
+const bank = { ...plan, entry: 'banked_prepared_screen' };
+const ordered = { ...bank, output: { Vertex: 9 }, visibility: 0 };
+const pass = {
+  draw: { vertices: 4, packed_count: 'rows' }, topology: 'TriangleStrip',
+  bindings: [
+    { slot: 2, resource: 'Uniform', source: 'camera' },
+    { slot: 4, resource: 'FloatTexture', source: 'light' },
+    { slot: 7, resource: 'ReadOnlyStorage', source: 'rows' },
+  ],
+};
+const resources = { 2: { buffer: 'camera' }, 4: { view: 'image' }, 7: { buffer: 'rows', offset: 32 } };
+const resource = slot => resources[slot];
+
+function fixture(limits = {}) {
+  const buffers = [], pipelines = [], groups = [], modules = [], scopes = [], allocations = [];
+  function pipeline(desc) {
+    const entry = (desc.vertex ?? desc.compute).entryPoint;
+    const layout = { entry };
+    const result = { entry, desc, getBindGroupLayout(slot) { assert.equal(slot, 0); return layout; } };
+    pipelines.push(result);
+    return result;
+  }
+  const device = {
+    limits: {
+      maxBufferSize: 1024 * 1024, maxStorageBufferBindingSize: 1024 * 1024,
+      maxComputeWorkgroupSizeX: 256, maxComputeInvocationsPerWorkgroup: 256,
+      maxComputeWorkgroupStorageSize: 1024, maxComputeWorkgroupsPerDimension: 65535,
+      maxStorageBuffersPerShaderStage: 8, ...limits,
+    },
+    createShaderModule(d) { modules.push(d); return d; },
+    async createRenderPipelineAsync(d) { return pipeline(d); },
+    async createComputePipelineAsync(d) { return pipeline(d); },
+    createBuffer(d) {
+      const buffer = { ...d, destroys: 0, destroy() { this.destroys++; } };
+      buffers.push(buffer);
+      return buffer;
+    },
+    createBindGroup(d) { groups.push(d); return d; },
+    pushErrorScope(kind) { scopes.push(kind); },
+    async popErrorScope() { assert.ok(scopes.pop()); return null; },
+  };
+  const make = (prepare, extra = {}, code = scan, quads = quadBuffer, tables) =>
+    createInstanceStage(device, module, { ...pass, prepare, ...extra }, descriptor, allocations, code, quads, tables);
+  return { device, buffers, allocations, scopes, pipelines, groups, modules, make };
+}
+
+function recorder() {
+  const calls = [], bound = [];
+  const common = {
+    setPipeline(p) { calls.push(['pipeline', p.entry]); },
+    setBindGroup(slot, group) { bound.push(group); calls.push(['group', slot, group.layout.entry]); },
+  };
+  const encoder = {
+    clearBuffer(buffer) { calls.push(['clear', buffer]); },
+    beginComputePass({ label }) {
+      calls.push(['begin', label]);
+      return {
+        ...common,
+        dispatchWorkgroups(n) { calls.push(['dispatch', n]); },
+        end() { calls.push(['end']); },
+      };
+    },
+  };
+  const raster = { ...common };
+  for (const name of ['draw', 'quads', 'setIndexBuffer', 'drawIndexedIndirect']) {
+    raster[name] = (...args) => calls.push([name, ...args]);
+  }
+  return { calls, encoder, raster, bound };
+}
+
+test('ordinary preparation binds only declared slots and leaves the fallback descriptor intact', async () => {
+  const f = fixture({ maxStorageBuffersPerShaderStage: 2 });
+  const stage = await f.make(plan);
+  assert.equal(f.buffers.length, 1);
+  assert.deepEqual(f.allocations, f.buffers);
+  assert.equal(f.buffers[0].size, 257 * 16);
+  assert.equal(f.buffers[0].usage, usage.STORAGE);
+  assert.deepEqual(f.modules, []);
+  const vertex = f.pipelines.find(p => p.entry === plan.entry).desc;
+  assert.equal(vertex.layout, 'auto');
+  assert.equal(vertex.fragment, descriptor.fragment);
+  assert.equal(vertex.depthStencil, descriptor.depthStencil);
+  assert.equal(vertex.primitive, descriptor.primitive);
+  assert.equal(descriptor.vertex.entryPoint, 'screen');
+  const bound = stage.bind(resource);
+  const [write, read] = f.groups;
+  assert.deepEqual(write.entries, [
+    { binding: 2, resource: resource(2) }, { binding: 7, resource: resource(7) },
+    { binding: 8, resource: { buffer: f.buffers[0] } },
+  ]);
+  assert.deepEqual(read.entries, [
+    { binding: 4, resource: resource(4) }, { binding: 7, resource: resource(7) },
+    { binding: 0, resource: { buffer: f.buffers[0] } },
+  ]);
+  const { encoder, raster, calls } = recorder();
+  for (const count of [undefined, NaN, -1, 1.5, 258]) assert.equal(bound.prepare(encoder, count), false);
+  assert.equal(bound.prepare(encoder, 0), true);
+  bound.draw(raster, 0);
+  assert.deepEqual(calls, []);
+  assert.equal(bound.prepare(encoder, 257), true);
+  bound.draw(raster, 257);
+  assert.deepEqual(calls, [
+    ['begin', plan.kernel], ['pipeline', plan.kernel], ['group', 0, plan.kernel], ['dispatch', 5], ['end'],
+    ['pipeline', plan.entry], ['group', 0, plan.entry], ['draw', 4, 257],
+  ]);
+});
+
+test('prepared banks use the existing shared quad index buffer and retain strip winding', async () => {
+  const f = fixture();
+  assert.equal(await f.make(bank, {}, scan, null), null);
+  const stage = await f.make({ ...bank, capacity: 16385 });
+  const primitive = f.pipelines.find(p => p.entry === bank.entry).desc.primitive;
+  assert.deepEqual(primitive, { topology: 'triangle-list', cullMode: 'none' });
+  assert.equal(descriptor.primitive.topology, 'triangle-strip');
+  const bound = stage.bind(resource);
+  const { encoder, raster, calls } = recorder();
+  assert.equal(bound.prepare(encoder, 16385), true);
+  bound.draw(raster, 16385);
+  assert.deepEqual(calls.at(-1), ['quads', quadBuffer, 16385, false]);
+});
+
+test('ordered views clear the entire mask before each smaller dispatch and reuse only scratch', async () => {
+  const f = fixture();
+  const stage = await f.make(ordered, {}, scan, null);
+  const [scratch, bits, offsets, commands] = f.buffers;
+  assert.deepEqual(f.allocations, f.buffers);
+  assert.deepEqual(f.buffers.map(b => [b.size, b.usage]), [
+    [4112, usage.STORAGE], [36, usage.STORAGE | usage.COPY_DST], [36, usage.STORAGE],
+    [20 + 9 * 768, usage.STORAGE | usage.INDEX | usage.INDIRECT],
+  ]);
+  assert.equal(f.modules.length, 1);
+  assert.equal(f.modules[0].code, scan);
+  for (const p of f.pipelines) {
+    assert.equal(p.desc.layout, 'auto');
+    if (p.desc.compute) assert.equal(p.desc.compute.module, p.entry === plan.kernel ? module : f.modules[0]);
+  }
+  const before = stage.bind(resource);
+  const right = { buffer: 'right' };
+  const after = stage.bind(slot => slot === 7 ? right : resource(slot));
+  assert.equal(f.buffers.length, 4);
+  assert.deepEqual(f.groups.map(g => g.layout.entry),
+    ['integrate', 'scatter', plan.kernel, ordered.entry, plan.kernel, ordered.entry]);
+  for (const group of f.groups.slice(0, 2)) {
+    assert.deepEqual(group.entries, [bits, offsets, commands].map((buffer, binding) => ({ binding, resource: { buffer } })));
+  }
+  assert.notEqual(f.groups[0].layout, f.groups[1].layout);
+  assert.equal(f.groups[2].entries.find(e => e.binding === 0).resource.buffer, bits);
+  assert.equal(f.groups[3].entries.find(e => e.binding === 9).resource.buffer, scratch);
+  assert.equal(f.groups[2].entries.find(e => e.binding === 7).resource, resource(7));
+  assert.equal(f.groups[4].entries.find(e => e.binding === 7).resource, right);
+  for (const [bound, n, groups, scatter] of [[before, 257, 5, 3], [after, 1, 1, 1]]) {
+    const { calls, encoder, raster } = recorder();
+    assert.equal(bound.prepare(encoder, n), true);
+    bound.draw(raster, n);
+    assert.deepEqual(calls, [
+      ['clear', bits], ['begin', plan.kernel], ['pipeline', plan.kernel], ['group', 0, plan.kernel], ['dispatch', groups],
+      ['pipeline', 'integrate'], ['group', 0, 'integrate'], ['dispatch', 1],
+      ['pipeline', 'scatter'], ['group', 0, 'scatter'], ['dispatch', scatter], ['end'],
+      ['pipeline', ordered.entry], ['group', 0, ordered.entry],
+      ['setIndexBuffer', commands, 'uint32', 20], ['drawIndexedIndirect', commands, 0],
+    ]);
+  }
+});
+
+test('unsupported plans and device limits leave the regular draw intact without allocations', async () => {
+  for (const [candidate, limits = {}, extra = {}, code = scan] of [
+    [undefined], [{ ...plan, output: 'Indices' }], [{ ...plan, output: { Fragment: 9 } }],
+    [plan, {}, { draw: { index16: 'mesh', vertices: 0 } }], [ordered, {}, {}, ''],
+    [{ ...ordered, visibility: 8 }], [{ ...plan, inputs: [44] }],
+    [plan, { maxBufferSize: 4111 }], [plan, { maxStorageBufferBindingSize: 4111 }],
+    [plan, { maxComputeWorkgroupSizeX: 63 }], [plan, { maxComputeInvocationsPerWorkgroup: 63 }],
+    [plan, { maxComputeWorkgroupsPerDimension: 4 }], [plan, { maxStorageBuffersPerShaderStage: 1 }],
+    [{ ...plan, raster_storage: 9 }], [ordered, { maxComputeWorkgroupStorageSize: 1023 }],
+    [ordered, { maxComputeWorkgroupSizeX: 255 }], [ordered, { maxComputeInvocationsPerWorkgroup: 255 }],
+    [ordered, { maxStorageBuffersPerShaderStage: 2 }], [ordered, { maxBufferSize: 6931 }],
+    [ordered, { maxStorageBufferBindingSize: 6931 }],
+    [{ ...ordered, workgroup: 256 }, { maxComputeWorkgroupsPerDimension: 2 }],
+  ]) {
+    const f = fixture(limits);
+    assert.equal(await f.make(candidate, extra, code), null);
+    assert.deepEqual(f.pipelines, []);
+    assert.deepEqual(f.allocations, []);
+  }
+});
+
+test('parallel pipeline setup pops its scopes before yielding and isolates shader validation errors', async () => {
+  const f = fixture();
+  let rejectScan = true;
+  f.device.popErrorScope = async () => {
+    const kind = f.scopes.pop();
+    if (kind === 'validation' && rejectScan) {
+      rejectScan = false;
+      return { message: 'optional scan shader rejected' };
+    }
+    return null;
+  };
+  const scanSetup = f.make(ordered);
+  assert.deepEqual(f.scopes, []);
+  const ordinary = f.make(plan);
+  assert.deepEqual(f.scopes, []);
+  assert.equal(await scanSetup, null);
+  assert.ok(await ordinary);
+  assert.equal(f.buffers.length, 1);
+  assert.deepEqual(f.allocations, f.buffers);
+});
+
+test('pipeline, allocation and bind failures keep the original path and destroy private resources once', async () => {
+  for (const fault of ['compute', 'raster', 'allocation', 'validation', 'group']) {
+    const f = fixture();
+    const fail = () => { throw new Error('optional ' + fault); };
+    if (fault === 'compute') f.device.createComputePipelineAsync = fail;
+    if (fault === 'raster') f.device.createRenderPipelineAsync = fail;
+    if (fault === 'group') f.device.createBindGroup = fail;
+    if (fault === 'allocation') {
+      const create = f.device.createBuffer;
+      f.device.createBuffer = d => f.buffers.length === 2 ? fail() : create(d);
+    }
+    if (fault === 'validation') {
+      f.device.popErrorScope = async () => f.scopes.pop() === 'validation' && f.buffers.length ? {} : null;
+    }
+    assert.equal(await f.make(ordered), null, fault);
+    assert.deepEqual(f.scopes, []);
+    assert.deepEqual(f.allocations, []);
+    if (fault === 'validation') assert.equal(f.buffers.length, 4);
+    assert.ok(f.buffers.every(b => b.destroys === 1));
+  }
+  const f = fixture();
+  const stage = await f.make(plan);
+  const { encoder, calls } = recorder();
+  assert.equal(stage.bind(() => null).prepare(encoder, 2), false);
+  f.device.createBindGroup = () => { throw new Error('not supported'); };
+  assert.equal(stage.bind(resource).prepare(encoder, 2), false);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(f.allocations, f.buffers);
+});
+
+async function renderFixture(frame, limits = {}) {
+  const web = await readFile(new URL('../hosts/render/webgpu.mjs', import.meta.url), 'utf8');
+  const head = 'const frame=' + JSON.stringify(frame) + ',shader="",orderedQuads=' + JSON.stringify(scan) +
+    ',GPUShaderStage={VERTEX:1,FRAGMENT:2},GPUTextureUsage={RENDER_ATTACHMENT:16,TEXTURE_BINDING:4},' +
+    'GPUBufferUsage=' + JSON.stringify(usage) + ';\n';
+  const { createRenderFrame } = await import('data:text/javascript;base64,' +
+    Buffer.from(head + source + '\n' + web).toString('base64'));
+  const f = fixture({ maxTextureDimension2D: 1024, ...limits });
+  const allocate = f.device.createBuffer;
+  f.device.createBuffer = d => Object.assign(allocate(d), {
+    getMappedRange() { return new ArrayBuffer(d.size); }, unmap() {},
+  });
+  f.device.createBindGroupLayout = () => ({ entry: 'ordinary' });
+  f.device.createPipelineLayout = d => d;
+  f.device.queue = { writeBuffer() {} };
+  f.device.createTexture = d => ({ createView: () => ({ texture: d.label }), destroy() {} });
+  const renderer = await createRenderFrame(f.device, 'rgba8unorm', 960, 540);
+  return { ...f, renderer };
+}
+
+function recordFrame() {
+  const result = recorder();
+  const { calls, encoder, raster } = result;
+  encoder.copyBufferToBuffer = (...args) => calls.push(['copy', ...args]);
+  encoder.beginRenderPass = () => {
+    calls.push(['render']);
+    return { ...raster, setViewport() {}, setScissorRect() {}, end() {},
+      drawIndirect(...args) { calls.push(['drawIndirect', ...args]); },
+      drawIndexed(...args) { calls.push(['drawIndexed', ...args]); } };
+  };
+  return result;
+}
+
+test('the emitted frame prepares before a shared render pass and falls back as the live count changes', async () => {
+  const target = { target: 'surface', rgba: 255, clear_parameter: null };
+  const frame = { textures: [], passes: [
+    { vertex: 'base', fragment: 'paint', bindings: [], topology: 'Triangles',
+      attachments: [{ ...target, load: false }], draw: { vertices: 3, instances: 1, packed_count: null } },
+    { ...pass, vertex: 'screen', fragment: 'paint', quad_vertex: 'banked_screen', prepare: ordered,
+      attachments: [{ ...target, load: true }],
+      bindings: [
+        { slot: 2, resource: 'Uniform', source: 'camera', vertex: true },
+        { slot: 4, resource: 'Uniform', source: 'light', fragment: true },
+        { slot: 7, resource: 'ReadOnlyStorage', source: 'rows', vertex: true },
+      ] },
+  ] };
+  const f = await renderFixture(frame);
+  const { renderer } = f;
+  const rows = Uint32Array.of(257);
+  const bindings = renderer.bind({ rows: {}, camera: {}, light: {} }, { rows });
+  for (const n of [257, 0, 258]) {
+    rows[0] = n;
+    const { calls, encoder } = recordFrame();
+    renderer.draw(encoder, {}, bindings);
+    const ops = calls.map(c => c[0]);
+    assert.equal(ops.filter(op => op === 'render').length, 1);
+    assert.deepEqual(calls.filter(c => c[0] === 'draw'), [['draw', 3, 1]]);
+    if (n === 257) {
+      assert.ok(ops.indexOf('end') >= 0 && ops.indexOf('end') < ops.indexOf('render'));
+      assert.ok(ops.indexOf('drawIndexedIndirect') > ops.indexOf('draw'));
+    } else {
+      assert.ok(!ops.includes('begin') && !ops.includes('drawIndexedIndirect'));
+      assert.deepEqual(calls.filter(c => c[0] === 'drawIndexed'), n ? [['drawIndexed', 6 * n, 1, 0, 0, 0]] : []);
+    }
+  }
+  renderer.close();
+  assert.ok(f.buffers.every(buffer => buffer.destroys === 1));
+});
+
+test('two light maps and a material share one preparation per draw, including A-B-A subviews', async () => {
+  const textures = ['near', 'far'].map(name => ({ name, format: 'R32Uint', scale: 1 }));
+  const passes = ['near', 'far', 'surface'].map((target, i) => ({
+    vertex: i === 2 ? 'shell' : 'caster', fragment: ['first', 'second', 'shading'][i],
+    topology: 'Triangles', draw: { vertices: 3, instances: 0, packed_count: 'rows' },
+    attachments: [{ target, rgba: 0, clear_parameter: null, load: false }],
+    bindings: [
+      { slot: 2, resource: 'Uniform', source: 'camera', vertex: true },
+      { slot: 7, resource: 'ReadOnlyStorage', source: 'rows', vertex: true },
+      ...(i ? [{ slot: 4, resource: 'UintTexture', source: textures[i - 1].name, fragment: true }] : []),
+    ],
+    prepare: { ...plan, kernel: 'prepare_body', entry: i === 2 ? 'posed' : 'shadow',
+      draw_inputs: i ? [4, 7] : [7] },
+  }));
+  const { renderer, pipelines, buffers } = await renderFixture({ textures, passes });
+  const scratch = buffers.filter(b => b.label === 'prepare_body');
+  assert.equal(scratch.length, 1);
+  assert.equal(pipelines.filter(p => p.entry === 'prepare_body').length, 1);
+  const rows = Uint32Array.of(65);
+  const views = ['A', 'B'].map(name => renderer.bind({
+    rows: { size: 16, usage: usage.STORAGE | usage.COPY_SRC }, camera: { name },
+  }, { rows }));
+  const { encoder, calls, bound } = recordFrame();
+  for (const [id, n] of [[0, 65], [1, 65], [0, 65], [0, 1], [0, 258], [0, 0], [0, 65]]) {
+    calls.length = bound.length = 0;
+    rows[0] = n;
+    renderer.draw(encoder, {}, views[id]);
+    assert.equal(calls.filter(c => c[0] === 'render').length, 3);
+    if (n === 0 || n > plan.capacity) {
+      assert.ok(!calls.some(c => c[0] === 'begin' || c[0] === 'draw'));
+      assert.equal(calls.filter(c => c[0] === 'drawIndirect').length, n ? 3 : 0);
+      continue;
+    }
+    assert.deepEqual(calls.filter(c => c[0] === 'dispatch'), [['dispatch', Math.ceil(n / 64)]]);
+    assert.deepEqual(calls.filter(c => c[0] === 'pipeline').map(c => c[1]),
+      ['prepare_body', 'shadow', 'shadow', 'posed']);
+    assert.deepEqual(calls.filter(c => c[0] === 'draw'), Array(3).fill(['draw', 3, n]));
+    const at = (i, slot) => bound[i].entries.find(e => e.binding === slot).resource;
+    assert.equal(at(0, 2).buffer.name, id ? 'B' : 'A');
+    assert.equal(at(0, 8).buffer, scratch[0]);
+    for (const i of [1, 2, 3]) assert.equal(at(i, 0).buffer, scratch[0]);
+    assert.notEqual(bound[1].layout, bound[2].layout);
+    assert.equal(at(2, 4).texture, 'near');
+    assert.equal(at(3, 4).texture, 'far');
+  }
+  renderer.close();
+  assert.ok(buffers.every(buffer => buffer.destroys === 1));
+});
+
+test('same-pass count and bound range disagreements fall back without overwriting earlier readers', async () => {
+  const f = fixture();
+  const tables = new Map();
+  const first = await f.make(plan, {}, scan, quadBuffer, tables);
+  const second = await f.make({ ...plan, entry: 'second' }, {}, scan, quadBuffer, tables);
+  const buffer = { size: 4096 };
+  const input = { buffer, offset: 256, size: 1024 };
+  const bind = (stage, row) => stage.bind(slot => slot === 7 ? row : resource(slot));
+  const left = bind(first, input);
+  const right = bind(second, { ...input });
+  const { encoder, raster, calls } = recorder();
+  const draw = new Map();
+  assert.equal(left.prepare(encoder, 5), false);
+  assert.equal(left.prepare(encoder, 0, draw), true);
+  assert.equal(left.prepare(encoder, 5, draw), true);
+  assert.equal(right.prepare(encoder, 6, draw), false);
+  for (const change of [{ buffer: { ...buffer } }, { offset: 512 }, { size: 2048 }]) {
+    assert.equal(bind(second, { ...input, ...change }).prepare(encoder, 5, draw), false);
+  }
+  assert.equal(bind(second, { view: 'unexpected texture' }).prepare(encoder, 5, draw), false);
+  assert.equal(right.prepare(encoder, 5, draw), true);
+  left.draw(raster, 5);
+  right.draw(raster, 5);
+  assert.equal(calls.filter(c => c[0] === 'dispatch').length, 1);
+  assert.equal(calls.filter(c => c[0] === 'draw').length, 2);
+  assert.equal(right.prepare(encoder, 6, new Map()), true);
+  assert.equal(calls.filter(c => c[0] === 'dispatch').length, 2);
+});
+
+test('different compute contracts and counts keep private scratch, as do scans and texture inputs', async () => {
+  const f = fixture();
+  const tables = new Map();
+  const make = (p, extra = {}) => f.make(p, extra, scan, quadBuffer, tables);
+  const first = await make(plan);
+  const stages = [first];
+  for (const edit of [
+    { kernel: 'other' }, { write: 11 }, { output: { Vertex: 12 } }, { workgroup: 128 },
+    { capacity: 258 }, { stride: 32 }, { inputs: [7] }, { inputs: [2, 4] }, { inputs: [2, 4] },
+  ]) stages.push(await make({ ...plan, ...edit }));
+  for (const edit of [{ source: 'other' }, { resource: 'ReadOnlyStorage' }]) {
+    stages.push(await make(plan, { bindings: pass.bindings.map(b => b.slot === 2 ? { ...b, ...edit } : b) }));
+  }
+  stages.push(await make(plan, { draw: { ...pass.draw, packed_count: 'other' } }));
+  stages.push(await make(ordered), await make(ordered));
+  const { calls, encoder } = recorder();
+  const draw = new Map();
+  for (const stage of stages) assert.equal(stage.bind(resource).prepare(encoder, 64, draw), true);
+  assert.equal(calls.filter(c => c[0] === 'begin').length, stages.length);
+  assert.equal(calls.filter(c => c[0] === 'clear').length, 2);
+  assert.equal(f.buffers.length, stages.length + 6);
+  assert.deepEqual(f.buffers, f.allocations);
+});
+
+test('optional setup and raster validation failures never publish or destroy a shared table', async () => {
+  const f = fixture();
+  const tables = new Map();
+  const make = () => f.make(plan, {}, scan, quadBuffer, tables);
+  const pop = f.device.popErrorScope;
+  f.device.popErrorScope = async () => f.scopes.pop() === 'validation' && f.buffers.length ? {} : null;
+  assert.equal(await make(), null);
+  assert.equal(f.buffers[0].destroys, 1);
+  assert.equal(tables.size, 0);
+  f.device.popErrorScope = pop;
+  const first = await make();
+  assert.equal(tables.size, 1);
+  const create = f.device.createRenderPipelineAsync;
+  f.device.createRenderPipelineAsync = async () => { throw new Error('optional shader'); };
+  assert.equal(await make(), null);
+  f.device.createRenderPipelineAsync = create;
+  const last = await make();
+  assert.equal(f.buffers.length, 2);
+  assert.equal(f.allocations.length, 1);
+  assert.equal(f.allocations[0].destroys, 0);
+  const { calls, encoder } = recorder();
+  const draw = new Map();
+  assert.equal(first.bind(resource).prepare(encoder, 12, draw), true);
+  assert.equal(last.bind(resource).prepare(encoder, 12, draw), true);
+  assert.equal(calls.filter(c => c[0] === 'dispatch').length, 1);
+});
+
+const settle = () => new Promise(resolve => setImmediate(resolve));
+function bakePass(name, variant = false) {
+  return {
+    vertex: 'land', fragment: name, topology: 'Triangles',
+    draw: { vertices: 3, instances: 0, packed_count: 'rows' },
+    attachments: [{ target: 'surface', rgba: 0, clear_parameter: null, load: true }],
+    bindings: [
+      { slot: 2, source: 'camera', resource: 'Uniform', vertex: true, fragment: true },
+      { slot: 7, source: name, resource: 'ReadOnlyStorage', fragment: true },
+    ],
+    prepare: {
+      ...plan, kernel: 'bake_' + name, entry: 'cached_' + name, output: { Fragment: 9 },
+      inputs: [7], draw_inputs: [2, 7],
+      ...(variant && { variant: { entry: 'fast_' + name, inputs: [2], tests: [
+        { source: 'camera', word: 0, mask: 0xffffffff, expected: 0x3f800000 },
+        { source: 'camera', word: 1, mask: 0x80000000, expected: 0x80000000 },
+      ] } }),
+    },
+  };
+}
+
+function bakeView(renderer, tracked = true) {
+  const soil = {};
+  const buffers = { camera: {}, soil, duplicate: soil, stone: {}, rows: { size: 4, usage: usage.COPY_SRC } };
+  const words = { rows: Uint32Array.of(713), camera: Uint32Array.of(0x3f800000, 0x80000007) };
+  const bindings = renderer.bind(buffers, words, tracked);
+  function encode(submit = true) {
+    const frame = recordFrame();
+    const commit = renderer.draw(frame.encoder, {}, bindings);
+    if (submit) commit?.();
+    const ops = op => frame.calls.filter(c => c[0] === op);
+    return { ...frame, commit, bakes: ops('begin').map(c => c[1]), ordinary: ops('drawIndirect').length,
+      draws: ops('draw'), dispatches: ops('dispatch') };
+  }
+  return { buffers, words, encode, invalidate: bindings.invalidate };
+}
+
+test('fragment table starts on first eligible tracked use and is sized by capacity, not draw count', async () => {
+  const f = await renderFixture({ textures: [], passes: [bakePass('soil', true)] });
+  const scratch = () => f.buffers.filter(b => b.label === 'bake_soil');
+  const untracked = bakeView(f.renderer, false);
+  assert.equal(untracked.encode().ordinary, 1);
+  const { words, encode, invalidate } = bakeView(f.renderer);
+  words.camera[1] = 7;
+  assert.equal(encode().ordinary, 1);
+  words.camera[1] = 0x80000007;
+  words.rows[0] = 0;
+  assert.equal(encode().draws.length, 0);
+  await settle();
+  assert.equal(f.pipelines.length, 1);
+  assert.equal(scratch().length, 0);
+
+  words.rows[0] = 713;
+  assert.equal(encode().ordinary, 1);
+  await settle();
+  assert.equal(scratch().length, 1);
+  assert.equal(scratch()[0].size, plan.capacity * plan.stride);
+  const cold = encode();
+  assert.deepEqual(cold.bakes, ['bake_soil']);
+  assert.deepEqual(cold.dispatches, [['dispatch', 5]]);
+  assert.deepEqual(cold.draws, [['draw', 3, 713]]);
+  assert.ok(cold.calls.findIndex(c => c[0] === 'end') < cold.calls.findIndex(c => c[0] === 'render'));
+  const [write, read] = cold.bound;
+  assert.deepEqual(write.entries.map(e => e.binding), [7, 8]);
+  assert.deepEqual(read.entries.map(e => e.binding), [2, 9]);
+  assert.equal(write.entries[1].resource.buffer, scratch()[0]);
+  assert.equal(read.entries[1].resource.buffer, scratch()[0]);
+  const prepared = f.pipelines.find(p => p.desc.fragment?.entryPoint === 'fast_soil');
+  assert.equal(prepared.entry, 'land');
+  assert.equal(prepared.desc.layout, 'auto');
+
+  words.rows[0] = 2;
+  invalidate('rows');
+  assert.deepEqual(encode().dispatches, []);
+  words.camera[0] = 0;
+  invalidate('camera');
+  assert.equal(encode().ordinary, 1);
+  words.camera[0] = 0x3f800000;
+  invalidate('camera');
+  const warm = encode();
+  assert.deepEqual(warm.dispatches, []);
+  assert.deepEqual(warm.draws, [['draw', 3, 2]]);
+  invalidate('duplicate');
+  words.rows[0] = 0;
+  assert.deepEqual(encode().dispatches, []);
+  words.rows[0] = 1;
+  assert.deepEqual(encode().bakes, ['bake_soil']);
+  f.renderer.close();
+  assert.ok(f.buffers.every(b => b.destroys === 1));
+});
+
+test('overwrites invalidate just their dependent tables, before all draws in a shared pass', async () => {
+  const f = await renderFixture({ textures: [], passes: [bakePass('soil'), bakePass('stone')] });
+  const { encode, invalidate } = bakeView(f.renderer);
+  assert.equal(encode().ordinary, 2);
+  await settle();
+  const first = encode();
+  assert.deepEqual(first.bakes, ['bake_soil', 'bake_stone']);
+  assert.equal(first.calls.filter(c => c[0] === 'render').length, 1);
+  assert.deepEqual(first.bound.map(g => g.layout.entry), ['bake_soil', 'bake_stone', 'land', 'land']);
+  assert.deepEqual(encode().bakes, []);
+  invalidate('soil');
+  invalidate('soil');
+  assert.deepEqual(encode().bakes, ['bake_soil']);
+  invalidate('stone');
+  const discarded = encode(false);
+  assert.deepEqual(discarded.bakes, ['bake_stone']);
+  const submitted = encode(false);
+  assert.deepEqual(submitted.bakes, ['bake_stone']);
+  submitted.commit();
+  assert.deepEqual(encode().bakes, []);
+  discarded.commit();
+  assert.deepEqual(encode().bakes, ['bake_stone']);
+  invalidate('soil');
+  const dirty = encode(false);
+  invalidate('soil');
+  dirty.commit();
+  assert.deepEqual(encode().bakes, ['bake_soil']);
+  assert.deepEqual(encode().bakes, []);
+  f.renderer.close();
+});
+
+test('fragment bindings A-B-A and device replacement cannot read another table', async () => {
+  const frame = { textures: [], passes: [bakePass('soil')] };
+  const f = await renderFixture(frame);
+  const a = bakeView(f.renderer);
+  const b = bakeView(f.renderer);
+  assert.equal(a.encode().ordinary, 1);
+  assert.equal(b.encode().ordinary, 1);
+  await settle();
+  for (const view of [a, b, a]) {
+    const cold = view.encode();
+    assert.deepEqual(cold.bakes, ['bake_soil']);
+    assert.equal(cold.bound[0].entries[0].resource.buffer, view.buffers.soil);
+    assert.deepEqual(view.encode().bakes, []);
+  }
+  assert.equal(f.buffers.filter(b => b.label === 'bake_soil').length, 1);
+  f.renderer.close();
+  const next = await renderFixture(frame);
+  const resumed = bakeView(next.renderer);
+  assert.equal(resumed.encode().ordinary, 1);
+  await settle();
+  assert.deepEqual(resumed.encode().bakes, ['bake_soil']);
+  next.renderer.close();
+});
+
+test('fragment pipeline, storage and bind validation failures use the original shader', async () => {
+  for (const fault of ['compute', 'raster', 'allocation', 'bind', 'limit', 'texture']) {
+    const pass = bakePass('soil');
+    const frame = { textures: [], passes: [pass] };
+    if (fault === 'texture') {
+      pass.bindings[1].resource = 'UintTexture';
+      frame.textures.push({ name: 'soil', format: 'R32Uint', scale: 1 });
+    }
+    const f = await renderFixture(frame, fault === 'limit' ? { maxStorageBufferBindingSize: 4111 } : {});
+    const view = bakeView(f.renderer);
+    const checks = ['compute', 'raster', 'allocation', 'bind'];
+    f.device.popErrorScope = async () => {
+      if (f.scopes.pop() === 'validation' && checks.shift() === fault) return { message: 'not supported' };
+      return null;
+    };
+    assert.equal(view.encode().ordinary, 1);
+    await settle();
+    assert.equal(view.encode().ordinary, 1, fault);
+    assert.equal(view.encode().ordinary, 1, fault);
+    assert.deepEqual(f.scopes, []);
+    if (fault === 'texture' || fault === 'limit') assert.equal(f.pipelines.length, 1);
+    f.renderer.close();
+    assert.ok(f.buffers.every(b => b.destroys === 1));
+  }
+});
+
+test('closing during lazy compilation or allocation leaves no late GPU buffers', async () => {
+  for (const point of ['pipeline', 'allocation']) {
+    const f = await renderFixture({ textures: [], passes: [bakePass('soil')] });
+    const view = bakeView(f.renderer);
+    let release;
+    const delay = new Promise(resolve => { release = resolve; });
+    f.device.popErrorScope = async () => {
+      const watch = f.buffers.some(b => b.label === 'bake_soil') ? 'allocation' : 'pipeline';
+      if (f.scopes.pop() === 'validation' && point === watch) await delay;
+      return null;
+    };
+    assert.equal(view.encode().ordinary, 1);
+    await settle();
+    f.renderer.close();
+    release();
+    await settle();
+    assert.equal(f.buffers.length, point === 'pipeline' ? 1 : 2);
+    assert.ok(f.buffers.every(b => b.destroys === 1));
+    assert.deepEqual(f.scopes, []);
+  }
+});

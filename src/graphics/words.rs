@@ -1,13 +1,151 @@
 //! For WebGL2, a checked read-only runtime array of u32 becomes a red integer
 //! texture. Texel zero stores the exact logical length, excluding row padding.
-//! Reject arbitrary pointer expressions, aliases and resource shadowing rather
-//! than accepting GLSL ES storage buffers that the platform cannot bind.
+//! Reject arbitrary pointer expressions and aliases rather than accepting
+//! GLSL ES storage buffers that the platform cannot bind.
 use super::*;
 use naga::{AddressSpace, ArraySize, Scalar, StorageAccess, TypeInner};
 
-pub(super) fn for_gl(original: &Program) -> LangResult<Option<Program>> {
+fn blank(bytes: &mut [u8]) {
+    for byte in bytes {
+        if !matches!(*byte, b'\n' | b'\r') {
+            *byte = b' ';
+        }
+    }
+}
+
+// Raw WGSL accepts nested block comments and additional line endings.
+// Keep punctuation inside them out of Ink's declaration/word token pass.
+fn mask_comments(text: &str, out: &mut [u8]) -> LangResult<()> {
+    let mut chars = text.char_indices().peekable();
+    while let Some((start, _)) = chars.find(|&(_, c)| c == '/') {
+        if chars.next_if(|&(_, c)| c == '/').is_some() {
+            let end = chars
+                .find(|&(_, c)| matches!(c, '\n'..='\r' | '\u{85}' | '\u{2028}' | '\u{2029}'))
+                .map_or(text.len(), |(i, _)| i);
+            blank(&mut out[start..end]);
+        } else if chars.next_if(|&(_, c)| c == '*').is_some() {
+            let mut nesting = 1;
+            while nesting != 0 {
+                let (i, ch) = chars.next().ok_or("unterminated WGSL comment")?;
+                if ch == '/' && chars.next_if(|&(_, c)| c == '*').is_some() {
+                    nesting += 1;
+                } else if ch == '*' && chars.next_if(|&(_, c)| c == '/').is_some() {
+                    nesting -= 1;
+                    if nesting == 0 {
+                        blank(&mut out[start..i + 2]);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// Naga keeps the authoritative dependency graph. The word adapter works
+// on WGSL tokens, so mirror that graph at complete declaration boundaries,
+// including stage/binding attributes. Leave constants, aliases, directives,
+// precision and source line numbers intact. Reparse the edited WGSL below.
+fn selected_source(text: &str, module: &Module) -> LangResult<String> {
+    let keep: BTreeSet<&str> = module
+        .entry_points
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .chain(
+            module
+                .functions
+                .iter()
+                .filter_map(|(_, f)| f.name.as_deref()),
+        )
+        .chain(
+            module
+                .global_variables
+                .iter()
+                .filter_map(|(_, g)| g.name.as_deref()),
+        )
+        .collect();
+    let mut out = text.as_bytes().to_owned();
+    mask_comments(text, &mut out)?;
+    let ts = tokens(
+        std::str::from_utf8(&out).map_err(|e| e.to_string())?,
+        8_000_000,
+    )?;
+    let mut first = 0;
+    let mut depth = 0usize;
+    let mut remove = false;
+    for (i, t) in ts.iter().enumerate() {
+        match t.text.as_str() {
+            "fn" | "var" if depth == 0 => {
+                let mut id = i + 1;
+                if name(&ts, id) == "<" {
+                    id += ts[id..]
+                        .iter()
+                        .position(|t| t.text == ">")
+                        .ok_or("incomplete WebGL2 address space")?
+                        + 1;
+                }
+                let start = ts.get(id).ok_or("missing WebGL2 declaration name")?.start;
+                // Raw WGSL identifiers need not be ASCII.
+                let symbol = text[start..]
+                    .split(|c: char| c.is_whitespace() || matches!(c, '/' | '(' | ':' | '=' | ';'))
+                    .next()
+                    .unwrap_or_default();
+                remove = !keep.contains(symbol);
+            }
+            "{" => depth += 1,
+            "}" => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or("unbalanced shader declaration")?
+            }
+            _ => {}
+        }
+        if depth == 0 && matches!(t.text.as_str(), "}" | ";") {
+            if remove {
+                blank(&mut out[ts[first].start..t.end]);
+            }
+            first = i + 1;
+            remove = false;
+        }
+    }
+    String::from_utf8(out).map_err(|e| e.to_string())
+}
+
+// WGSL locals, parameters and struct members can have the same spelling as
+// a storage binding. Naga has already resolved those scopes. Both compaction
+// and selected_source preserve the original byte offsets of surviving uses.
+fn storage_uses(module: &Module) -> LangResult<BTreeMap<usize, &str>> {
+    let mut uses = BTreeMap::new();
+    for function in module
+        .functions
+        .iter()
+        .map(|(_, f)| f)
+        .chain(module.entry_points.iter().map(|entry| &entry.function))
+    {
+        for (handle, expr) in function.expressions.iter() {
+            let naga::Expression::GlobalVariable(id) = *expr else {
+                continue;
+            };
+            let global = &module.global_variables[id];
+            if matches!(global.space, AddressSpace::Storage { .. }) {
+                let span = function
+                    .expressions
+                    .get_span(handle)
+                    .to_range()
+                    .ok_or("missing WebGL2 storage reference span")?;
+                uses.insert(
+                    span.start,
+                    global.name.as_deref().ok_or("unnamed storage global")?,
+                );
+            }
+        }
+    }
+    Ok(uses)
+}
+
+pub(super) fn for_gl(original: &Program, selected: Option<&Module>) -> LangResult<Option<Program>> {
+    let module = selected.unwrap_or(&original.module);
     let mut globals = BTreeSet::new();
-    for (_, g) in original.module.global_variables.iter() {
+    for (_, g) in module.global_variables.iter() {
         if let AddressSpace::Storage { access } = g.space {
             if access != StorageAccess::LOAD {
                 return Err("WebGL2 does not support writable storage".into());
@@ -16,23 +154,30 @@ pub(super) fn for_gl(original: &Program) -> LangResult<Option<Program>> {
                 base,
                 size: ArraySize::Dynamic,
                 stride: 4,
-            } = original.module.types[g.ty].inner
+            } = module.types[g.ty].inner
             else {
                 return Err("WebGL2 storage requires a read-only array<u32>".into());
             };
-            if original.module.types[base].inner != TypeInner::Scalar(Scalar::U32) {
+            if module.types[base].inner != TypeInner::Scalar(Scalar::U32) {
                 return Err("WebGL2 storage requires u32 words".into());
             }
             globals.insert(g.name.as_deref().ok_or("unnamed storage global")?);
         }
     }
-    let text = &original.wgsl;
+    if globals.is_empty() && !original.wgsl.contains("pack4x8unorm") {
+        // Also rules out unpack4x8unorm. Direct GLSL emission only needs
+        // the compacted IR, without any source-level token conversion.
+        return Ok(None);
+    }
+    let filtered = selected
+        .map(|m| selected_source(&original.wgsl, m))
+        .transpose()?;
+    let text = filtered.as_deref().unwrap_or(&original.wgsl);
     // GLSL ES 3.00 has only the 2x16 forms. Do this after checking the
     // original program so WebGPU, Metal and SPIR-V keep the native forms.
     let builtin = |key: &str| {
         text.contains(key)
-            && !original
-                .module
+            && !module
                 .functions
                 .iter()
                 .any(|(_, f)| f.name.as_deref() == Some(key))
@@ -43,6 +188,7 @@ pub(super) fn for_gl(original: &Program) -> LangResult<Option<Program>> {
         return Ok(None);
     }
     let ts = tokens(text, 8_000_000)?;
+    let mut uses = storage_uses(module)?;
     let mut edits = BTreeMap::new();
     let mut declared = BTreeSet::new();
     let mut functions = String::new();
@@ -120,17 +266,22 @@ fn inkTexel_read_{key}(i:u32)->u32{{
 }}
 "#
             ));
+        } else if uses.get(&t.start).copied() != Some(key) {
+            // A name match alone does not identify a storage reference.
+            continue;
         } else if i >= 3
             && name(&ts, i - 3) == "arrayLength"
             && name(&ts, i - 2) == "("
             && name(&ts, i - 1) == "&"
             && name(&ts, i + 1) == ")"
         {
+            uses.remove(&t.start);
             edits.insert(
                 ts[i - 3].start,
                 (ts[i + 1].end, format!("inkTexel_length_{key}()")),
             );
         } else if name(&ts, i + 1) == "[" {
+            uses.remove(&t.start);
             let end = *close.get(&(i + 1)).ok_or("unclosed word access")?;
             edits.insert(
                 t.start,
@@ -164,6 +315,11 @@ fn inkTexel_unpack4(word:u32)->vec4<f32>{
 }
 "#,
         );
+    }
+    if let Some((offset, key)) = uses.first_key_value() {
+        return Err(format!(
+            "unresolved WebGL2 storage reference {key} at byte {offset}"
+        ));
     }
     if declared != globals {
         return Err("missing WebGL2 storage declaration".into());

@@ -639,7 +639,9 @@ pub fn command(args: &[String]) -> LangResult<()> {
     )?;
     let mut frame = render::frame_from_value(frame_value, &shader.wgsl)?;
     validate_buffers(&frame, &shader, &files)?;
-    if req.typed {
+    // WebGPU executes the same checked preparation entry points as native.
+    // The WebGL2 raster entries remain the original ones.
+    if req.typed || (req.web && req.graphics_api != "webgl2") {
         render::prepare_instances(&mut frame, &shader)?;
     }
     let selected: BTreeSet<String> = std::iter::once(&frame)

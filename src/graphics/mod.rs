@@ -17,6 +17,8 @@ use std::{
     ops::Range,
     path::Path,
 };
+#[cfg(test)]
+mod tests;
 mod words;
 pub(crate) struct Unit<'a> {
     pub path: &'a Path,
@@ -243,13 +245,44 @@ impl Program {
         format!("{:x}", Sha256::digest(self.wgsl.as_bytes()))
     }
     pub fn glsl(&self, selected: Option<&BTreeSet<String>>) -> LangResult<Value> {
-        if let Some(portable) = words::for_gl(self)? {
-            return portable.gl_entries(selected, self.identity());
+        let Some(names) = selected else {
+            let portable = words::for_gl(self, None)?;
+            let shader = portable.as_ref().unwrap_or(self);
+            return Self::gl_entries(&shader.module, &shader.info, None, self.identity());
+        };
+        // Derive reachability from the complete, validated shader graph.
+        // Compute preparation can share a source file with portable stages,
+        // but only the latter's dependencies are part of a WebGL2 pipeline.
+        let mut module = self.module.clone();
+        module
+            .entry_points
+            .retain(|entry| names.contains(&entry.name));
+        if names.is_empty() || module.entry_points.len() != names.len() {
+            return Err("missing WebGL2 entry points".into());
         }
-        self.gl_entries(selected, self.identity())
+        naga::compact::compact(&mut module, naga::compact::KeepUnused::No);
+        let lowered;
+        let text = if let Some(shader) = words::for_gl(self, Some(&module))? {
+            // Translation adds texture helpers. Recompute the closure
+            // from these same roots before generating the GLSL stages.
+            module = shader.module;
+            module
+                .entry_points
+                .retain(|entry| names.contains(&entry.name));
+            naga::compact::compact(&mut module, naga::compact::KeepUnused::No);
+            lowered = shader.wgsl;
+            &lowered
+        } else {
+            &self.wgsl
+        };
+        let info = Validator::new(ValidationFlags::all(), Capabilities::empty())
+            .validate(&module)
+            .map_err(|e| e.emit_to_string(text))?;
+        Self::gl_entries(&module, &info, selected, self.identity())
     }
     fn gl_entries(
-        &self,
+        module: &Module,
+        info: &ModuleInfo,
         selected: Option<&BTreeSet<String>>,
         identity: String,
     ) -> LangResult<Value> {
@@ -262,7 +295,7 @@ impl Program {
             ..Default::default()
         };
         let mut stages = BTreeMap::new();
-        for entry in &self.module.entry_points {
+        for entry in &module.entry_points {
             if selected.is_some_and(|s| !s.contains(&entry.name)) {
                 continue;
             }
@@ -280,11 +313,30 @@ impl Program {
                 entry_point: entry.name.clone(),
                 multiview: None,
             };
+            // The GLSL writer filters globals per stage, but can still emit
+            // helpers for unrelated roots that use a subset of these globals.
+            // Link each stage from its own entry before writing and reflecting:
+            // compaction remaps resource handles as well as function handles.
+            let mut stage;
+            let stage_info;
+            let (module, info) = if module.entry_points.len() > 1 {
+                stage = module.clone();
+                stage
+                    .entry_points
+                    .retain(|root| root.name == entry.name && root.stage == entry.stage);
+                naga::compact::compact(&mut stage, naga::compact::KeepUnused::No);
+                stage_info = Validator::new(ValidationFlags::all(), Capabilities::empty())
+                    .validate(&stage)
+                    .map_err(|e| format!("WebGL2 entry {}: {e}", entry.name))?;
+                (&stage, &stage_info)
+            } else {
+                (module, info)
+            };
             let mut source = String::new();
             let meta = Writer::new(
                 &mut source,
-                &self.module,
-                &self.info,
+                module,
+                info,
                 &options,
                 &pipeline,
                 Default::default(),
@@ -293,7 +345,7 @@ impl Program {
             .map_err(|e| format!("WebGL2 entry {}: {e}", entry.name))?;
             let mut resources = BTreeMap::new();
             let mut register = |handle, kind: &str, name: String| -> LangResult<()> {
-                let var: &naga::GlobalVariable = &self.module.global_variables[handle];
+                let var: &naga::GlobalVariable = &module.global_variables[handle];
                 let bind = var
                     .binding
                     .as_ref()
@@ -425,11 +477,17 @@ impl Program {
                         let slot = if binding.binding < u32::from(limit) {
                             binding.binding as u8
                         } else {
-                            (0..limit).find(|&i| !used.contains(&(kind, i)))
-                                .ok_or_else(|| format!("MSL {} exceeds {limit} {kind} slots", entry.name))?
+                            (0..limit)
+                                .find(|&i| !used.contains(&(kind, i)))
+                                .ok_or_else(|| {
+                                    format!("MSL {} exceeds {limit} {kind} slots", entry.name)
+                                })?
                         };
                         if !used.insert((kind, slot)) {
-                            return Err(format!("duplicate MSL {kind} slot {slot} in {}", entry.name));
+                            return Err(format!(
+                                "duplicate MSL {kind} slot {slot} in {}",
+                                entry.name
+                            ));
                         }
                         let mut target = BindTarget::default();
                         match self.module.types[var.ty].inner {

@@ -57,14 +57,20 @@ pub(crate) fn frame_from_value(mut rendered:Value,shader:&str)->LangResult<Frame
 pub(crate) fn emit(frame:&Frame,shader:&str,output:&Path)->LangResult<()>{
     let data = serde_json::to_string(&frame).map_err(|error| error.to_string())?;
     let shader_js = serde_json::to_string(shader).map_err(|error| error.to_string())?;
+    // Both render hosts use the same prefix scan and stable quad scatter.
+    // Keep the generated native host self-contained for existing packagers.
+    let ordered_quads = include_str!("../hosts/render/ordered_quads.wgsl");
+    let scan_js = serde_json::to_string(ordered_quads).map_err(|error| error.to_string())?;
     fs::create_dir_all(output).map_err(|error| error.to_string())?;
     for (filename, content) in [
         ("frame.json", data.clone()),
         ("shader.wgsl", shader.to_owned()),
         ("schema.rs", include_str!("../hosts/render/schema.rs").to_owned()),
-        ("render.rs", include_str!("../hosts/render/wgpu.rs").to_owned()),
+        ("render.rs", format!("{}\nconst ORDERED_QUADS: &str = {ordered_quads:?};\n",
+            include_str!("../hosts/render/wgpu.rs"))),
         ("render.mjs", format!(
-            "const frame = {data};\nconst shader = {shader_js};\n{}",
+            "const frame = {data};\nconst shader = {shader_js};\nconst orderedQuads = {scan_js};\n{}\n{}",
+            include_str!("../hosts/render/instances.mjs"),
             include_str!("../hosts/render/webgpu.mjs"),
         )),
     ] {
