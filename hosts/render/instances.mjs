@@ -61,6 +61,117 @@ async function instanceSetup(device, build) {
   return built.value;
 }
 
+// A checked expansion replaces one runtime-sized shader array. It never
+// replaces the application's uploads, index stream or packed commands.
+// Like the native renderer, each kernel reads the original buffers even
+// if another expansion has a replacement for one of its inputs.
+function createExpansionStage(device, module, plan, allocations) {
+  const { capacity, stride, workgroup, inputs, kernel, write, source } = plan;
+  const limits = device.limits;
+  const bytes = capacity * stride;
+  const count = Math.ceil(capacity / workgroup);
+  if (![capacity, stride, workgroup].every(n => Number.isSafeInteger(n) && n > 0) ||
+      !Number.isSafeInteger(bytes) || stride % 4 || !Array.isArray(inputs) ||
+      !inputs.some(pair => pair[1] === source) ||
+      !(bytes <= limits.maxBufferSize && bytes <= limits.maxStorageBufferBindingSize &&
+        workgroup <= limits.maxComputeWorkgroupSizeX && workgroup <= limits.maxComputeInvocationsPerWorkgroup &&
+        count <= limits.maxComputeWorkgroupsPerDimension && inputs.length + 1 <= limits.maxStorageBuffersPerShaderStage))
+    return null;
+  const slots = [write, ...inputs.map(pair => pair[0])];
+  if (slots.some(s => !Number.isInteger(s) || s < 0 || s >= limits.maxBindingsPerBindGroup) ||
+      new Set(slots).size !== slots.length) return null;
+
+  let closed = false, setup, owner, latest;
+  function invalidate() { owner = latest = null; }
+  async function build() {
+    const pipeline = await instanceSetup(device, () => device.createComputePipelineAsync({
+      label: kernel, layout: 'auto', compute: { module, entryPoint: kernel },
+    }));
+    if (!pipeline || closed) return null;
+    let buffer;
+    const table = await instanceSetup(device, () => {
+      buffer = device.createBuffer({ label: kernel, size: bytes, usage: GPUBufferUsage.STORAGE });
+      return { pipeline, buffer };
+    });
+    if (!table || closed) {
+      buffer?.destroy();
+      return null;
+    }
+    allocations.push(buffer);
+    return table;
+  }
+  return {
+    source,
+    close() { closed = true; invalidate(); },
+    bind(buffers) {
+      if (buffers[source]?.size >= bytes) return null;
+      const dependencies = inputs.map(([, key]) => buffers[key]);
+      if (dependencies.some(b => !(b?.usage & GPUBufferUsage.STORAGE) ||
+          !(b.size > 0 && b.size <= limits.maxStorageBufferBindingSize) || b.size % 4)) return null;
+      let pending;
+      async function connect() {
+        const table = await (setup ??= build());
+        if (!table || closed) return null;
+        const { pipeline, buffer } = table;
+        const entries = inputs.map(([binding], i) => ({ binding, resource: { buffer: dependencies[i] } }));
+        entries.push({ binding: write, resource: { buffer } });
+        const group = await instanceSetup(device, () =>
+          device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries }));
+        if (!group || closed) return null;
+        return {
+          buffer, dependencies,
+          prepare(encoder, prepared, commits) {
+            if (owner === group || prepared.has(group)) return;
+            const expansion = encoder.beginComputePass({ label: kernel });
+            expansion.setPipeline(pipeline);
+            expansion.setBindGroup(0, group);
+            expansion.dispatchWorkgroups(count);
+            expansion.end();
+            prepared.set(group, true);
+            // All binding sets share this allocation. An unsubmitted
+            // write or newer input invalidates any older publication.
+            owner = null;
+            const ticket = latest = {};
+            commits.push(() => { owner = latest === ticket ? group : null; });
+          },
+        };
+      }
+      return { dependencies, invalidate, load() { return pending ??= connect(); } };
+    },
+  };
+}
+
+// Build only on a nonempty draw. A pass keeps its original group until
+// validation completes for all of its replacement bindings. Its prepared
+// vertex/fragment path must observe the same replacements as its fallback.
+function bindExpandedPass(device, sources, run, makeGroups, watch) {
+  let started = false, ready;
+  async function install() {
+    const tables = new Map();
+    for (const [source, stage] of sources) {
+      const table = await stage.load();
+      if (table) tables.set(source, table);
+    }
+    if (!tables.size) return;
+    const groups = await instanceSetup(device, () => makeGroups(tables));
+    if (!groups) return;
+    for (const input of groups.prepared?.dependencies ?? []) {
+      const table = Array.from(tables.values()).find(t => t.buffer === input);
+      for (const buffer of table?.dependencies ?? [input]) watch(buffer, groups.prepared.invalidate);
+    }
+    run.expandedGroup = groups.group;
+    run.prepared = groups.prepared;
+    ready = Array.from(tables.values());
+  }
+  return (encoder, prepared, commits) => {
+    if (!started) {
+      started = true;
+      install().catch(() => {});
+    }
+    if (ready) for (const table of ready) table.prepare(encoder, prepared, commits);
+  };
+}
+
 // Fragment preparation writes a complete lookup table from uploaded
 // buffers. Its length is independent of the number of raster instances.
 // If a checked specialization exists, defer the cost until its predicate

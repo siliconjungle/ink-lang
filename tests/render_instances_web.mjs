@@ -289,13 +289,17 @@ test('pipeline, allocation and bind failures keep the original path and destroy 
   assert.deepEqual(f.allocations, f.buffers);
 });
 
-async function renderFixture(frame, limits = {}) {
+async function renderHost(frame) {
   const web = await readFile(new URL('../hosts/render/webgpu.mjs', import.meta.url), 'utf8');
   const head = 'const frame=' + JSON.stringify(frame) + ',shader="",orderedQuads=' + JSON.stringify(scan) +
     ',GPUShaderStage={VERTEX:1,FRAGMENT:2},GPUTextureUsage={RENDER_ATTACHMENT:16,TEXTURE_BINDING:4},' +
     'GPUBufferUsage=' + JSON.stringify(usage) + ';\n';
-  const { createRenderFrame } = await import('data:text/javascript;base64,' +
+  return import('data:text/javascript;base64,' +
     Buffer.from(head + source + '\n' + web).toString('base64'));
+}
+
+async function renderFixture(frame, limits = {}) {
+  const { createRenderFrame } = await renderHost(frame);
   const f = fixture({ maxTextureDimension2D: 1024, ...limits });
   const allocate = f.device.createBuffer;
   f.device.createBuffer = d => Object.assign(allocate(d), {
@@ -321,6 +325,40 @@ function recordFrame() {
   };
   return result;
 }
+
+test('depth loads share raster attachments and only opaque writers precede a backdrop', async () => {
+  const target = { target: 'surface', rgba: 0, clear_parameter: null };
+  function layer(vertex, depth, load = true, blend = false) {
+    return { vertex, fragment: 'paint', topology: 'Triangles', depth, blend,
+      bindings: [{ slot: 0, source: vertex, resource: 'Uniform', vertex: true }],
+      attachments: [{ ...target, load }], draw: { vertices: 3, instances: 1, packed_count: null } };
+  }
+  const passes = [
+    { ...layer('floor', 'Clear', false), topology: 'TriangleStrip', quad_vertex: 'backdrop_floor',
+      draw: { vertices: 4, instances: 3, packed_count: null } },
+    layer('wall', 'Write'), layer('tree', 'Write'), layer('glass', 'Write', true, true),
+    layer('posts', 'Write'), layer('grass', 'Test'), layer('fence', 'Write'),
+    layer('indoor', 'Clear'), layer('roof', 'Test'), layer('fade', 'Test', false),
+    layer('ui', 'Disabled'),
+  ];
+  const f = await renderFixture({ textures: [], passes });
+  const bindings = f.renderer.bind(Object.fromEntries(passes.map(p => [p.vertex, { id: p.vertex }])));
+  const { calls, encoder } = recordFrame();
+  const order = [], loads = [], begin = encoder.beginRenderPass;
+  encoder.beginRenderPass = desc => {
+    loads.push([desc.colorAttachments[0].loadOp, desc.depthStencilAttachment?.depthLoadOp]);
+    const draw = begin(desc);
+    draw.setBindGroup = (_, group) => order.push(group.entries[0].resource.buffer.id);
+    return draw;
+  };
+  f.renderer.draw(encoder, {}, bindings);
+  assert.deepEqual(order, ['wall', 'tree', 'floor', 'glass', 'posts', 'grass', 'fence', 'indoor', 'roof', 'fade', 'ui']);
+  assert.deepEqual(loads, [['clear', 'clear'], ['load', 'clear'], ['clear', 'load'], ['load', undefined]]);
+  assert.deepEqual(calls.filter(c => c[0] === 'pipeline').map(c => c[1]),
+    order.map(name => name === 'floor' ? 'backdrop_floor' : name));
+  assert.equal(calls.filter(c => c[0] === 'drawIndexed').length, 1);
+  f.renderer.close();
+});
 
 test('the emitted frame prepares before a shared render pass and falls back as the live count changes', async () => {
   const target = { target: 'surface', rgba: 255, clear_parameter: null };
@@ -679,4 +717,297 @@ test('closing during lazy compilation or allocation leaves no late GPU buffers',
     assert.ok(f.buffers.every(b => b.destroys === 1));
     assert.deepEqual(f.scopes, []);
   }
+});
+
+// Production-sized limits without allocating the texture data on the CPU.
+const quarry = {
+  kernel: 'expand_quarryMips', source: 'quarry', inputs: [[29, 'stonepaint'], [59, 'quarry']],
+  workgroup: 256, capacity: 10763117, stride: 4, write: 209,
+};
+const large = { maxBufferSize: 268435456, maxStorageBufferBindingSize: 134217728, maxBindingsPerBindGroup: 1000 };
+const land = {
+  vertex: 'modelIndexed', fragment: 'finish', topology: 'Triangles',
+  draw: { vertices: 0, instances: 0, packed_count: 'packets', index16: 'quarry' },
+  attachments: [{ target: 'surface', rgba: 0, clear_parameter: null, load: true }],
+  bindings: [
+    { slot: 0, source: 'camera', resource: 'Uniform', vertex: true, fragment: true },
+    { slot: 12, source: 'hidden', resource: 'ReadOnlyStorage', fragment: true },
+    { slot: 29, source: 'stonepaint', resource: 'ReadOnlyStorage', fragment: true },
+    { slot: 59, source: 'quarry', resource: 'ReadOnlyStorage', fragment: true },
+  ],
+};
+const quarryFrame = { textures: [], passes: [land], expansions: [quarry] };
+
+function storagePass(vertices, fragments) {
+  const inputs = (n, vertex, fragment, base) => Array.from({ length: n }, (_, i) =>
+    ({ slot: base + i, resource: 'ReadOnlyStorage', source: 'slot' + (base + i), vertex, fragment }));
+  return { ...land, draw: { vertices: 3, instances: 1, packed_count: null },
+    bindings: [land.bindings[0], ...inputs(1, true, true, 1), ...inputs(vertices - 1, true, false, 20),
+      ...inputs(fragments - 1, false, true, 40)] };
+}
+
+test('storage limits count visibility per stage and reject an oversized required pass before any GPU calls', async () => {
+  const limits = { maxTextureDimension2D: 8192, maxStorageBuffersPerShaderStage: 8 };
+  const base = storagePass(8, 8);
+  base.bindings.push({ slot: 60, source: 'shadow', resource: 'FloatTexture', fragment: true });
+  const plain = await renderHost({ textures: [], passes: [base, base] });
+  assert.deepEqual(plain.renderDeviceOptions(limits, 960, 540), {});
+  for (const [v, f, stage] of [[8, 9, 'fragment'], [9, 8, 'vertex']]) {
+    const frame = { textures: [], passes: [base, storagePass(v, f)] };
+    const host = await renderHost(frame);
+    const failure = new RegExp('modelIndexed/finish ' + stage + ' requires 9 .*maxStorageBuffersPerShaderStage is 8');
+    assert.throws(() => host.renderDeviceOptions(limits, 960, 540), failure);
+    await assert.rejects(host.createRenderFrame({ limits }, 'rgba8unorm', 960, 540), failure);
+    assert.deepEqual(host.renderDeviceOptions({ ...limits, maxStorageBuffersPerShaderStage: 16 }, 960, 540),
+      { requiredLimits: { maxStorageBuffersPerShaderStage: 9 } });
+    const ready = await renderFixture(frame, { maxStorageBuffersPerShaderStage: 9 });
+    assert.equal(ready.pipelines.length, 2);
+    ready.renderer.close();
+  }
+});
+
+test('device requests cap optional compute, visibility, prepared raster and expansion limits at adapter capacity', async () => {
+  const pass = storagePass(8, 2);
+  const inputs = pass.bindings.filter(b => b.vertex).map(b => b.slot);
+  pass.prepare = { ...plan, inputs, visibility: 62 };
+  const requested = async (available, expansions = []) => {
+    const host = await renderHost({ textures: [], passes: [pass], expansions });
+    return host.renderDeviceOptions({ maxStorageBuffersPerShaderStage: available }, 960, 540)
+      .requiredLimits?.maxStorageBuffersPerShaderStage;
+  };
+  assert.equal(await requested(8), undefined);
+  assert.equal(await requested(9), 9);
+  assert.equal(await requested(16), 10); // Eight storage reads, table and visibility. Camera is uniform.
+  delete pass.prepare.visibility;
+  assert.equal(await requested(16), 9);
+  pass.prepare.raster_storage = 11;
+  assert.equal(await requested(16), 11);
+  const expansion = { ...quarry, inputs: Array.from({ length: 12 }, (_, i) => [i, 'page' + i]) };
+  assert.equal(await requested(16, [expansion]), 13);
+  assert.equal(await requested(12, [expansion]), 12);
+});
+
+test('texture fallback choice is shared by negotiation and frame creation', async () => {
+  const image = { name: 'large', format: 'Rgba8Unorm', scale: 1, height_scale: 16 };
+  const frame = { textures: [image], passes: [storagePass(1, 12)],
+    fallback: { textures: [], passes: [storagePass(8, 8)] } };
+  const host = await renderHost(frame);
+  const adapter = { maxStorageBuffersPerShaderStage: 9, maxTextureDimension2D: 16384 };
+  assert.deepEqual(host.renderDeviceOptions(adapter, 960, 540), {});
+  assert.throws(() => host.renderDeviceOptions(adapter, 960, 500), /fragment requires 12/);
+  assert.deepEqual(host.renderDeviceOptions({ ...adapter, maxTextureDimension2D: 4096 }, 960, 500), {});
+  const selected = await renderFixture(frame, { maxTextureDimension2D: 8192 });
+  assert.equal(selected.pipelines.length, 1);
+  selected.renderer.close();
+  frame.fallback.passes = [storagePass(15, 1)];
+  frame.passes = [storagePass(2, 2)];
+  assert.deepEqual((await renderHost(frame)).renderDeviceOptions(adapter, 960, 500), {});
+});
+
+function rocks(f, tracked = true, size = 2493108) {
+  const paint = { size: 129789952, usage: usage.STORAGE };
+  const tiles = { size, usage: usage.STORAGE | usage.INDEX };
+  const buffers = { quarry: tiles, copy: paint, stonepaint: paint, hidden: {}, camera: {} };
+  const packets = Uint32Array.of(1, 3, 1, 1, 65536, 0);
+  const bindings = f.renderer.bind(buffers, { packets }, tracked);
+  function encode(submit = true) {
+    const frame = recordFrame();
+    const commit = f.renderer.draw(frame.encoder, {}, bindings);
+    if (submit) commit?.();
+    const ops = name => frame.calls.filter(c => c[0] === name);
+    return { ...frame, commit, ops, kernels: ops('begin').map(c => c[1]) };
+  }
+  return { buffers, packets, encode, invalidate: bindings.invalidate };
+}
+const atSlot = (group, slot) => group.entries.find(e => e.binding === slot).resource.buffer;
+
+test('indexed material expansion keeps uploads and index fetches separate from the shared shader table', async () => {
+  const f = await renderFixture({ ...quarryFrame, passes: [land, land] }, large);
+  const view = rocks(f);
+  view.packets[0] = 0;
+  view.encode();
+  await settle();
+  assert.equal(f.buffers.length, 0);
+  assert.equal(f.pipelines.length, 2);
+  view.packets[0] = 1;
+  const original = view.encode();
+  assert.deepEqual(original.kernels, []);
+  assert.equal(atSlot(original.bound[0], 59), view.buffers.quarry);
+  await settle();
+  assert.equal(f.buffers.length, 1);
+  const [scratch] = f.buffers;
+  assert.equal(scratch.size, 43052468);
+  assert.equal(scratch.usage, usage.STORAGE);
+  const cold = view.encode();
+  assert.deepEqual(cold.kernels, [quarry.kernel]);
+  assert.deepEqual(cold.ops('dispatch'), [['dispatch', 42044]]);
+  assert.equal(cold.ops('render').length, 1);
+  assert.ok(cold.calls.findIndex(c => c[0] === 'end') < cold.calls.findIndex(c => c[0] === 'render'));
+  const [write, first, second] = cold.bound;
+  assert.equal(atSlot(write, 29), view.buffers.stonepaint);
+  assert.equal(atSlot(write, 59), view.buffers.quarry);
+  assert.equal(atSlot(write, 209), scratch);
+  for (const draw of [first, second]) {
+    assert.equal(atSlot(draw, 59), scratch);
+    assert.equal(atSlot(draw, 29), view.buffers.stonepaint);
+    assert.equal(atSlot(draw, 0), view.buffers.camera);
+    assert.equal(atSlot(draw, 12), view.buffers.hidden);
+  }
+  assert.ok(cold.ops('setIndexBuffer').every(c => c[1] === view.buffers.quarry));
+  assert.deepEqual(cold.ops('drawIndexed'), original.ops('drawIndexed'));
+  view.invalidate('camera');
+  view.invalidate('hidden');
+  view.packets[2] = 7;
+  const warm = view.encode();
+  assert.deepEqual(warm.kernels, []);
+  assert.equal(warm.ops('drawIndexed')[0][2], 7);
+  view.packets[3] = 2000000;
+  assert.throws(() => view.encode(), /indexed triangle/);
+  f.renderer.close();
+  assert.equal(scratch.destroys, 1);
+});
+
+test('expanded tables observe aliased writes, dropped submissions and alternating binding sets', async () => {
+  const f = await renderFixture(quarryFrame, large);
+  const a = rocks(f), b = rocks(f);
+  a.encode(); b.encode();
+  await settle();
+  assert.equal(f.buffers.length, 1);
+  for (const view of [a, b, a]) {
+    const changed = view.encode();
+    assert.deepEqual(changed.kernels, [quarry.kernel]);
+    assert.equal(atSlot(changed.bound[0], 29), view.buffers.stonepaint);
+    assert.deepEqual(view.encode().kernels, []);
+  }
+  a.invalidate('copy');
+  const discarded = a.encode(false);
+  assert.deepEqual(discarded.kernels, [quarry.kernel]);
+  assert.deepEqual(a.encode().kernels, [quarry.kernel]);
+  discarded.commit();
+  assert.deepEqual(a.encode().kernels, [quarry.kernel]);
+  a.invalidate('quarry');
+  const changed = a.encode(false);
+  a.invalidate('stonepaint');
+  changed.commit();
+  a.packets[0] = 0;
+  assert.deepEqual(a.encode().kernels, []);
+  a.packets[0] = 1;
+  assert.deepEqual(a.encode().kernels, [quarry.kernel]);
+  assert.deepEqual(a.encode().kernels, []);
+  f.renderer.close();
+});
+
+test('expansions read only original inputs and invalidate dependent fragment preparations', async () => {
+  const stone = { ...quarry, kernel: 'expand_stone', source: 'stone', inputs: [[6, 'stone']], capacity: 40 };
+  const soil = { ...quarry, kernel: 'expand_soil', source: 'soil', inputs: [[6, 'stone'], [7, 'soil']], capacity: 50 };
+  const pass = bakePass('soil');
+  pass.bindings.splice(1, 0, { slot: 6, source: 'stone', resource: 'ReadOnlyStorage', fragment: true });
+  pass.prepare.draw_inputs = [2, 6, 7];
+  const f = await renderFixture({ textures: [], passes: [pass], expansions: [stone, soil] });
+  const buffers = { camera: {}, stone: { size: 4, usage: usage.STORAGE }, soil: { size: 4, usage: usage.STORAGE },
+    rows: { size: 4, usage: usage.COPY_SRC } };
+  const view = f.renderer.bind(buffers, { rows: Uint32Array.of(7) }, true);
+  const draw = () => {
+    const frame = recordFrame();
+    f.renderer.draw(frame.encoder, {}, view)?.();
+    return { ...frame, kernels: frame.calls.filter(c => c[0] === 'begin').map(c => c[1]) };
+  };
+  draw();
+  await settle();
+  const expanded = draw();
+  assert.deepEqual(expanded.kernels, ['expand_stone', 'expand_soil']);
+  assert.equal(atSlot(expanded.bound[1], 6), buffers.stone);
+  assert.equal(atSlot(expanded.bound[1], 7), buffers.soil);
+  const target = atSlot(expanded.bound[1], 209);
+  assert.equal(atSlot(expanded.bound.at(-1), 7), target);
+  await settle();
+  const prepared = draw();
+  assert.deepEqual(prepared.kernels, ['bake_soil']);
+  assert.equal(atSlot(prepared.bound[0], 7), target);
+  assert.equal(atSlot(prepared.bound[1], 7), target);
+  assert.deepEqual(draw().kernels, []);
+  view.invalidate('soil');
+  assert.deepEqual(draw().kernels, ['expand_soil', 'bake_soil']);
+  view.invalidate('stone');
+  assert.deepEqual(draw().kernels, ['expand_stone', 'expand_soil', 'bake_soil']);
+  f.renderer.close();
+  assert.ok(f.buffers.every(b => b.destroys === 1));
+});
+
+test('expansion eligibility follows device limits and never allocates for an untracked or complete table', async () => {
+  for (const limits of [{ maxBufferSize: 43052467 }, { maxStorageBufferBindingSize: 43052467 },
+    { maxComputeWorkgroupSizeX: 255 }, { maxComputeInvocationsPerWorkgroup: 255 },
+    { maxStorageBuffersPerShaderStage: 2 }, { maxComputeWorkgroupsPerDimension: 42043 },
+    { maxBindingsPerBindGroup: 209 }]) {
+    // A two-slot device must fit the required layout to test optional
+    // expansion failure. Keep the third storage binding vertex-only.
+    const frame = limits.maxStorageBuffersPerShaderStage === 2 ? { ...quarryFrame, passes: [
+      { ...land, bindings: land.bindings.map(b => b.slot === 12 ? { ...b, vertex: true, fragment: false } : b) },
+    ] } : quarryFrame;
+    const f = await renderFixture(frame, { ...large, ...limits });
+    const view = rocks(f);
+    view.encode();
+    await settle();
+    assert.deepEqual(view.encode().kernels, []);
+    assert.equal(f.buffers.length, 0);
+    assert.equal(f.pipelines.length, 1);
+    f.renderer.close();
+  }
+  const f = await renderFixture(quarryFrame, large);
+  rocks(f, false).encode();
+  rocks(f, true, 43052468).encode();
+  await settle();
+  assert.equal(f.buffers.length, 0);
+  assert.equal(f.pipelines.length, 1);
+  f.renderer.close();
+});
+
+test('optional expansion faults leave ordinary materials and their bind groups intact', async () => {
+  for (const fault of ['compute', 'allocation', 'inputs', 'material']) {
+    const f = await renderFixture(quarryFrame, large);
+    const view = rocks(f);
+    const checks = ['compute', 'allocation', 'inputs', 'material'];
+    f.device.popErrorScope = async () => {
+      if (f.scopes.pop() === 'validation' && checks.shift() === fault) return { message: 'rejected' };
+      return null;
+    };
+    view.encode();
+    await settle();
+    const plain = view.encode();
+    assert.deepEqual(plain.kernels, []);
+    assert.equal(atSlot(plain.bound[0], 59), view.buffers.quarry);
+    assert.deepEqual(f.scopes, []);
+    f.renderer.close();
+    assert.ok(f.buffers.every(b => b.destroys === 1));
+  }
+});
+
+test('expansion setup releases scratch exactly once when the device is replaced mid-validation', async () => {
+  for (const point of ['compute', 'allocation', 'inputs', 'material']) {
+    const f = await renderFixture(quarryFrame, large);
+    const view = rocks(f);
+    let release;
+    const delay = new Promise(resolve => { release = resolve; });
+    const checks = ['compute', 'allocation', 'inputs', 'material'];
+    f.device.popErrorScope = async () => {
+      if (f.scopes.pop() === 'validation' && checks.shift() === point) await delay;
+      return null;
+    };
+    view.encode();
+    await settle();
+    f.renderer.close();
+    release();
+    await settle();
+    assert.equal(f.buffers.length, point === 'compute' ? 0 : 1);
+    assert.ok(f.buffers.every(b => b.destroys === 1));
+    assert.deepEqual(f.scopes, []);
+  }
+  const fresh = await renderFixture(quarryFrame, large);
+  const view = rocks(fresh);
+  assert.deepEqual(view.encode().kernels, []);
+  await settle();
+  assert.deepEqual(view.encode().kernels, [quarry.kernel]);
+  assert.deepEqual(view.encode().kernels, []);
+  fresh.renderer.close();
+  assert.equal(fresh.buffers[0].destroys, 1);
 });

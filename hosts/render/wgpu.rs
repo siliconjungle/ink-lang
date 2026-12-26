@@ -15,6 +15,95 @@ fn dimensions(extent: Extent, size: [u32; 2]) -> [u32; 2] {
     }
 }
 
+fn select_frame(mut frame: Frame, size: [u32; 2], limit: u32) -> Result<Frame, String> {
+    let fits = |frame: &Frame| frame.textures.iter().all(|texture| dimensions(texture.extent(), size)
+        .into_iter().all(|dimension| dimension > 0 && dimension <= limit));
+    if !fits(&frame) {
+        if let Some(fallback) = frame.fallback.take() { frame = *fallback; }
+    }
+    if size.contains(&0) || size.iter().any(|dimension| *dimension > limit) || !fits(&frame) {
+        return Err("render frame textures exceed device limits".into());
+    }
+    Ok(frame)
+}
+
+fn prepared_storage(plan: &schema::InstanceStage, bindings: &[schema::Binding]) -> u32 {
+    let reads = bindings.iter().filter(|b|
+        b.resource == Resource::ReadOnlyStorage && plan.inputs.contains(&b.slot)).count() as u32;
+    // Visibility adds one write to the producer. The separate order
+    // preserving scan has three storage buffers of its own.
+    let compute = if plan.visibility.is_some() { (reads + 2).max(3) } else { reads + 1 };
+    compute.max(plan.raster_storage)
+}
+
+// Required raster layouts must fit even when every optional stage is
+// enabled. One binding visible from both stages uses one slot in each.
+fn frame_storage(frame: &Frame, limit: u32) -> Result<u32, String> {
+    let mut peak = 0;
+    for pass in &frame.passes {
+        let (mut vertex, mut fragment) = (0, 0);
+        for binding in &pass.bindings {
+            if binding.resource == Resource::ReadOnlyStorage {
+                vertex += u32::from(binding.vertex);
+                fragment += u32::from(binding.fragment);
+            }
+        }
+        for (stage, slots) in [("vertex", vertex), ("fragment", fragment)] {
+            if slots > limit {
+                return Err(format!("render pass {}/{} {stage} requires {slots} storage buffers, max_storage_buffers_per_shader_stage is {limit}",
+                    pass.vertex, pass.fragment));
+            }
+            peak = peak.max(slots);
+        }
+        if let Some(plan) = &pass.prepare {
+            peak = peak.max(prepared_storage(plan, &pass.bindings));
+        }
+    }
+    for plan in &frame.expansions {
+        peak = peak.max(plan.inputs.len() as u32 + 1);
+    }
+    Ok(peak)
+}
+
+#[test]
+fn storage_requirements_follow_visibility_and_keep_optional_plans_optional() {
+    let mut frame: Frame = serde_json::from_str(r#"{
+        "textures": [], "passes": [{
+            "vertex": "mesh", "fragment": "shade", "topology": "Triangles", "blend": false,
+            "draw": {"vertices": 3, "instances": 1}, "attachments": [], "bindings": []
+        }]
+    }"#).unwrap();
+    let bindings = &mut frame.passes[0].bindings;
+    for slot in 0..=16 {
+        bindings.push(schema::Binding {
+            slot, source: format!("data{slot}"),
+            resource: if slot == 16 { Resource::Uniform } else { Resource::ReadOnlyStorage },
+            vertex: slot <= 7 || slot == 16, fragment: slot >= 7,
+        });
+    }
+    assert_eq!(frame_storage(&frame, 16).unwrap(), 9);
+    let error = frame_storage(&frame, 8).unwrap_err();
+    assert!(error.contains("mesh/shade fragment requires 9") && error.ends_with("is 8"));
+    frame.passes[0].bindings[15].resource = Resource::UintTexture;
+    assert_eq!(frame_storage(&frame, 8).unwrap(), 8);
+    frame.passes[0].prepare = Some(serde_json::from_str(r#"{
+        "kernel":"pack", "entry":"banked_mesh", "workgroup":64, "capacity":128, "stride":16,
+        "write":19, "visibility":20, "output":{"Vertex":18}, "raster_storage":8,
+        "inputs":[0,1,2,3,4,5,6,7,16], "draw_inputs":[7,8,9,10,11,12,13,14,15]
+    }"#).unwrap());
+    assert_eq!(frame_storage(&frame, 8).unwrap(), 10);
+    frame.passes[0].prepare.as_mut().unwrap().raster_storage = 11;
+    assert_eq!(frame_storage(&frame, 8).unwrap(), 11);
+    frame.passes[0].bindings[8].vertex = true;
+    assert!(frame_storage(&frame, 8).unwrap_err().contains("mesh/shade vertex requires 9"));
+    frame.textures.push(schema::Texture {
+        name: "wide".into(), scale: 16, height_scale: None, size: None, format: TextureFormat::Rgba8Unorm,
+    });
+    frame.fallback = Some(serde_json::from_str(r#"{"textures": [], "passes": []}"#).unwrap());
+    let fallback = select_frame(frame, [960, 540], 8192).unwrap();
+    assert_eq!(frame_storage(&fallback, 8).unwrap(), 0);
+}
+
 struct Expansion {
     plan: schema::Expansion,
     kernel: wgpu::ComputePipeline,
@@ -236,8 +325,6 @@ impl InstanceStage {
         let bytes = u64::from(plan.capacity) * u64::from(plan.stride);
         let indexed = matches!(plan.output, PreparedOutput::Indices);
         let dispatch_limit = limits.max_compute_workgroups_per_dimension;
-        let storage = |slots: &[u32]| 1 + resources.iter().filter(|b|
-            b.resource == Resource::ReadOnlyStorage && slots.contains(&b.slot)).count() as u32;
         if !matches!(device.adapter_info().backend,
             wgpu::Backend::Metal | wgpu::Backend::Vulkan | wgpu::Backend::Dx12)
             || bytes > limits.max_buffer_size
@@ -246,14 +333,13 @@ impl InstanceStage {
             || plan.workgroup > limits.max_compute_invocations_per_workgroup
             || (indexed && (plan.capacity > dispatch_limit || (plan.stride / 4).div_ceil(plan.workgroup) > dispatch_limit))
             || (!indexed && plan.capacity.div_ceil(plan.workgroup) > dispatch_limit)
-            || storage(&plan.inputs) + u32::from(plan.visibility.is_some()) > limits.max_storage_buffers_per_shader_stage
+            || prepared_storage(&plan, resources) > limits.max_storage_buffers_per_shader_stage
             || (plan.visibility.is_some() && (
                 limits.max_compute_workgroup_size_x < 256 || limits.max_compute_invocations_per_workgroup < 256
-                || limits.max_compute_workgroup_storage_size < 1024 || limits.max_storage_buffers_per_shader_stage < 3
+                || limits.max_compute_workgroup_storage_size < 1024
                 || plan.capacity.div_ceil(128) > dispatch_limit
                 || 20 + u64::from(plan.capacity.div_ceil(32)) * 768 >
-                    limits.max_buffer_size.min(u64::from(limits.max_storage_buffer_binding_size))))
-            || plan.raster_storage > limits.max_storage_buffers_per_shader_stage {
+                    limits.max_buffer_size.min(u64::from(limits.max_storage_buffer_binding_size)))) {
             return None;
         }
         let compute = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -394,27 +480,32 @@ impl RenderFrame {
     #[allow(dead_code)] // Standalone hosts may supply the complete buffer.
     pub const MAX_INDEXED16_WORDS: usize = schema::MAX_INDEXED16_WORDS;
 
-    /// Request only storage slots used by optional stages. A device with
-    /// fewer slots can always run the original pass.
+    /// Upper bound for standalone hosts without a known render size.
+    #[allow(dead_code)]
     pub fn storage_slots() -> Result<u32, String> {
         let frame: Frame = serde_json::from_str(include_str!("frame.json")).map_err(|e| e.to_string())?;
         let mut slots = 0;
         let mut current = Some(&frame);
         while let Some(frame) = current {
-            for expansion in &frame.expansions {
-                slots = slots.max(expansion.inputs.len() as u32 + 1);
-            }
-            for pass in &frame.passes {
-                if let Some(plan) = &pass.prepare {
-                    let reads = pass.bindings.iter().filter(|b|
-                        b.resource == Resource::ReadOnlyStorage && plan.inputs.contains(&b.slot)).count();
-                    slots = slots.max(plan.raster_storage).max(reads as u32 + 1 + u32::from(plan.visibility.is_some()));
-                    if plan.visibility.is_some() { slots = slots.max(3); }
-                }
-            }
+            slots = slots.max(frame_storage(frame, u32::MAX)?);
             current = frame.fallback.as_deref();
         }
         Ok(slots)
+    }
+
+    /// Negotiate only for the texture-compatible frame. Optional kernels
+    /// that exceed the adapter's limit fall back to the original pass.
+    pub fn configure_storage(size: [u32; 2], required: &mut wgpu::Limits, available: &wgpu::Limits)
+        -> Result<(), String>
+    {
+        let frame = serde_json::from_str(include_str!("frame.json")).map_err(|e| e.to_string())?;
+        let side = required.max_texture_dimension_2d.min(available.max_texture_dimension_2d);
+        let selected = select_frame(frame, size, side)?;
+        let limit = available.max_storage_buffers_per_shader_stage;
+        let slots = frame_storage(&selected, limit)?;
+        required.max_storage_buffers_per_shader_stage =
+            required.max_storage_buffers_per_shader_stage.max(slots).min(limit);
+        Ok(())
     }
 
     pub fn new(
@@ -423,16 +514,10 @@ impl RenderFrame {
         size: [u32; 2],
         clear_parameters: &[(&str, wgpu::Color)],
     ) -> Result<Self, String> {
-        let mut frame: Frame = serde_json::from_str(include_str!("frame.json")).map_err(|e| e.to_string())?;
-        let limit = device.limits().max_texture_dimension_2d;
-        let fits = |frame: &Frame| frame.textures.iter().all(|texture| dimensions(texture.extent(), size)
-            .into_iter().all(|dimension| dimension > 0 && dimension <= limit));
-        if !fits(&frame) {
-            if let Some(fallback) = frame.fallback.take() { frame = *fallback; }
-        }
-        if size.contains(&0) || size.iter().any(|dimension| *dimension > limit) || !fits(&frame) {
-            return Err("render frame textures exceed device limits".into());
-        }
+        let limits = device.limits();
+        let frame = serde_json::from_str(include_str!("frame.json")).map_err(|e| e.to_string())?;
+        let frame = select_frame(frame, size, limits.max_texture_dimension_2d)?;
+        frame_storage(&frame, limits.max_storage_buffers_per_shader_stage)?;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Ink render frame"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),

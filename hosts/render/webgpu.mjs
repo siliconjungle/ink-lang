@@ -85,19 +85,62 @@ async function buildPipelines(entries, limit, build) {
   return output;
 }
 
-export async function createRenderFrame(device, surfaceFormat, width, height, clearParameters = {}) {
-  const limit = device.limits.maxTextureDimension2D;
-  const extent = t => t.size
+function targetExtent(t, width, height) {
+  return t.size
     ? [t.size.width, t.size.height, 'fixed']
     : [width * t.scale, height * (t.height_scale ?? t.scale), 'relative'];
+}
+
+function selectRenderFrame(width, height, limit) {
   const selected = [frame, frame.fallback].find(candidate => candidate?.textures.every(texture => {
-    const [w, h] = extent(texture);
+    const [w, h] = targetExtent(texture, width, height);
     return w <= limit && h <= limit;
   }));
   if (![width, height].every(size => Number.isInteger(size) && size > 0 && size <= limit) ||
       !selected) {
     throw new Error('Render frame textures exceed device limits');
   }
+  return selected;
+}
+
+// Storage limits apply separately to each shader stage of a pipeline,
+// including the original raster path used when a preparation is skipped.
+function renderStorageSlots(selected, limit) {
+  let peak = 0;
+  for (const pass of selected.passes) {
+    const storage = pass.bindings.filter(b => b.resource === 'ReadOnlyStorage');
+    for (const stage of ['vertex', 'fragment']) {
+      const slots = storage.filter(b => b[stage]).length;
+      if (slots > limit) {
+        throw new Error(`Render pass ${pass.vertex}/${pass.fragment} ${stage} requires ${slots} storage buffers, ` +
+          `maxStorageBuffersPerShaderStage is ${limit}`);
+      }
+      peak = Math.max(peak, slots);
+    }
+    const plan = pass.prepare;
+    if (plan?.output?.Vertex != null || plan?.output?.Fragment != null) {
+      const reads = storage.filter(b => plan.inputs.includes(b.slot)).length;
+      const visible = plan.visibility != null;
+      peak = Math.max(peak, plan.raster_storage, reads + 1 + Number(visible), visible ? 3 : 0);
+    }
+  }
+  for (const expansion of selected.expansions ?? []) peak = Math.max(peak, expansion.inputs.length + 1);
+  return peak;
+}
+
+// The adapter may advertise more than the device exposes by default.
+// Leave the WebGPU texture limit unchanged so sizing and fallback selection
+// agree with createRenderFrame. Optional stages can decline a lower limit.
+export function renderDeviceOptions(limits, width, height) {
+  const selected = selectRenderFrame(width, height, Math.min(limits?.maxTextureDimension2D ?? 8192, 8192));
+  const limit = limits?.maxStorageBuffersPerShaderStage ?? 8;
+  const slots = Math.min(renderStorageSlots(selected, limit), limit);
+  return slots > 8 ? { requiredLimits: { maxStorageBuffersPerShaderStage: slots } } : {};
+}
+
+export async function createRenderFrame(device, surfaceFormat, width, height, clearParameters = {}) {
+  const selected = selectRenderFrame(width, height, device.limits.maxTextureDimension2D);
+  renderStorageSlots(selected, device.limits.maxStorageBuffersPerShaderStage);
   const module = device.createShaderModule({ label: 'Ink render frame', code: shader });
   const formats = new Map([['surface', surfaceFormat]]);
   const extents = new Map([['surface', [width, height, 'relative']]]);
@@ -105,17 +148,19 @@ export async function createRenderFrame(device, surfaceFormat, width, height, cl
   const layouts = new Map();
   const allocations = [];
   const fragmentStages = [];
+  const expansions = [];
   const packed = new Map();
   const over = { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' };
   const rgba = word => [24, 16, 8, 0].map(shift => (word >>> shift & 255) / 255);
   const close = () => {
     for (const stage of fragmentStages) stage.close();
+    for (const stage of expansions) stage.close();
     for (const allocation of allocations) allocation.destroy();
   };
   try {
     for (const descriptor of selected.textures) {
       const { name } = descriptor;
-      const size = extent(descriptor);
+      const size = targetExtent(descriptor, width, height);
       let format;
       switch (descriptor.format) {
         case 'Rgba8Unorm': format = 'rgba8unorm'; break;
@@ -207,14 +252,28 @@ export async function createRenderFrame(device, surfaceFormat, width, height, cl
       return { pipeline, pipelineDescriptor, bindingKey, surfaceSlots, descriptor, depth, pass,
         drawKey, targets, viewport, banked, backdrop, stage: null, end: 0 };
     });
-    // Load attachments may continue in the same raster pass. Its compute
-    // prepasses must see all earlier attachments before that pass starts.
+    // Clearing depth belongs to the first descriptor. Testing and writing it
+    // are pipeline state, so later loads can keep these attachments on tile.
+    // Preparation and attachment clears still run in declaration order.
+    const rasterOrder = passes.map((_, index) => index);
     for (let start = 0; start < passes.length;) {
-      const { depth, targets } = passes[start];
+      const { depth, targets, backdrop } = passes[start];
       let end = start + 1;
-      while (end < passes.length && passes[end].depth === depth && depth !== 'Clear' &&
+      while (end < passes.length && passes[end].depth !== 'Clear' &&
+          (passes[end].depth === 'Disabled') === (depth === 'Disabled') &&
           passes[end].targets.length === targets.length &&
           passes[end].pass.attachments.every((a, i) => a.load && a.target === targets[i])) end++;
+      // A declared backdrop draws in reverse order with strict depth. Equal
+      // depths still favor later writers. Stop before the first blend or
+      // read-only depth test, which may need the backdrop's color/depth.
+      if (backdrop) {
+        let i = start;
+        while (i + 1 < end && passes[i + 1].depth === 'Write' && !passes[i + 1].pass.blend) {
+          rasterOrder[i] = i + 1;
+          i++;
+        }
+        rasterOrder[i] = start;
+      }
       passes[start].end = end;
       start = end;
     }
@@ -222,6 +281,10 @@ export async function createRenderFrame(device, surfaceFormat, width, height, cl
     // available. No late allocations can outlive a failed frame construction.
     // An optional stage can itself compile a raster, compute and scan pair.
     const instanceTables = new Map();
+    for (const plan of selected.expansions ?? []) {
+      const stage = createExpansionStage(device, module, plan, allocations);
+      if (stage) expansions.push(stage);
+    }
     await buildPipelines(passes, 1, async entry => {
       if (entry.pass.prepare?.output?.Vertex != null) {
         entry.stage = await createInstanceStage(device, module, entry.pass, entry.pipelineDescriptor,
@@ -260,29 +323,48 @@ export async function createRenderFrame(device, surfaceFormat, width, height, cl
         }
         const resource = binding => isTexture(binding) ? textures.get(binding.source) :
           { buffer: buffer(binding.source) };
+        const makeGroup = ({ layout, bindings }, get) => device.createBindGroup({
+          layout, entries: bindings.map(binding => ({ binding: binding.slot, resource: get(binding) })),
+        });
         const groups = new Map();
-        for (const [key, { layout, bindings }] of layouts) {
-          groups.set(key, device.createBindGroup({
-            layout, entries: bindings.map(binding => ({ binding: binding.slot,
-              resource: resource(binding) })),
-          }));
-        }
+        for (const [key, layout] of layouts) groups.set(key, makeGroup(layout, resource));
         const dependents = new Map();
-        const runs = passes.map(({ pass, stage, banked }) => {
+        const watch = (buffer, invalidate) => {
+          if (!dependents.has(buffer)) dependents.set(buffer, new Set());
+          dependents.get(buffer).add(invalidate);
+        };
+        const expanded = new Map();
+        if (tracked) for (const stage of expansions) {
+          const view = stage.bind(buffers);
+          if (!view) continue;
+          expanded.set(stage.source, view);
+          for (const dependency of view.dependencies) watch(dependency, view.invalidate);
+        }
+        const runs = passes.map(({ pass, stage, banked, bindingKey }) => {
           const active = stage?.cached && !tracked ? null : stage;
-          if (!banked && !active) return null;
+          const sources = new Map();
+          if (expanded.size) for (const { resource, source } of pass.bindings) {
+            if (resource === 'ReadOnlyStorage' && expanded.has(source)) sources.set(source, expanded.get(source));
+          }
+          if (!banked && !active && !sources.size) return null;
           const key = pass.draw.packed_count;
           const data = key == null ? null : words?.[key];
           if (key != null && (!(data instanceof Uint32Array) || !data.length)) {
             if (!banked) return null;
             throw new Error(`Missing quad count for ${key}`);
           }
-          const prepared = active?.bind(slot => resource(pass.bindings.find(b => b.slot === slot)), words);
-          for (const dependency of prepared?.dependencies ?? []) {
-            if (!dependents.has(dependency)) dependents.set(dependency, new Set());
-            dependents.get(dependency).add(prepared.invalidate);
-          }
-          return { prepared, data, n: 0, active: false };
+          const prepare = get => active?.bind(slot => get(pass.bindings.find(b => b.slot === slot)), words);
+          const prepared = prepare(resource);
+          for (const dependency of prepared?.dependencies ?? []) watch(dependency, prepared.invalidate);
+          const run = { prepared, data, n: 0, active: false };
+          if (sources.size) run.expand = bindExpandedPass(device, sources, run, tables => {
+            const get = binding => {
+              const table = binding.resource === 'ReadOnlyStorage' && tables.get(binding.source);
+              return table ? { buffer: table.buffer } : resource(binding);
+            };
+            return { group: makeGroup(layouts.get(bindingKey), get), prepared: prepare(get) };
+          }, watch);
+          return run;
         });
         const invalidate = name => {
           const users = dependents.get(buffers[name]);
@@ -308,13 +390,15 @@ export async function createRenderFrame(device, surfaceFormat, width, height, cl
           const { descriptor, surfaceSlots, end } = passes[index];
           for (let i = index; i < end; i++) {
             const run = bindings.runs[i];
+            if (run?.expand && run.n) run.expand(encoder, preparedTables, commits);
             if (run?.prepared) run.active = run.prepared.prepare(encoder, run.n, preparedTables, commits);
           }
           for (const slot of surfaceSlots) descriptor.colorAttachments[slot].view = target;
           const raster = encoder.beginRenderPass(descriptor);
           do {
-            const { pipeline, pass, viewport, drawKey, banked, backdrop } = passes[index];
-            const run = bindings.runs[index];
+            const slot = rasterOrder[index];
+            const { pipeline, pass, viewport, drawKey, banked, backdrop } = passes[slot];
+            const run = bindings.runs[slot];
             if (run?.n === 0) { index++; continue; }
             raster.setViewport(...viewport, 0, 1);
             raster.setScissorRect(...viewport);
@@ -324,7 +408,7 @@ export async function createRenderFrame(device, surfaceFormat, width, height, cl
               continue;
             }
             raster.setPipeline(pipeline);
-            raster.setBindGroup(0, bindings.groups[index]);
+            raster.setBindGroup(0, run?.expandedGroup ?? bindings.groups[slot]);
             if (pass.draw.index16 != null) {
               const { indices, packet } = bindings.indexed.get(pass);
               raster.setIndexBuffer(indices, 'uint16');
