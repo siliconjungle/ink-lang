@@ -61,11 +61,18 @@ async function instanceSetup(device, build) {
   return built.value;
 }
 
+// Start and pop the scopes inside the queued job, never across an await.
+// A closed frame can discard deferred work without touching the device.
+function compileOptional(device, schedule, build, cancelled) {
+  const start = () => cancelled?.() ? null : instanceSetup(device, build);
+  return schedule ? schedule(start) : start();
+}
+
 // A checked expansion replaces one runtime-sized shader array. It never
 // replaces the application's uploads, index stream or packed commands.
 // Like the native renderer, each kernel reads the original buffers even
 // if another expansion has a replacement for one of its inputs.
-function createExpansionStage(device, module, plan, allocations) {
+function createExpansionStage(device, module, plan, allocations, schedule) {
   const { capacity, stride, workgroup, inputs, kernel, write, source } = plan;
   const limits = device.limits;
   const bytes = capacity * stride;
@@ -84,9 +91,9 @@ function createExpansionStage(device, module, plan, allocations) {
   let closed = false, setup, owner, latest;
   function invalidate() { owner = latest = null; }
   async function build() {
-    const pipeline = await instanceSetup(device, () => device.createComputePipelineAsync({
+    const pipeline = await compileOptional(device, schedule, () => device.createComputePipelineAsync({
       label: kernel, layout: 'auto', compute: { module, entryPoint: kernel },
-    }));
+    }), () => closed);
     if (!pipeline || closed) return null;
     let buffer;
     const table = await instanceSetup(device, () => {
@@ -176,7 +183,7 @@ function bindExpandedPass(device, sources, run, makeGroups, watch) {
 // buffers. Its length is independent of the number of raster instances.
 // If a checked specialization exists, defer the cost until its predicate
 // actually matches. The ordinary fragment remains valid for all other views.
-function createFragmentStage(device, module, pass, descriptor, allocations, quadBuffer) {
+function createFragmentStage(device, module, pass, descriptor, allocations, quadBuffer, schedule) {
   const plan = pass.prepare;
   const read = plan.output.Fragment;
   if (plan.visibility != null || !instanceStageFits(pass, device.limits, read)) return null;
@@ -193,14 +200,14 @@ function createFragmentStage(device, module, pass, descriptor, allocations, quad
   function invalidate() { owner = latest = null; }
   async function build() {
     // Compile serially to bound the number of native shader translations.
-    const compute = await instanceSetup(device, () => device.createComputePipelineAsync({
+    const compute = await compileOptional(device, schedule, () => device.createComputePipelineAsync({
       label: plan.kernel, layout: 'auto', compute: { module, entryPoint: plan.kernel },
-    }));
+    }), () => closed);
     if (!compute || closed) return null;
     const entryPoint = choice?.entry ?? plan.entry;
-    const raster = await instanceSetup(device, () => device.createRenderPipelineAsync({
+    const raster = await compileOptional(device, schedule, () => device.createRenderPipelineAsync({
       ...descriptor, label: entryPoint, layout: 'auto', fragment: { ...descriptor.fragment, entryPoint },
-    }));
+    }), () => closed);
     if (!raster || closed) return null;
     let buffer;
     const scratch = await instanceSetup(device, () => {
@@ -301,7 +308,7 @@ function instanceTableKey(pass) {
 }
 
 export async function createInstanceStage(device, module, pass, descriptor, allocations, orderedQuads, quadBuffer,
-                                          instanceTables) {
+                                          instanceTables, schedule) {
   if (!instanceStageFits(pass, device.limits)) return null;
   const plan = pass.prepare;
   const banked = plan.entry.startsWith('banked_');
@@ -325,7 +332,22 @@ export async function createInstanceStage(device, module, pass, descriptor, allo
   const kernel = async (shader, entryPoint) => device.createComputePipelineAsync({
     label: entryPoint, layout: 'auto', compute: { module: shader, entryPoint },
   });
-  const pipelines = await instanceSetup(device, () => {
+  let pipelines;
+  if (schedule) {
+    const compile = build => compileOptional(device, schedule, build);
+    const raster = await compile(() => device.createRenderPipelineAsync(prepared));
+    if (!raster) return null;
+    const compute = shared?.compute ?? await compile(() => kernel(module, plan.kernel));
+    if (!compute) return null;
+    const scan = visible && await instanceSetup(device, () =>
+      device.createShaderModule({ label: 'Ink ordered quads', code: orderedQuads }));
+    if (visible && !scan) return null;
+    const integrate = visible && await compile(() => kernel(scan, 'integrate'));
+    if (visible && !integrate) return null;
+    const scatter = visible && await compile(() => kernel(scan, 'scatter'));
+    if (visible && !scatter) return null;
+    pipelines = [raster, compute, integrate, scatter];
+  } else pipelines = await instanceSetup(device, () => {
     const scan = visible && device.createShaderModule({ label: 'Ink ordered quads', code: orderedQuads });
     return Promise.all([
       device.createRenderPipelineAsync(prepared), shared?.compute ?? kernel(module, plan.kernel),

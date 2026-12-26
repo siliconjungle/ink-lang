@@ -289,18 +289,19 @@ test('pipeline, allocation and bind failures keep the original path and destroy 
   assert.deepEqual(f.allocations, f.buffers);
 });
 
-async function renderHost(frame) {
+async function renderHost(frame, shaderLength = 0) {
   const web = await readFile(new URL('../hosts/render/webgpu.mjs', import.meta.url), 'utf8');
-  const head = 'const frame=' + JSON.stringify(frame) + ',shader="",orderedQuads=' + JSON.stringify(scan) +
+  const head = 'const frame=' + JSON.stringify(frame) + ',shader="".padEnd(' + shaderLength + '),orderedQuads=' + JSON.stringify(scan) +
     ',GPUShaderStage={VERTEX:1,FRAGMENT:2},GPUTextureUsage={RENDER_ATTACHMENT:16,TEXTURE_BINDING:4},' +
     'GPUBufferUsage=' + JSON.stringify(usage) + ';\n';
   return import('data:text/javascript;base64,' +
     Buffer.from(head + source + '\n' + web).toString('base64'));
 }
 
-async function renderFixture(frame, limits = {}) {
-  const { createRenderFrame } = await renderHost(frame);
+async function renderFixture(frame, limits = {}, options = {}) {
+  const { createRenderFrame } = await renderHost(frame, options.shaderLength);
   const f = fixture({ maxTextureDimension2D: 1024, ...limits });
+  options.wrap?.(f.device);
   const allocate = f.device.createBuffer;
   f.device.createBuffer = d => Object.assign(allocate(d), {
     getMappedRange() { return new ArrayBuffer(d.size); }, unmap() {},
@@ -614,6 +615,64 @@ test('fragment table starts on first eligible tracked use and is sized by capaci
   assert.deepEqual(encode().bakes, ['bake_soil']);
   f.renderer.close();
   assert.ok(f.buffers.every(b => b.destroys === 1));
+});
+
+test('large shaders share one compiler slot across ordinary and deferred pipelines', async () => {
+  for (const shaderLength of [512 * 1024 - 1, 512 * 1024]) {
+    let active = 0, peak = 0;
+    const calls = [];
+    const f = await renderFixture({ textures: [], passes: [bakePass('soil'), bakePass('stone')] }, {}, {
+      shaderLength,
+      wrap(device) {
+        for (const key of ['createRenderPipelineAsync', 'createComputePipelineAsync']) {
+          const create = device[key];
+          device[key] = async descriptor => {
+            calls.push(descriptor.compute?.entryPoint ?? descriptor.fragment.entryPoint);
+            peak = Math.max(peak, ++active);
+            try { await settle(); return await create.call(device, descriptor); }
+            finally { --active; }
+          };
+        }
+      },
+    });
+    assert.deepEqual(calls, ['soil', 'stone']);
+    assert.equal(peak, shaderLength < 512 * 1024 ? 2 : 1);
+    const { encode } = bakeView(f.renderer);
+    peak = 0;
+    assert.equal(encode().ordinary, 2);
+    for (let i = 0; i < 6; i++) await settle();
+    assert.equal(peak, shaderLength < 512 * 1024 ? 2 : 1);
+    assert.equal(active, 0);
+    assert.deepEqual(encode().bakes, ['bake_soil', 'bake_stone']);
+    assert.equal(calls.length, 6);
+    f.renderer.close();
+  }
+});
+
+test('a failed deferred compilation releases the next job and closing cancels unstarted work', async () => {
+  for (const close of [false, true]) {
+    const f = await renderFixture({ textures: [], passes: [bakePass('soil'), bakePass('stone')] }, {},
+      { shaderLength: 512 * 1024 });
+    const create = f.device.createComputePipelineAsync;
+    const calls = [];
+    f.device.createComputePipelineAsync = async d => {
+      calls.push(d.compute.entryPoint);
+      if (d.compute.entryPoint === 'bake_soil') throw new Error('unavailable');
+      return create.call(f.device, d);
+    };
+    const { encode } = bakeView(f.renderer);
+    assert.equal(encode().ordinary, 2);
+    if (close) f.renderer.close();
+    await settle();
+    if (close) assert.deepEqual(calls, []);
+    else {
+      assert.deepEqual(calls, ['bake_soil', 'bake_stone']);
+      const next = encode();
+      assert.equal(next.ordinary, 1);
+      assert.deepEqual(next.bakes, ['bake_stone']);
+      f.renderer.close();
+    }
+  }
 });
 
 test('overwrites invalidate just their dependent tables, before all draws in a shared pass', async () => {

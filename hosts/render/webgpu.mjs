@@ -62,6 +62,20 @@ function drawQuads(raster, buffer, n, backdrop) {
   if (tail) raster.drawIndexed(tail * 6, 1, 0, 0, banks);
 }
 
+// Some drivers retain a private translation of the complete module for
+// each pipeline in flight. Large modules also have deferred fragment and
+// expansion work that can start together on the first render. One queue
+// per frame keeps both immediate and deferred compilations within budget.
+function pipelineQueue(source) {
+  if (source.length < 512 * 1024) return null;
+  let idle = Promise.resolve();
+  return build => {
+    const job = idle.then(build);
+    idle = job.then(() => {}, () => {});
+    return job;
+  };
+}
+
 // Large frames can have dozens of pipelines sharing one shader module. Each
 // pending compilation may keep its own native IR. Limit those lifetimes while
 // retaining descriptor order, even when compilations finish out of order.
@@ -181,7 +195,8 @@ export async function createRenderFrame(device, surfaceFormat, width, height, cl
     const depthFormat = 'depth24plus';
     const depthViews = new Map();
     const quadBuffer = quadBufferFor(device, selected.passes, allocations);
-    const passes = await buildPipelines(selected.passes, 2, async pass => {
+    const compile = pipelineQueue(shader);
+    const passes = await buildPipelines(selected.passes, compile ? 1 : 2, async pass => {
       const bindingKey = JSON.stringify(pass.bindings);
       if (!layouts.has(bindingKey)) {
         const layout = device.createBindGroupLayout({ entries: pass.bindings.map(layoutEntry) });
@@ -282,15 +297,15 @@ export async function createRenderFrame(device, surfaceFormat, width, height, cl
     // An optional stage can itself compile a raster, compute and scan pair.
     const instanceTables = new Map();
     for (const plan of selected.expansions ?? []) {
-      const stage = createExpansionStage(device, module, plan, allocations);
+      const stage = createExpansionStage(device, module, plan, allocations, compile);
       if (stage) expansions.push(stage);
     }
     await buildPipelines(passes, 1, async entry => {
       if (entry.pass.prepare?.output?.Vertex != null) {
         entry.stage = await createInstanceStage(device, module, entry.pass, entry.pipelineDescriptor,
-          allocations, orderedQuads, quadBuffer, instanceTables);
+          allocations, orderedQuads, quadBuffer, instanceTables, compile);
       } else if (entry.pass.prepare?.output?.Fragment != null) {
-        entry.stage = createFragmentStage(device, module, entry.pass, entry.pipelineDescriptor, allocations, quadBuffer);
+        entry.stage = createFragmentStage(device, module, entry.pass, entry.pipelineDescriptor, allocations, quadBuffer, compile);
         if (entry.stage) fragmentStages.push(entry.stage);
       }
     });
