@@ -197,6 +197,109 @@ fn temporary_build_roots_share_outputs_but_revalidate_edited_graphics() {
 }
 
 #[test]
+fn subviews_keep_order_across_uploads_and_the_previous_last_command() {
+    let tmp = Temp::new("subviews");
+    let src = tmp.0.join("swatch.ink");
+    let source = fs::read_to_string(SOURCE).unwrap().replace(
+        r#"app.upload("settings",[Current.color,input.sequence,0,0])"#,
+        r#"app.upload("settings",[0,0,0,0]),
+        app.subview([app.Region{x:48,y:0,width:48,height:64}]),
+        app.upload("settings",[1]),
+        app.subview([app.Region{x:12,y:16,width:72,height:16}]),
+        app.upload("settings",[2]),
+        app.volume(9,0.5)"#,
+    );
+    fs::write(&src, source).unwrap();
+    fs::copy("examples/graphics/settings.bin", tmp.0.join("settings.bin")).unwrap();
+    let out = tmp.0.join("bundle");
+    let mut args = web(src.to_str().unwrap());
+    if std::env::var_os("INK_TEST_SUBVIEW_GPU").is_some() {
+        args[7] = "all";
+    }
+    success(&args, &out);
+    let check = Command::new("node")
+        .current_dir(&out)
+        .args([
+            "--input-type=module",
+            "-e",
+            r#"
+            import assert from 'node:assert/strict';
+            import {replay} from './web/model-host.mjs';
+            import {readFileSync} from 'node:fs';
+            const {frames}=await replay([{sequence:0,dt:0,events:[]}],
+                {read:url=>new Uint8Array(readFileSync(url))});
+            const upload=words=>({type:'Upload',value:{name:'settings',words}});
+            assert.deepEqual(frames[0].commands,[
+                upload([0,0,0,0]),
+                {type:'Subview',value:[{x:48,y:0,width:48,height:64}]},
+                upload([1]),
+                {type:'Subview',value:[{x:12,y:16,width:72,height:16}]},
+                upload([2]),{type:'Volume',value:{id:9,gain:0.5}},
+            ]);
+            assert.equal(frames[0].present,true);
+        "#,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    if std::env::var_os("INK_TEST_SUBVIEW_GPU").is_some() {
+        check_native_subviews(&out);
+    }
+}
+
+fn check_native_subviews(out: &Path) {
+    let input = out.join("subview-input.json");
+    fs::write(
+        &input,
+        r#"[{"sequence":0,"dt":0.0,"events":[]},{"sequence":1,"dt":0.016,"events":[]}]"#,
+    )
+    .unwrap();
+    let bin = out
+        .join("bin")
+        .join(format!("ink-application{}", std::env::consts::EXE_SUFFIX));
+    let mut baseline = None;
+    for mode in ["--replay", "--replay-recovery"] {
+        let dir = out.join(&mode[2..]);
+        let result = Command::new(&bin)
+            .arg(mode)
+            .arg(&input)
+            .arg(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{mode} {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let data = json(dir.join("replay.json"));
+        assert_eq!(data["summary"]["recovered"], mode == "--replay-recovery");
+        let snapshot = fs::read(dir.join("model.snapshot")).unwrap();
+        assert_eq!(baseline.get_or_insert_with(|| snapshot.clone()), &snapshot);
+        let frames = data["pixels"].as_array().unwrap();
+        assert_eq!(frames.len(), 2);
+        for frame in frames {
+            let pixels = fs::read(dir.join(frame["path"].as_str().unwrap())).unwrap();
+            assert_eq!(pixels.len(), 96 * 64 * 4);
+            for (i, pixel) in pixels.chunks_exact(4).enumerate() {
+                let (x, y) = (i % 96, i / 96);
+                let rgba = if (12..84).contains(&x) && (16..32).contains(&y) {
+                    [0, 255, 0, 255]
+                } else if x >= 48 {
+                    [255, 0, 0, 255]
+                } else {
+                    [0, 0, 255, 255]
+                };
+                assert_eq!(pixel, rgba, "{mode} at ({x}, {y})");
+            }
+        }
+    }
+}
+
+#[test]
 fn commands_events_and_replay_match_the_independent_model() {
     let tmp = Temp::new("web");
     for (source, name) in [(SOURCE, "swatch"), (FIELD, "field"), (ESTUARY, "estuary")] {

@@ -41,13 +41,20 @@ record Store { token:u32, key:String, bytes:List<u32>, }
 record Load { token:u32, key:String, }
 record Stream { token:u32, asset:String, offset:u32, length:u32, }
 record Volume { id:u32, gain:f32, }
+// Regions use physical render pixels from the top left of the output.
+record Region { x:u32, y:u32, width:u32, height:u32, }
 enum Command {
     Upload(Upload), Title(String), PointerLock(Bool), CursorVisible(Bool), Quit,
     Play(Play), Stop(u32), Store(Store), Load(Load),
-    Stream(Stream), Prefetch(String), Release(String), Volume(Volume),
+    Stream(Stream), Prefetch(String), Release(String), Volume(Volume), Subview(List<Region>),
 }
 record Output { commands:List<Command>, present:Bool, }
 
+// Start another rendering of the frame graph. The following uploads
+// affect this rendering and persist until overwritten, as usual. Only
+// the specified rectangles replace pixels from the previous rendering.
+// The base rendering and all subviews are presented together.
+fn subview(regions:List<Region>)->Command { return Command.Subview(regions); }
 fn upload(name:String,words:List<u32>)->Command {
     return Command.Upload(Upload{name:name,words:words});
 }

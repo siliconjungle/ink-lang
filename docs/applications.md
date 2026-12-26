@@ -204,6 +204,40 @@ before consuming another input. Unpresented ticks are paced; queued events and
 the elapsed clock remain intact. This is resource lifecycle handling, not an
 automatic placement or profitability decision.
 
+## Presenting several views in one frame
+
+Use `app.subview` to draw the same graph with different buffer contents for
+specific parts of the render target. For example, a second player can look
+into another room while the first stays outside.
+
+```ink
+return app.output([
+    app.upload("settings",[0,0,0,0]),
+    app.subview([app.Region{x:48,y:0,width:48,height:64}]),
+    app.upload("settings",[1]),
+],true);
+```
+
+In the 96 × 64 Swatch example this produces a blue left half and a red right
+half. The host draws the first view across the whole surface. Each subview
+starts a new group of uploads, runs the graph once and replaces its listed
+rectangles in order. The last group wins in overlaps. Coordinates use the
+top-left origin of `render_size` in pixels. Each rectangle must be nonempty
+and fit entirely inside that surface.
+
+A frame supports seven additional groups, each with 1–16 rectangles. The
+combined upload limit following the first subview is 16,777,216 u32 words.
+Each prefix write preserves the remainder of the buffer. The next frame
+starts with the final group's data, so restore the first view's inputs when
+needed. A frame with `present=false` still commits the uploads. A presented
+frame acquires the display once. The graph runs once per group, so share one
+group across rectangles with identical scene inputs.
+
+Run `cargo test --test applications subviews_keep_order` for the web command
+and replay check. Set `INK_TEST_SUBVIEW_GPU=1` on a native graphics host to
+build the combined application and verify the native pixels before and after
+deliberate device loss.
+
 ## Resource contracts
 
 - Browser entry points are `createModel`, `replay` and `createApplication` in
