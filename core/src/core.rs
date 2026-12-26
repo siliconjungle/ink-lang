@@ -913,7 +913,10 @@ pub(crate) fn validate_value_groups<'a>(
     Ok(())
 }
 
-pub const MAX_DECLARATIONS: usize = 32_768;
+// The linker combines many independently checked modules into a single
+// program. Count their declarations separately from the shared body budget,
+// serialized byte limit and per-expression depth checks below.
+pub const MAX_DECLARATIONS: usize = 131_072;
 // The total includes linked application and engine modules. Each value still
 // shares the existing nesting bound enforced by Bounds::step.
 const MAX_EXECUTABLE_STRUCTURE: usize = 8_192_000;
