@@ -2032,24 +2032,23 @@ impl Parser {
                 .collect()
         };
         let mut step = self.pure_body(&scoped, Some(Expr::Record(record.clone(), fields())))?;
-        let mut stop = Expr::Binary(
+        // repeat_until lends the state to its stop predicate. A let that
+        // extracts even an unused Buffer would move it out of that loan.
+        // Project reads directly, so the existing ownership checker can
+        // still reject a consuming method in the condition. Only step owns
+        // a state and may unpack it into mutable locals.
+        let read = |n: &String| Expr::Field(Box::new(Expr::Var(acc.clone())), n.clone());
+        let stop = Expr::Binary(
             "==".into(),
-            Box::new(condition),
+            Box::new(map_free(&condition, &variables, &|n, _| read(n))),
             Box::new(Expr::Bool(false)),
         );
         for (n, t) in variables.iter().rev() {
-            let value = Expr::Field(Box::new(Expr::Var(acc.clone())), n.clone());
             step = Expr::Let(
                 n.clone(),
                 Some(Box::new(t.clone())),
-                Box::new(value.clone()),
+                Box::new(read(n)),
                 Box::new(step),
-            );
-            stop = Expr::Let(
-                n.clone(),
-                Some(Box::new(t.clone())),
-                Box::new(value),
-                Box::new(stop),
             );
         }
         let iteration = Expr::Call(
@@ -2120,32 +2119,42 @@ fn expression_weight(e: &Expr) -> usize {
 }
 
 pub(crate) fn rename_expression(e: &Expr, names: &std::collections::BTreeMap<String, String>) -> Expr {
-    let rename = |x: &Expr| Box::new(rename_expression(x, names));
+    map_free(e, names, &|_, n| Expr::Var(n.clone()))
+}
+
+// Replacement values must reference fresh names. Respect shadowing in both
+// lambda and let bodies, but keep the outer scope in the initializer.
+fn map_free<T: Clone>(
+    e: &Expr,
+    names: &std::collections::BTreeMap<String, T>,
+    value: &impl Fn(&String, &T) -> Expr,
+) -> Expr {
+    let rename = |x: &Expr| Box::new(map_free(x, names, value));
     match e {
-        Expr::Var(n) => Expr::Var(names.get(n).unwrap_or(n).clone()),
+        Expr::Var(n) => names.get(n).map(|t| value(n, t)).unwrap_or_else(|| e.clone()),
         Expr::Neg(a) => Expr::Neg(rename(a)),
         Expr::Binary(op, a, b) => Expr::Binary(op.clone(), rename(a), rename(b)),
         Expr::Call(n, a) => Expr::Call(
             n.clone(),
-            a.iter().map(|e| rename_expression(e, names)).collect(),
+            a.iter().map(|e| map_free(e, names, value)).collect(),
         ),
         Expr::Method(x, n, a) => Expr::Method(
             rename(x),
             n.clone(),
-            a.iter().map(|e| rename_expression(e, names)).collect(),
+            a.iter().map(|e| map_free(e, names, value)).collect(),
         ),
         Expr::Field(x, n) => Expr::Field(rename(x), n.clone()),
         Expr::Record(n, fs) => Expr::Record(
             n.clone(),
             fs.iter()
-                .map(|(n, e)| (n.clone(), rename_expression(e, names)))
+                .map(|(n, e)| (n.clone(), map_free(e, names, value)))
                 .collect(),
         ),
         Expr::Try(x) => Expr::Try(rename(x)),
         Expr::Lambda(n, b) => {
             let mut local = names.clone();
             local.remove(n);
-            Expr::Lambda(n.clone(), Box::new(rename_expression(b, &local)))
+            Expr::Lambda(n.clone(), Box::new(map_free(b, &local, value)))
         }
         Expr::Let(n, t, a, b) => {
             let mut local = names.clone();
@@ -2154,7 +2163,7 @@ pub(crate) fn rename_expression(e: &Expr, names: &std::collections::BTreeMap<Str
                 n.clone(),
                 t.clone(),
                 rename(a),
-                Box::new(rename_expression(b, &local)),
+                Box::new(map_free(b, &local, value)),
             )
         }
         _ => e.clone(),

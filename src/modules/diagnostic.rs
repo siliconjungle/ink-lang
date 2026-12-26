@@ -96,7 +96,9 @@ pub(super) fn locate<'a>(
 ) -> Option<Location<'a>> {
     // Function-body admission runs after type checking. Its resource
     // limits identify a declaration, but have no individual term span.
-    if let Some((reason, name)) = error.rsplit_once(" in function ") {
+    // Admission can report several over-deep functions. Anchor the diagnostic
+    // to its first declaration, retaining all the other names in the message.
+    if let Some((reason, name)) = error.lines().next().and_then(|s| s.rsplit_once(" in function ")) {
         if reason.starts_with("executable core ") {
             if let Some(site) = location(loader, name, None) {
                 return Some(site);

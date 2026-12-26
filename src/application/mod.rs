@@ -706,9 +706,7 @@ pub fn command(args: &[String]) -> LangResult<()> {
             } else {
                 runtime::emit_rust_project(model, &project)?;
             }
-            if req.transfer == "words" {
-                runtime::application::word_uploads(&project, req.step)?;
-            }
+            runtime::application::web_step(&project, req.step, req.transfer == "words")?;
             runtime::application::emit_wasm(&project, &web, &req.cargo)?;
             if let Some(maps) = &maps {
                 maps.rust(&project)?;

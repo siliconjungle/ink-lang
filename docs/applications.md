@@ -248,7 +248,10 @@ deliberate device loss.
   The browser resumes audio on a user gesture. Native audio uses a bounded
   mixer. A missing or denied device is an operational fault.
 - `Store` and `Load` use bounded application-local keys and values up to
-  256 KiB. Two checksummed generations in IndexedDB or the local application
+  2 MiB per record. The host delivers a large load in its own frame. The Wasm
+  application step accepts up to 9 MiB of JSON to allow for decimal byte values
+  and event metadata. The general action ABI retains its 4 MiB request limit.
+  Two checksummed generations in IndexedDB or the local application
   directory allow recovery. A recovery warning accompanies the previous
   generation. Use the separate [portable records](portable-data.md) API for
   versioned extension data and migrations.

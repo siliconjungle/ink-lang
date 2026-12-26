@@ -299,6 +299,41 @@ fn check_native_subviews(out: &Path) {
     }
 }
 
+fn check_storage_packet(out: &Path) {
+    let output = Command::new("node")
+        .current_dir(out)
+        .args([
+            "--input-type=module",
+            "-e",
+            r#"
+            import assert from 'node:assert/strict';
+            import {createModel} from './web/model-host.mjs';
+            import {readFileSync} from 'node:fs';
+            const app=await createModel({read:url=>new Uint8Array(readFileSync(url))});
+            try {
+                const full=Array(2*1024*1024).fill(255);
+                const event={type:'Completion',value:{token:23,result:{Ok:full}}};
+                const original=app.version;
+                const frame=await app.step({sequence:0,dt:0,events:[event]});
+                assert.notEqual(frame.version,original);
+                assert.equal(frame.present,true);
+                // No state mutation if an invalid aggregate packet bypasses the input queue.
+                await assert.rejects(app.step({sequence:1,dt:0,events:[event,event]}));
+                assert.equal(app.version,frame.version);
+                const next=await app.step({sequence:1,dt:0,events:[]});
+                assert.notEqual(next.version,frame.version);
+            } finally {app.close();}
+            "#,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 fn commands_events_and_replay_match_the_independent_model() {
     let tmp = Temp::new("web");
@@ -316,6 +351,9 @@ fn commands_events_and_replay_match_the_independent_model() {
             assert!(!model.contains(symbol), "unexpected application export {symbol}");
         }
         assert_eq!(receipt["web_transfer"], "json");
+        if source == FIELD {
+            check_storage_packet(&out);
+        }
         assert_eq!(receipt["timed"], source != FIELD);
         assert!(receipt.get("rust_borrows").is_none());
         assert!(out.join("web/queue.mjs").is_file());
@@ -788,6 +826,7 @@ fn app_maps_are_explicit_and_kept_outside_web_distributions() {
             ]);
             let output = tmp.0.join(transfer);
             success(&args, &output);
+            check_storage_packet(&output);
             assert!(!output.join("web/model.wasm.map").exists());
             assert!(output.join("debug/wasm/src/lib.rs.map").exists());
             let m = json(output.join("debug/web/model.wasm.map"));
@@ -809,6 +848,7 @@ fn webgpu_queue_waits_for_real_completion() {
             "runtime/tests/application-gamepad.mjs",
             "runtime/tests/application-pointer.mjs",
             "runtime/tests/application-formats.mjs",
+            "runtime/tests/application-storage.mjs",
         ])
         .output()
         .unwrap();
