@@ -958,12 +958,18 @@ ink train SOURCE --objective NAME --data DATA.json [--method coordinate|relaxed]
     }
     let mut source_types = verified_language::modules::SourceTypeNames::default();
     let mut decoded_input_identity = None;
+    // A source-only check can finish admission while the linker still
+    // knows the paths and declaration locations. Options that attach or
+    // transform evidence must continue to check the resulting program.
+    let plain_check = cmd == "check" && args.len() == 2;
     let mut p = if cmd == "check-core" || args.iter().any(|arg| arg == "--core") {
         let checked = core::CheckedModule::from_bytes(&read_bounded(path, core::MAX_BYTES)?)?;
         if input_receipt { decoded_input_identity = Some(checked.identity()?); }
         checked.into_program()
     } else {
-        let loaded = if cmd == "emit-termination-obligations" || arg_value(&args, "--termination-proofs")?.is_some() {
+        let loaded = if plain_check {
+            verified_language::modules::load_checked(Path::new(path))?.0
+        } else if cmd == "emit-termination-obligations" || arg_value(&args, "--termination-proofs")?.is_some() {
             verified_language::modules::load_for_termination(path)?
         } else {
             verified_language::modules::load(path)?
@@ -1988,7 +1994,9 @@ ink train SOURCE --objective NAME --data DATA.json [--method coordinate|relaxed]
             println!("{receipt}");
         }
         "check" => {
-            core::CheckedModule::from_source(p.clone())?;
+            if !plain_check {
+                core::CheckedModule::from_source(p.clone())?;
+            }
             println!(
                 "checked {} functions; {} states, {} derived values, {} changes/queries",
                 p.functions.len(),

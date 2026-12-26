@@ -94,6 +94,15 @@ pub(super) fn locate<'a>(
     program: &Program,
     error: &str,
 ) -> Option<Location<'a>> {
+    // Function-body admission runs after type checking. Its resource
+    // limits identify a declaration, but have no individual term span.
+    if let Some((reason, name)) = error.rsplit_once(" in function ") {
+        if reason.starts_with("executable core ") {
+            if let Some(site) = location(loader, name, None) {
+                return Some(site);
+            }
+        }
+    }
     // A reserved function fails before expression checking. Point at the
     // declared name, not a call to the same built-in in a different body.
     if let Some((name, _)) = error

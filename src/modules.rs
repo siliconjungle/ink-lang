@@ -1290,11 +1290,11 @@ fn function_error_origin<'a>(
     }
     None
 }
-/// The application host needs a checked module as well as the loader's
-/// source records. Admit it inside the diagnostic context once. Admission
+/// Return a checked module together with its source records. Admit it
+/// inside the loader's diagnostic context once. Admission
 /// runs the full checker, including frozen state and core wire validation.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn load_checked(path: &Path) -> LangResult<(Loaded, crate::core::CheckedModule)> {
+pub fn load_checked(path: &Path) -> LangResult<(Loaded, crate::core::CheckedModule)> {
     use crate::core::CheckedModule;
     if path.extension().is_none_or(|ext| ext != "ink") {
         let source = load(path)?;

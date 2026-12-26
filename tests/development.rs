@@ -240,6 +240,33 @@ fn replay_divergence_fails_atomically_and_allows_explicit_reset() {
 }
 
 #[test]
+fn check_reports_imported_executable_limits_at_the_declaration() {
+    let root = dir("body-limit");
+    let helper = root.join("helper.ink");
+    let file = root.join("root.ink");
+    fs::write(
+        &file,
+        r#"module Root; import "helper.ink" as h; fn run()->u32{return h.total();}"#,
+    ).unwrap();
+    let sum = ["1"; 36].join("+");
+    fs::write(&helper, format!("module Helper;\n// test\nfn total()->u32{{return {sum};}}")).unwrap();
+    let (ok, result) = cli(&["check", file.to_str().unwrap(), "--json"]);
+    assert!(!ok);
+    let d = &result["diagnostics"][0];
+    assert_eq!(d["path"], json!(helper));
+    assert_eq!(d["line"], 3);
+    assert_eq!(d["column"], 1);
+    let message = d["message"].as_str().unwrap();
+    assert!(message.contains("nesting limit exceeded in function Helper.total"), "{d}");
+    let plain = Command::new(env!("CARGO_BIN_EXE_ink")).arg("check").arg(&file).output().unwrap();
+    assert!(!plain.status.success());
+    let err = String::from_utf8_lossy(&plain.stderr);
+    assert!(err.contains("helper.ink:3:1") && err.contains("Helper.total"), "{err}");
+    assert!(!err.contains("ink_m"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn check_json_uses_original_module_and_position() {
     let root = dir("diagnostics");
     fs::write(

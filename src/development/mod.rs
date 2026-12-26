@@ -94,8 +94,7 @@ pub fn diagnostic(error: &str, root: Option<&Path>) -> Value {
         "message":message,"details":error})
 }
 pub fn check(path: &Path) -> LangResult<Value> {
-    let loaded = modules::load(path)?;
-    let module = crate::core::CheckedModule::from_source(loaded.program)?;
+    let (loaded, module) = modules::load_checked(path)?;
     Ok(
         json!({"format":1,"ok":true,"diagnostics":[],"identity":module.identity()?,
         "sources":loaded.files.iter().map(|f|json!({"module":f.module,"path":f.path,"sha256":f.sha256})).collect::<Vec<_>>()}),
