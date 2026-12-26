@@ -148,7 +148,8 @@ pub const WORD_CONVERSION_SEMANTICS: &str = "ink-executable-core-v11";
 pub const BULK_BUFFER_SEMANTICS: &str = "ink-executable-core-v9";
 pub const PARALLEL_SEMANTICS: &str = "ink-executable-core-v5";
 pub const SEQUENCE_SEMANTICS: &str = "ink-executable-core-v4";
-pub const MAX_BYTES: usize = 64_000_000;
+/// Limit for the canonical executable, independent of source and snapshot sizes.
+pub const MAX_BYTES: usize = 256_000_000;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -156,6 +157,39 @@ struct WireModule {
     schema: u32,
     semantics: String,
     program: Program,
+}
+
+// Check the size of the actual canonical encoding. Large applications need its
+// identity at admission even when the caller never requests the encoded bytes.
+fn canonical_identity(wire: &WireModule, limit: usize) -> LangResult<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::{self, BufWriter, Write};
+
+    struct Sink {
+        remaining: usize,
+        hash: Sha256,
+    }
+    impl Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.remaining = self.remaining.checked_sub(bytes.len()).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "core module exceeds byte limit")
+            })?;
+            self.hash.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut sink = Sink { remaining: limit, hash: Sha256::new() };
+    {
+        // Coalesce serde_json's short writes before feeding the digest.
+        let mut out = BufWriter::new(&mut sink);
+        serde_json::to_writer(&mut out, wire).map_err(|e| e.to_string())?;
+        out.flush().map_err(|e| e.to_string())?;
+    }
+    Ok(format!("{:x}", sink.hash.finalize()))
 }
 
 /// Constructed only after bounded structural, type, effect and dependency checks.
@@ -568,12 +602,8 @@ impl CheckedModule {
             .into(),
             program,
         };
-        // Admission already has to encode the module to enforce MAX_BYTES.
-        // Keep only the digest on this immutable value. Each edit and decode
-        // goes through admission again, including all the checks below.
-        use sha2::{Digest, Sha256};
-        let digest = Sha256::digest(Self::encode(&wire)?);
-        let module = Self(Arc::new(wire), format!("{digest:x}"));
+        let identity = canonical_identity(&wire, MAX_BYTES)?;
+        let module = Self(Arc::new(wire), identity);
         crate::contracts::check(&module)?;
         crate::protocol::check_source(&module)?;
         Ok((module, reused))
@@ -1070,6 +1100,28 @@ mod control_domain_tests {
         let restored =
             crate::action_ir::CheckedActions::from_bytes(ir.module(), &ir.bytes().unwrap()).unwrap();
         assert_eq!(restored.source_identity(), ir.source_identity());
+    }
+
+    #[test]
+    fn canonical_stream_enforces_inclusive_size_across_buffers() {
+        use sha2::{Digest, Sha256};
+        let mut code = String::from("module Demo;");
+        for i in 0..500 {
+            code.push_str(&format!("fn value{i}()->u32{{return {i};}}"));
+        }
+        let checked = CheckedModule::from_source(crate::syntax::parse(&code).unwrap()).unwrap();
+        let bytes = checked.bytes().unwrap();
+        assert!(bytes.len() > 32 * 1024);
+        let expected = format!("{:x}", Sha256::digest(&bytes));
+        assert_eq!(canonical_identity(&checked.0, bytes.len()).unwrap(), expected);
+        assert_eq!(checked.identity().unwrap(), expected);
+        // Reject both a mid-stream overrun and an overrun on the final flush.
+        for cap in [0, 17, bytes.len() - 1] {
+            assert_eq!(
+                canonical_identity(&checked.0, cap).unwrap_err(),
+                "core module exceeds byte limit"
+            );
+        }
     }
 
     #[test]
