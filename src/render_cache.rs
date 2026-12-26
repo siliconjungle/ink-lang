@@ -171,6 +171,9 @@ pub(super) fn plan(frame: &Frame, shader: &Program) -> Option<Retention> {
         if let Some(name) = &pass.draw.packed_count {
             dirty(name);
         }
+        if let Some(name) = &pass.draw.index16 {
+            dirty(name);
+        }
         let used = pass_reads(&entries, pass);
         for b in &pass.bindings {
             match b.resource {

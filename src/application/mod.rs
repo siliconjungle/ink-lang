@@ -401,6 +401,17 @@ fn validate_buffers(frame: &Frame, graphics: &graphics::Program, files: &Files) 
             if pass.attachments.iter().any(|a| a.clear_parameter.is_some()) {
                 return Err("application passes require literal clear values".into());
             }
+            if let Some(indices) = &pass.draw.index16 {
+                let packet = pass.draw.packed_count.as_ref().ok_or("missing indexed draw packet")?;
+                for name in [indices, packet] {
+                    if !files.manifest.iter().any(|a| {
+                        a["name"] == name.as_str() && a["kind"] == "buffer"
+                            && a["size"].as_u64().is_some_and(|bytes| bytes >= 4 && bytes % 4 == 0)
+                    }) {
+                        return Err(format!("missing or invalid indexed buffer asset {name}"));
+                    }
+                }
+            }
             for binding in &pass.bindings {
                 if binding.resource.is_texture() {
                     continue;

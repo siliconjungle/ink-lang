@@ -84,7 +84,7 @@ fn normalize(value: &mut Value) {
                             *value = Value::String(variant.to_owned());
                         }
                     }
-                    "clear_parameter" | "packed_count" | "viewport" | "size" if value.as_object().is_some_and(|object| object.len() == 1) => {
+                    "clear_parameter" | "packed_count" | "index16" | "viewport" | "size" if value.as_object().is_some_and(|object| object.len() == 1) => {
                         if let Some(some) = value.get_mut("Some") {
                             *value = some.take();
                         } else if value.get("None").is_some_and(Value::is_null) {
@@ -296,7 +296,24 @@ fn check_frame(frame: &mut Frame, module: &naga::Module, info: &naga::valid::Mod
                 return Err(format!("inconsistent render buffer {source}"));
             }
         }
-        if pass.draw.vertices == 0
+        if let Some(indices) = &pass.draw.index16 {
+            let source = pass.draw.packed_count.as_ref().ok_or("missing indexed draw packet")?;
+            if pass.draw.vertices != 0 || pass.draw.instances != 0
+                || !matches!(pass.topology, schema::Topology::Triangles)
+            {
+                return Err(format!("indexed draws require triangle lists in {}", pass.fragment));
+            }
+            // The index stream and command packet are used by the renderer
+            // itself. Neither has to be declared as a shader binding.
+            for name in [indices, source] {
+                if !identifier(name) || extents.contains_key(name.as_str())
+                    || buffer_kinds.insert(name.as_str(), Resource::ReadOnlyStorage)
+                        .is_some_and(|kind| kind != Resource::ReadOnlyStorage)
+                {
+                    return Err(format!("invalid indexed draw buffer {name}"));
+                }
+            }
+        } else if pass.draw.vertices == 0
             || match &pass.draw.packed_count {
                 Some(source) => pass.draw.instances != 0 || buffer_kinds.get(source.as_str()) != Some(&Resource::ReadOnlyStorage),
                 None => pass.draw.instances == 0,

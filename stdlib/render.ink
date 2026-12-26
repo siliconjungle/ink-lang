@@ -9,7 +9,7 @@ enum Resource { Uniform, ReadOnlyStorage, FloatTexture, }
 record Texture { name: String, scale: u32, format: TextureFormat, }
 record Binding { slot: u32, source: String, resource: Resource, vertex: Bool, fragment: Bool, }
 record Attachment { target: String, rgba: u32, clear_parameter: Option<String>, load: Bool, }
-record Draw { vertices: u32, instances: u32, packed_count: Option<String>, }
+record Draw { vertices: u32, instances: u32, packed_count: Option<String>, index16: Option<String>, }
 record Pass {
     vertex: String, fragment: String, topology: Topology, blend: Bool,
     attachments: List<Attachment>, bindings: List<Binding>, draw: Draw,
@@ -45,9 +45,16 @@ fn load(target: String) -> Attachment {
 }
 
 fn direct(vertices: u32, instances: u32) -> Draw {
-    return Draw { vertices: vertices, instances: instances, packed_count: None };
+    return Draw { vertices: vertices, instances: instances, packed_count: None, index16: None };
 }
 
 fn packed(vertices: u32, source: String) -> Draw {
-    return Draw { vertices: vertices, instances: 0, packed_count: Some(source) };
+    return Draw { vertices: vertices, instances: 0, packed_count: Some(source), index16: None };
+}
+
+// Draw an ordered list of triangle meshes. The packet starts with its row
+// count, then five words per row (index count, instances, first index,
+// base vertex, zero). Pack two u16 indices per word, low half first.
+fn indexed16(source: String, indices: String) -> Draw {
+    return Draw { vertices: 0, instances: 0, packed_count: Some(source), index16: Some(indices) };
 }

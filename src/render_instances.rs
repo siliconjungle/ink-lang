@@ -509,6 +509,8 @@ pub(crate) fn prepare_instances(frame: &mut Frame, shader: &Program) -> LangResu
         return Err("frame expansion storage budget exceeded".into());
     }
     for pass in &mut frame.passes {
+        // Direct index ranges already specify exactly which vertices run.
+        if pass.draw.index16.is_some() { continue; }
         pass.quad_vertex = quad(shader, &pass.vertex, true)?;
         if pass.quad_vertex.is_some()
             && (pass.draw.vertices != 4

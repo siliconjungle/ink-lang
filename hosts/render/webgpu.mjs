@@ -1,4 +1,24 @@
 // Ink render host for WebGPU. The compiler embeds the checked frame and WGSL.
+// The packet is an application-owned u32 buffer. The first index is in
+// u16 elements and the fifth field is reserved for a zero firstInstance.
+export function validateIndexed16(words, indexWords) {
+  const count = words?.[0];
+  if (!(words instanceof Uint32Array) || !words.length || count > 4096 ||
+      words.length < 1 + count * 5 || !Number.isSafeInteger(indexWords) || indexWords < 0) {
+    throw new RangeError('Invalid indexed draw packet length');
+  }
+  let remaining = 67108864;
+  for (let i = 1; i <= count * 5; i += 5) {
+    const size = words[i], instances = words[i + 1], end = words[i + 2] + size;
+    if (!size || size % 3 || !instances || words[i + 3] > 2147418112 || words[i + 4] ||
+        end > 2 * indexWords || end > 0xffffffff) {
+      throw new RangeError('Invalid indexed triangle draw');
+    }
+    remaining -= size * instances;
+    if (remaining < 0) throw new RangeError('Application draw exceeds vertex budget');
+  }
+}
+
 export async function createRenderFrame(device, surfaceFormat, width, height, clearParameters = {}) {
   const limit = device.limits.maxTextureDimension2D;
   const extent = t => t.size
@@ -86,7 +106,7 @@ export async function createRenderFrame(device, surfaceFormat, width, height, cl
         };
       }
       const { packed_count: source, vertices } = pass.draw;
-      const drawKey = source === null ? null : `${source}:${vertices}`;
+      const drawKey = source === null || pass.draw.index16 != null ? null : `${source}:${vertices}`;
       if (drawKey !== null && !packed.has(drawKey)) {
         const args = device.createBuffer({ label: source, size: 16,
           usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.INDIRECT });
@@ -115,7 +135,7 @@ export async function createRenderFrame(device, surfaceFormat, width, height, cl
       return { pipeline, bindingKey, surfaceSlots, descriptor, depth, pass, drawKey, targets, viewport };
     }));
     return {
-      bind(buffers) {
+      bind(buffers, words) {
         const buffer = name => {
           if (!Object.hasOwn(buffers, name)) throw new Error(`Missing render buffer ${name}`);
           return buffers[name];
@@ -127,6 +147,17 @@ export async function createRenderFrame(device, surfaceFormat, width, height, cl
           }
           return { input, args };
         });
+        // Indexed draws use the same current CPU command words for every
+        // subview. The much larger index stream stays resident on the GPU.
+        const indexed = new Map();
+        for (const { pass } of passes) {
+          if (pass.draw.index16 == null) continue;
+          const indices = buffer(pass.draw.index16);
+          const packet = words?.[pass.draw.packed_count];
+          if (!(indices.usage & GPUBufferUsage.INDEX) || indices.size % 4 ||
+              !(packet instanceof Uint32Array)) throw new Error('Missing indexed render inputs');
+          indexed.set(pass, { indices, packet });
+        }
         const groups = new Map();
         for (const [key, { layout, bindings }] of layouts) {
           groups.set(key, device.createBindGroup({
@@ -135,9 +166,10 @@ export async function createRenderFrame(device, surfaceFormat, width, height, cl
                 { buffer: buffer(binding.source) } })),
           }));
         }
-        return { copies, groups: passes.map(pass => groups.get(pass.bindingKey)) };
+        return { copies, indexed, groups: passes.map(pass => groups.get(pass.bindingKey)) };
       },
       draw(encoder, target, bindings) {
+        for (const { indices, packet } of bindings.indexed.values()) validateIndexed16(packet, indices.size / 4);
         for (const { input, args } of bindings.copies) encoder.copyBufferToBuffer(input, 0, args, 4, 4);
         for (let index = 0; index < passes.length;) {
           const { descriptor, surfaceSlots, targets, depth } = passes[index];
@@ -149,7 +181,13 @@ export async function createRenderFrame(device, surfaceFormat, width, height, cl
             raster.setScissorRect(...viewport);
             raster.setPipeline(pipeline);
             raster.setBindGroup(0, bindings.groups[index]);
-            if (drawKey === null) raster.draw(pass.draw.vertices, pass.draw.instances);
+            if (pass.draw.index16 != null) {
+              const { indices, packet } = bindings.indexed.get(pass);
+              raster.setIndexBuffer(indices, 'uint16');
+              for (let i = 1; i <= packet[0] * 5; i += 5) {
+                raster.drawIndexed(packet[i], packet[i + 1], packet[i + 2], packet[i + 3], 0);
+              }
+            } else if (drawKey === null) raster.draw(pass.draw.vertices, pass.draw.instances);
             else raster.drawIndirect(packed.get(drawKey).args, 0);
             index++;
           } while (index < passes.length && passes[index].depth === depth && depth !== 'Clear' &&

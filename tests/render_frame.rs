@@ -56,7 +56,28 @@ fn builds_a_frame_and_rejects_invalid_passes() {
     let manifest: Value = serde_json::from_slice(&fs::read(artifact.join("frame.json")).unwrap()).unwrap();
     assert_eq!(manifest["passes"][1]["bindings"][0]["source"], "intermediate");
     assert_eq!(manifest["passes"][1]["draw"]["packed_count"], Value::Null);
+    assert!(manifest["passes"][1]["draw"].get("index16").is_none());
     assert!(artifact.join("render.rs").is_file() && artifact.join("render.mjs").is_file());
+    let indexed = frame.replacen(
+        "render.direct(3, 1)", r#"render.indexed16("ranges", "triangles")"#, 1,
+    );
+    fs::write(&source, &indexed).unwrap();
+    let success = build();
+    assert!(success.status.success(), "{}", String::from_utf8_lossy(&success.stderr));
+    let indexed_frame: Value = serde_json::from_slice(&fs::read(artifact.join("frame.json")).unwrap()).unwrap();
+    assert_eq!(indexed_frame["passes"][0]["draw"], serde_json::json!({
+        "index16":"triangles", "packed_count":"ranges", "vertices":0, "instances":0
+    }));
+    for invalid in [
+        indexed.replacen("Topology.Triangles", "Topology.TriangleStrip", 1),
+        indexed.replace("\"ranges\"", "\"intermediate\""),
+        indexed.replace("\"triangles\"", "\"not an identifier\""),
+    ] {
+        fs::write(&source, invalid).unwrap();
+        let result = build();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("indexed"));
+    }
     let repeated = |n: usize| frame.replace(
         "first(), second()", &("first(), ".repeat(n - 1) + "second()"),
     );

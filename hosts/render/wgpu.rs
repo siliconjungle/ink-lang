@@ -65,6 +65,7 @@ pub struct RenderFrame {
     passes: Vec<Pass>,
     layouts: Vec<BindingLayout>,
     packed: Vec<Packed>,
+    indexed: Vec<Indexed16>,
     quads: Option<wgpu::Buffer>,
 }
 
@@ -72,6 +73,7 @@ pub struct RenderBindings {
     expanded: Vec<Option<ExpandedBuffer>>,
     groups: Vec<wgpu::BindGroup>,
     packed_sources: Vec<wgpu::Buffer>,
+    indices: Vec<wgpu::Buffer>,
     prepared: Vec<Option<InstanceBindings>>,
     dependencies: Vec<(String, usize)>,
     watched: Vec<(String, usize)>,
@@ -370,6 +372,7 @@ struct Pass {
     viewport: [u32; 4],
     draw: schema::Draw,
     packed: Option<usize>,
+    indexed: Option<usize>,
 }
 
 struct BindingLayout {
@@ -387,7 +390,69 @@ struct Packed {
     args: Option<wgpu::Buffer>,
 }
 
+// Several passes (including split views) can consume the same packet.
+// Its ranges are valid only for the index allocation checked with it.
+struct Indexed16 {
+    source: String,
+    packets: String,
+    first: usize,
+}
+
+impl Indexed16 {
+    fn watch(&self, watched: &mut Vec<(String, usize)>) {
+        for source in [&self.source, &self.packets] {
+            if let Some((_, pass)) = watched.iter_mut().find(|(name, _)| name == source) {
+                *pass = (*pass).min(self.first);
+            } else {
+                watched.push((source.clone(), self.first));
+            }
+        }
+    }
+
+    fn checked<'a>(&self, inputs: &'a BTreeMap<String, Vec<u32>>, index_words: u64) -> Result<&'a [u32], String> {
+        let words = inputs.get(&self.packets)
+            .ok_or_else(|| format!("missing CPU draw packets {}", self.packets))?;
+        schema::validate_indexed16(words, index_words)
+            .map_err(|err| format!("{} indexing {}: {err}", self.packets, self.source))?;
+        Ok(&words[1..1 + 5 * words[0] as usize])
+    }
+}
+
+fn indexed_ranges(rows: &[u32]) -> impl Iterator<Item = (std::ops::Range<u32>, i32, std::ops::Range<u32>)> + '_ {
+    // firstIndex counts u16 elements, including odd offsets into a word.
+    // Validation bounds both sums and requires firstInstance to be zero.
+    rows.chunks_exact(5).map(|row| (row[2]..row[2] + row[0], row[3] as i32, 0..row[1]))
+}
+
+#[test]
+fn indexed_rows_preserve_odd_offsets_signed_bases_and_order() {
+    let draw = Indexed16 { source: "mesh".into(), packets: "rows".into(), first: 2 };
+    let mut inputs = BTreeMap::new();
+    assert!(draw.checked(&inputs, 5).is_err());
+    inputs.insert("rows".into(), vec![2, 3, 2, 1, 65536, 0, 6, 1, 4, 2147418112, 0, 99]);
+    // The second row must fit the actual allocation, even if another pass
+    // already validated the first row or used a larger mesh.
+    assert!(draw.checked(&inputs, 4).is_err());
+    let rows = draw.checked(&inputs, 5).unwrap();
+    assert_eq!(indexed_ranges(rows).collect::<Vec<_>>(),
+        vec![(1..4, 65536, 0..2), (4..10, 2147418112, 0..1)]);
+    inputs.get_mut("rows").unwrap()[0] = 0;
+    assert_eq!(indexed_ranges(draw.checked(&inputs, 5).unwrap()).count(), 0);
+}
+
+#[test]
+fn index_and_packet_uploads_invalidate_the_earliest_consumer() {
+    let mut watched = vec![("rows".to_string(), 7), ("uniform".to_string(), 1)];
+    Indexed16 { source: "mesh".into(), packets: "rows".into(), first: 2 }.watch(&mut watched);
+    Indexed16 { source: "mesh".into(), packets: "rows".into(), first: 4 }.watch(&mut watched);
+    assert_eq!(watched, vec![("rows".to_string(), 2), ("uniform".to_string(), 1), ("mesh".to_string(), 2)]);
+}
+
 impl RenderFrame {
+    /// Upper bound on the immutable packet prefix needed by draw_with_inputs.
+    #[allow(dead_code)] // Standalone hosts may supply the complete buffer.
+    pub const MAX_INDEXED16_WORDS: usize = schema::MAX_INDEXED16_WORDS;
+
     /// Request only storage slots used by optional stages. A device with
     /// fewer slots can always run the original pass.
     pub fn storage_slots() -> Result<u32, String> {
@@ -473,6 +538,8 @@ impl RenderFrame {
             wgpu::Backend::Vulkan | wgpu::Backend::Metal | wgpu::Backend::Dx12 | wgpu::Backend::BrowserWebGpu);
         let mut packed = Vec::new();
         let mut packed_slots = BTreeMap::new();
+        let mut indexed = Vec::new();
+        let mut indexed_slots = BTreeMap::new();
         let mut passes = Vec::new();
         let mut layouts: Vec<BindingLayout> = Vec::new();
         let backdrops = frame.passes.iter().any(schema::Pass::backdrop);
@@ -482,6 +549,20 @@ impl RenderFrame {
             })
         });
         for pass in frame.passes {
+            let index_slot = if let Some(source) = &pass.draw.index16 {
+                if pass.draw.vertices != 0 || pass.draw.instances != 0
+                    || !matches!(pass.topology, Topology::Triangles) || pass.quad_vertex.is_some() {
+                    return Err(format!("invalid indexed triangle pass {}", pass.vertex));
+                }
+                let packets = pass.draw.packed_count.as_ref()
+                    .ok_or_else(|| format!("missing draw packet source for {source}"))?;
+                Some(*indexed_slots.entry((source.clone(), packets.clone())).or_insert_with(|| {
+                    indexed.push(Indexed16 { source: source.clone(), packets: packets.clone(), first: passes.len() });
+                    indexed.len() - 1
+                }))
+            } else {
+                None
+            };
             let banked = pass.quad_vertex.is_some();
             let backdrop = pass.backdrop();
             let bindings = layouts.iter().position(|layout| layout.resources == pass.bindings).unwrap_or_else(|| {
@@ -533,7 +614,9 @@ impl RenderFrame {
                 multiview_mask: None, cache: None,
             };
             let pipeline = device.create_render_pipeline(&descriptor);
-            let prepare = pass.prepare.and_then(|plan| InstanceStage::create(
+            // Instance preparation expects a single instance count and a
+            // fixed vertex range. A packet instead owns both ranges per row.
+            let prepare = pass.prepare.filter(|_| index_slot.is_none()).and_then(|plan| InstanceStage::create(
                 device, &shader, plan, &layouts[bindings].resources, descriptor,
             ));
             let attachments = pass.attachments.iter().map(|attachment| {
@@ -553,7 +636,7 @@ impl RenderFrame {
                 };
                 Ok(Attachment { view: textures.get(&attachment.target).cloned(), load })
             }).collect::<Result<Vec<_>, String>>()?;
-            let slot = pass.draw.packed_count.as_ref().map(|source| {
+            let slot = pass.draw.packed_count.as_ref().filter(|_| index_slot.is_none()).map(|source| {
                 *packed_slots.entry((source.clone(), pass.draw.vertices)).or_insert_with(|| {
                     let args = use_indirect.then(|| device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                         label: Some(source),
@@ -573,9 +656,9 @@ impl RenderFrame {
             let depth_view = (!pass.depth.disabled()).then(|| {
                 depths.entry(extent).or_insert_with(|| new_depth(width, height)).clone()
             });
-            passes.push(Pass { pipeline, prepare, banked, backdrop, blend: pass.blend, depth: pass.depth, depth_view, bindings, attachments, targets, viewport, draw: pass.draw, packed: slot });
+            passes.push(Pass { pipeline, prepare, banked, backdrop, blend: pass.blend, depth: pass.depth, depth_view, bindings, attachments, targets, viewport, draw: pass.draw, packed: slot, indexed: index_slot });
         }
-        Ok(Self { textures, passes, layouts, packed, quads, expansions,
+        Ok(Self { textures, passes, layouts, packed, indexed, quads, expansions,
             retention: frame.retention, history: Mutex::default() })
     }
 
@@ -583,6 +666,16 @@ impl RenderFrame {
     pub fn bind(&self, device: &wgpu::Device, buffers: &[(&str, &wgpu::Buffer)]) -> Result<RenderBindings, String> {
         let buffer = |source: &str| buffers.iter().find(|(name, _)| *name == source)
             .map(|(_, buffer)| *buffer).ok_or_else(|| format!("missing render buffer {source}"));
+        // Index fetches use the original storage words even when a shader
+        // binding with the same name has a compiler-expanded representation.
+        let indices = self.indexed.iter().map(|draw| {
+            let source = buffer(&draw.source)?;
+            if !source.usage().contains(wgpu::BufferUsages::INDEX)
+                || source.size() == 0 || source.size() % 4 != 0 {
+                return Err(format!("{} needs a word-aligned INDEX buffer", draw.source));
+            }
+            Ok(source.clone())
+        }).collect::<Result<Vec<_>, String>>()?;
         // Always bind uploaded inputs to the expansion itself. This avoids
         // order-dependent chains or a read/write alias between expansions.
         let expanded = self.expansions.iter().map(|stage| {
@@ -713,8 +806,11 @@ impl RenderFrame {
                 scratch, stream, reusable, prepared_count,
             }))
         }).collect::<Result<Vec<_>,String>>()?;
-        let watched = self.retention.as_ref().map(|p| p.inputs.clone()).unwrap_or_default();
-        Ok(RenderBindings { groups, packed_sources, prepared, dependencies, tracked: false, expanded,
+        let mut watched = self.retention.as_ref().map(|p| p.inputs.clone()).unwrap_or_default();
+        if self.retention.is_some() {
+            for draw in &self.indexed { draw.watch(&mut watched); }
+        }
+        Ok(RenderBindings { groups, packed_sources, indices, prepared, dependencies, tracked: false, expanded,
             watched, dirty: Arc::new(AtomicUsize::new(0)) })
     }
 
@@ -742,7 +838,8 @@ impl RenderFrame {
         bindings: &RenderBindings,
         capacity: impl Fn(&str) -> u32,
     ) {
-        self.record(encoder, target, bindings, self.retained(bindings, None), capacity, |_, _| None)
+        assert!(self.indexed.is_empty(), "indexed draws require RenderFrame::draw_with_inputs with CPU draw packets");
+        self.record(encoder, target, bindings, self.retained(bindings, None), &[], capacity, |_, _| None)
     }
 
     /// The host must pass the current contents of its uploaded buffers,
@@ -754,9 +851,16 @@ impl RenderFrame {
         target: &wgpu::TextureView,
         bindings: &RenderBindings,
         words: &BTreeMap<String, Vec<u32>>,
-    ) {
-        self.record(encoder, target, bindings, self.retained(bindings, Some(words)), |name| words[name][0],
-            |name, word| words.get(name)?.get(word).copied())
+    ) -> Result<(), String> {
+        // Check the whole frame before advancing retention, updating a
+        // prepared stream, or encoding the first pass. Never GPU-read back
+        // the index table or treat the row count as an instance count.
+        let indexed = self.indexed.iter().zip(&bindings.indices)
+            .map(|(draw, indices)| draw.checked(words, indices.size() / 4))
+            .collect::<Result<Vec<_>, String>>()?;
+        self.record(encoder, target, bindings, self.retained(bindings, Some(words)), &indexed,
+            |name| words[name][0], |name, word| words.get(name)?.get(word).copied());
+        Ok(())
     }
 
     fn record(
@@ -765,6 +869,7 @@ impl RenderFrame {
         target: &wgpu::TextureView,
         bindings: &RenderBindings,
         skip: usize,
+        indexed: &[&[u32]],
         capacity: impl Fn(&str) -> u32,
         read: impl Fn(&str, usize) -> Option<u32>,
     ) {
@@ -902,7 +1007,14 @@ impl RenderFrame {
                 }
                 raster.set_pipeline(&pass.pipeline);
                 raster.set_bind_group(0, &bindings.groups[pass.bindings], &[]);
-                if pass.banked {
+                if let Some(slot) = pass.indexed {
+                    let rows = indexed[slot];
+                    if rows.is_empty() { continue; }
+                    raster.set_index_buffer(bindings.indices[slot].slice(..), wgpu::IndexFormat::Uint16);
+                    for (indices, base, instances) in indexed_ranges(rows) {
+                        raster.draw_indexed(indices, base, instances);
+                    }
+                } else if pass.banked {
                     draw_quads(&mut raster, self.quads.as_ref().unwrap(), instances(pass), pass.backdrop);
                 } else if let Some(packed) = pass.packed.map(|index| &self.packed[index]) {
                     if let Some(args) = &packed.args {

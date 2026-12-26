@@ -300,4 +300,48 @@ pub struct Draw {
     pub vertices: u32,
     pub instances: u32,
     pub packed_count: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index16: Option<String>,
+}
+
+pub const MAX_INDEXED16_WORDS: usize = 1 + 5 * 4096;
+
+/// Packet format [draws, (index count, instances, first index, base vertex, 0)*].
+/// Counts use u16 elements, while storage sizes are expressed in u32 words.
+/// Keep the budget across all rows so one packet cannot amplify a legal draw.
+#[allow(dead_code)] // Also compiled as part of the standalone frame schema.
+pub fn validate_indexed16(words: &[u32], index_words: u64) -> Result<(), String> {
+    let count = *words.first().ok_or("missing indexed draw header")? as usize;
+    if count > (MAX_INDEXED16_WORDS - 1) / 5 || words.len() < 1 + 5 * count {
+        return Err("invalid indexed draw packet length".into());
+    }
+    let mut remaining = 67_108_864u64;
+    for row in words[1..1 + 5 * count].chunks_exact(5) {
+        let end = u64::from(row[2]) + u64::from(row[0]);
+        if row[0] == 0 || row[0] % 3 != 0 || row[1] == 0 || row[4] != 0
+            || row[3] > i32::MAX as u32 - u16::MAX as u32
+            || end > index_words.saturating_mul(2) || end > u64::from(u32::MAX)
+        {
+            return Err("invalid indexed triangle draw".into());
+        }
+        remaining = remaining.checked_sub(u64::from(row[0]) * u64::from(row[1]))
+            .ok_or("application draw exceeds vertex budget")?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn indexed_draws_check_the_whole_packet_before_submission() {
+    assert!(validate_indexed16(&[0], 0).is_ok());
+    assert!(validate_indexed16(&[1, 3, 2, 1, 2_147_418_112, 0], 2).is_ok());
+    for invalid in [
+        &[][..], &[1, 3, 1, 0, 0], &[4097],
+        &[1, 3, 1, 2, 0, 0], &[1, 4, 1, 0, 0, 0],
+        &[1, 0, 1, 0, 0, 0], &[1, 3, 0, 0, 0, 0],
+        &[1, 3, 1, 0, 2_147_418_113, 0], &[1, 3, 1, 0, 0, 1],
+        &[2, 3, 20_000_000, 0, 0, 0, 3, 3_000_000, 0, 0, 0],
+    ] {
+        assert!(validate_indexed16(invalid, 2).is_err(), "{invalid:?}");
+    }
 }
