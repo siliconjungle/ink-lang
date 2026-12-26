@@ -14,7 +14,7 @@ fn functions(count: usize) -> Vec<Function> {
 #[test]
 fn composed_modules_have_a_bounded_declaration_budget() {
     let max_declarations = ink_core::core::MAX_DECLARATIONS;
-    assert!(max_declarations >= 32_768);
+    assert!(max_declarations >= 131_072);
     let module = CheckedModule::from_source(Program {
         module: "Composed".into(),
         functions: functions(max_declarations),
