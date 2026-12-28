@@ -180,7 +180,23 @@ fn rebind<'a>(scope: &mut Env<'a>, name: &'a str, value: Value) {
 
 // Weighted nesting bounds include variant-specific frames and contextual typing.
 // This budget is checked in both debug and release small-stack regressions.
-const MAX_DEPTH: usize = 384;
+const MAX_DEPTH: i32 = 384;
+
+// Remaining weighted depth travels with the invocation, independently of
+// fuel. A child may cross zero, then fails on entry after its fuel charge,
+// exactly as with the original inclusive upper bound.
+#[derive(Clone, Copy)]
+struct Depth(i32);
+
+impl Depth {
+    #[inline(always)]
+    fn check(self) -> LangResult<()> {
+        if self.0 < 0 {
+            return Err("interpreter evaluation nesting limit exceeded".into());
+        }
+        Ok(())
+    }
+}
 fn charge(fuel: &mut u64, cost: u64) -> LangResult<()> {
     *fuel = fuel
         .checked_sub(cost)
@@ -340,10 +356,10 @@ fn observe_place<'a>(e:&Expr,env:&'a Env)->Option<&'a Value>{
         lexical_place(e,env)
     })
 }
-fn charge_place(e: &Expr, fuel: &mut u64, depth: usize) -> LangResult<()> {
+fn charge_place(e: &Expr, fuel: &mut u64, depth: Depth) -> LangResult<()> {
     charge(fuel, 1)?;
-    if depth > MAX_DEPTH { return Err("interpreter evaluation nesting limit exceeded".into()); }
-    if let Expr::Field(base, _) = e { charge_place(base, fuel, depth + 2)?; }
+    depth.check()?;
+    if let Expr::Field(base, _) = e { charge_place(base, fuel, Depth(depth.0 - 2))?; }
     Ok(())
 }
 
@@ -357,7 +373,7 @@ fn expr<const RECORD: bool>(
     p: &Program,
     fuel: &mut u64,
     want: Option<&Type>,
-    depth: usize,
+    depth: Depth,
 ) -> LangResult<Value> {
     #[cfg(not(target_arch="wasm32"))]
     if RECORD {
@@ -373,22 +389,20 @@ fn expr_impl<const RECORD: bool>(
     p: &Program,
     fuel: &mut u64,
     want: Option<&Type>,
-    depth: usize,
+    depth: Depth,
 ) -> LangResult<Value> {
     if *fuel == 0 {
         return Err("interpreter evaluation budget exhausted".into());
     }
     *fuel -= 1;
-    if depth > MAX_DEPTH {
-        return Err("interpreter evaluation nesting limit exceeded".into());
-    }
-    let depth = depth
-        + match e {
-            Expr::Method(..) => 8,
-            Expr::Call(..) | Expr::Let(..) | Expr::Record(..) => 4,
-            Expr::Field(..) | Expr::Neg(..) => 2,
-            _ => 1,
-        };
+    depth.check()?;
+    let cost = match e {
+        Expr::Method(..) => 8,
+        Expr::Call(..) | Expr::Let(..) | Expr::Record(..) => 4,
+        Expr::Field(..) | Expr::Neg(..) => 2,
+        _ => 1,
+    };
+    let depth = Depth(depth.0 - cost);
     // Module admission (and closed proof computation) checks the whole tree.
     // Some(t) is an exact type from that tree's parent, binding, parameter
     // or constructor. Only unconstrained children need contextual inference.
@@ -537,7 +551,7 @@ struct Frame<'a> {
     env: &'a Env<'a>,
     types: &'a crate::check::Env,
     p: &'a Program,
-    depth: usize,
+    depth: Depth,
 }
 
 #[inline(never)]
@@ -1570,7 +1584,7 @@ pub(crate) fn closed(e: &Expr, p: &Program, want: &Type, fuel: &mut u64) -> Lang
         p,
         fuel,
         Some(want),
-        0,
+        Depth(MAX_DEPTH),
     )
 }
 
@@ -1589,7 +1603,47 @@ pub fn call_checked(
 ) -> LangResult<Value> {
     call_verified::<false>(module.program(), name, args, fuel)
 }
+/// Run trusted local tests on one native worker. Only the borrowed,
+/// non-Sync callback can enter the larger budget. It cannot be sent to a
+/// smaller stack, and nested ordinary calls keep the normal limit.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn with_deep_test_stack<T: Send>(
+    run: impl FnOnce(
+            &dyn Fn(&crate::core::CheckedModule, &str, Vec<Value>, &mut u64) -> LangResult<Value>,
+        ) -> LangResult<T>
+        + Send,
+) -> LangResult<T> {
+    // Allow ample headroom over the default 2 MiB debug stack, including
+    // contextual type inference and argument validation at the deepest call.
+    std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new()
+            .name("ink-deep-tests".into())
+            .stack_size(32 * 1024 * 1024)
+            .spawn_scoped(scope, move || {
+                run(&|module, name, args, fuel| {
+                    if !name.starts_with("test_") {
+                        return Err("expected a test function".into());
+                    }
+                    call_verified_at::<false>(module.program(), name, args, fuel, Depth(3 * MAX_DEPTH))
+                })
+            })
+            .map_err(|e| format!("could not start deep test worker: {e}"))?;
+        worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
+#[inline(always)]
 pub(crate) fn call_verified<const RECORD: bool>(p:&Program,name:&str,args:Vec<Value>,fuel:&mut u64)->LangResult<Value>{
+    call_verified_at::<RECORD>(p, name, args, fuel, Depth(MAX_DEPTH))
+}
+
+fn call_verified_at<const RECORD: bool>(
+    p: &Program,
+    name: &str,
+    args: Vec<Value>,
+    fuel: &mut u64,
+    depth: Depth,
+) -> LangResult<Value> {
     let f = p
         .functions
         .iter()
@@ -1604,9 +1658,9 @@ pub(crate) fn call_verified<const RECORD: bool>(p:&Program,name:&str,args:Vec<Va
     }
     if let Some(guard)=p.contracts.precondition_checks.get(name){
         let checked_guard=p.functions.iter().find(|g|&g.name==guard).ok_or_else(||format!("unknown function {guard}"))?;
-        if call_at::<RECORD>(p,checked_guard,args.clone(),fuel,0)?!=Value::Bool(true){return Err("contract precondition failed".into());}
+        if call_at::<RECORD>(p,checked_guard,args.clone(),fuel,depth)?!=Value::Bool(true){return Err("contract precondition failed".into());}
     }
-    call_at::<RECORD>(p, f, args, fuel, 0)
+    call_at::<RECORD>(p, f, args, fuel, depth)
 }
 // Exact integer and Boolean constructors survive the public JSON
 // round trip unchanged. Extend that same check to lists and declared
@@ -1636,7 +1690,7 @@ fn call_at<const RECORD: bool>(
     f: &Function,
     args: Vec<Value>,
     fuel: &mut u64,
-    depth: usize,
+    depth: Depth,
 ) -> LangResult<Value> {
     if args.len() != f.params.len() {
         return Err("argument count mismatch".into());
@@ -1672,7 +1726,7 @@ fn call_recursive<'a, const RECORD: bool>(
     mut env: Env<'a>,
     types: crate::check::Env,
     fuel: &mut u64,
-    depth: usize,
+    depth: Depth,
 ) -> LangResult<Value> {
     #[cfg(not(target_arch="wasm32"))]
     let mut observed=crate::stateful::trace::Continuations::default();
@@ -2077,7 +2131,7 @@ fn indexed_values<const RECORD: bool>(
     fuel: &mut u64,
     input: &Type,
     output: &Type,
-    depth: usize,
+    depth: Depth,
 ) -> LangResult<Vec<Value>> {
     let Expr::Lambda(index, rest) = callback else {
         unreachable!()

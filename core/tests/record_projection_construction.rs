@@ -33,8 +33,18 @@ fn complete_wide_record_program_fits_without_revisiting_generated_projections(){
 fn prepared_construction_retains_the_final_executable_size_bound(){
     let program=syntax::parse(&wide_source(2300)).unwrap();
     assert!(CheckedModule::from_source(program).is_ok());
-    let program=syntax::parse(&wide_source(9200)).unwrap();
-    let error=CheckedModule::from_source(program).err().unwrap();
+    // The 8,192,000-step structural budget now admits 9,200 entries.
+    // Repeat a real elaborated update so the test reaches the core limit
+    // independently of the parser's surface budget. Each of the 43 copied
+    // fields consumes at least five steps (label, projection and variable).
+    let mut program=syntax::parse(&wide_source(1)).unwrap();
+    let entry=program.functions[0].clone();
+    for i in 1..39_000 {
+        let mut f=entry.clone();
+        f.name=format!("entry{i}");
+        program.functions.push(f);
+    }
+    let error=CheckedModule::from_source(program).err().expect("oversized projected program");
     assert!(error.contains("executable core structure size limit exceeded"),"{error}");
 }
 
