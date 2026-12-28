@@ -1,0 +1,250 @@
+use ink_core::{core::CheckedModule, eval, syntax};
+use serde_json::{json, Value};
+
+fn checked(body: &str) -> Result<CheckedModule, String> {
+    syntax::parse(&format!("module exits;{body}")).and_then(CheckedModule::from_source)
+}
+
+fn run(body: &str, args: Value) -> Value {
+    let p = checked(body).unwrap().into_program();
+    let f = p.functions.iter().find(|f| f.name == "run").unwrap();
+    let args = args.as_array().unwrap();
+    assert_eq!(args.len(), f.params.len());
+    let values = args
+        .iter()
+        .zip(&f.params)
+        .map(|(v, (_, t))| eval::Value::from_program_json(v, t, &p).unwrap())
+        .collect();
+    // Less fuel than even a single complete 65536-step scan needs.
+    eval::call(&p, "run", values, &mut 20_000).unwrap().json()
+}
+
+#[test]
+fn list_returns_first_match_or_resumes_with_updated_locals() {
+    let source = r#"
+        record Hit { found:Bool, total:u32, }
+        fn run(xs:List<u32>)->Hit {
+            var total:u32=0;
+            for x in xs {
+                total=total+x;
+                if x==4 { return Hit{found:true,total:total}; }
+                total=total+1;
+            }
+            return Hit{found:false,total:total};
+        }"#;
+    assert_eq!(run(source, json!([[]])), json!({"found":false,"total":0}));
+    assert_eq!(run(source, json!([[2,3]])), json!({"found":false,"total":7}));
+    assert_eq!(run(source, json!([[2,4,4]])), json!({"found":true,"total":7}));
+}
+
+#[test]
+fn ranges_stop_and_empty_ranges_fall_through() {
+    assert_eq!(
+        run("fn run()->u32{var x:u32=0;for i in 0..3{return i;}return x;}", json!([])),
+        json!(0)
+    );
+    let source = r#"
+        fn run()->u32 {
+            for i in 3..3 { return i; }
+            for i in 5..65541 {
+                if i>6 { return i; }
+            }
+            return 99;
+        }"#;
+    assert_eq!(run(source, json!([])), json!(7));
+}
+
+#[test]
+fn nested_returns_cross_scopes_without_rebinding_outer_names() {
+    let source = r#"
+        fn run(rows:List<List<u32>>)->u32 {
+            var x:u32=30;
+            var total:u32=0;
+            for row in rows {
+                if length(row)>0 {
+                    for x in row {
+                        total=total+x;
+                        if x==4 {
+                            let x=total+1;
+                            for j in 2..4 {
+                                if j==3 { return x+j; }
+                            }
+                        }
+                    }
+                }
+                total=total+10;
+            }
+            return total+x;
+        }"#;
+    assert_eq!(run(source, json!([[[],[1],[2,4],[9]]])), json!(31));
+    assert_eq!(run(source, json!([[[2,3],[]]])), json!(55));
+}
+
+#[test]
+fn inclusive_list_and_exclusive_range_stops_both_preserve_the_first_answer() {
+    let source = r#"
+        fn run(xs:List<u32>)->u32 {
+            var total:u32=0;
+            for x in xs {
+                total=total+x;
+                for j in 1..4 {
+                    if x>1 {return total*10+j;}
+                }
+            }
+            return total;
+        }"#;
+    assert_eq!(run(source, json!([[1,2,3]])), json!(31));
+    assert_eq!(run(source, json!([[1,2,0]])), json!(31));
+    assert_eq!(run(source, json!([[1,2]])), json!(31));
+    assert_eq!(run(source, json!([[1,0]])), json!(1));
+}
+
+#[test]
+fn a_hit_skips_expensive_list_tail_and_function_continuation() {
+    let source = r#"
+        fn costly()->u32 {return repeat(65536,0,fn(i)=>fn(n)=>n+1);}
+        fn run(xs:List<u32>)->u32 {
+            for x in xs {
+                if x==1 {return x;} else {return costly();}
+            }
+            return costly();
+        }"#;
+    assert_eq!(run(source, json!([[1,0]])), json!(1));
+}
+
+#[test]
+fn while_tests_before_each_step_and_never_after_return() {
+    let source = r#"
+        fn running(i:u32)->Bool {
+            if i==1 { return repeat(65536,0,fn(j)=>fn(n)=>n+1)==0; }
+            return i<5;
+        }
+        fn run(start:u32)->u32 {
+            var i:u32=start;
+            while running(i) limit 4 {
+                i=i+1;
+                if i==1 { return 42; }
+            }
+            return i;
+        }"#;
+    assert_eq!(run(source, json!([0])), json!(42));
+    assert_eq!(run(source, json!([2])), json!(5));
+    assert_eq!(run(source, json!([6])), json!(6));
+    assert_eq!(
+        run("fn run()->u32{while true limit 0{return 1;}return 7;}", json!([])),
+        json!(7)
+    );
+}
+
+#[test]
+fn generic_results_and_result_propagation_use_the_outer_signature() {
+    let source = r#"
+        fn first<T>(xs:List<T>,fallback:T)->T {for x in xs{return x;}return fallback;}
+        fn run(xs:List<u32>)->u32 {return first<u32>(xs,7);}"#;
+    assert_eq!(run(source, json!([[9,3]])), json!(9));
+    assert_eq!(run(source, json!([[]])), json!(7));
+    let source = r#"
+        fn run(xs:List<Result<u32,u32>>)->Result<u32,u32>{
+            for item in xs {
+                let value=item?;
+                if value>1 {return Ok(value);}
+            }
+            return Ok(0);
+        }"#;
+    assert_eq!(run(source, json!([[{"Ok":2},{"Err":4}]])), json!({"Ok":2}));
+    assert_eq!(run(source, json!([[{"Err":4},{"Ok":2}]])), json!({"Err":4}));
+}
+
+#[test]
+fn implicit_error_crosses_a_while_and_a_list_loop() {
+    let source = r#"
+        fn run(xs:List<Result<u32,u32>>)->Result<u32,u32>{
+            var total:u32=0;
+            for item in xs {
+                var i:u32=0;
+                while i<2 limit 3 {
+                    let value=item?;
+                    total=total+value;
+                    i=i+1;
+                }
+                total=total+1;
+            }
+            return Ok(total);
+        }"#;
+    assert_eq!(run(source, json!([[{"Ok":2},{"Ok":3}]])), json!({"Ok":12}));
+    assert_eq!(run(source, json!([[{"Ok":2},{"Err":3}]])), json!({"Err":3}));
+}
+
+#[test]
+fn affine_state_can_be_consumed_on_either_exit() {
+    let source = r#"
+        fn run(xs:List<u32>)->List<u32>{
+            var words:Buffer<u32>=Buffer.empty();
+            for x in xs {
+                words=words.push(x);
+                if x==2 {return words.freeze();}
+            }
+            return words.freeze();
+        }"#;
+    assert_eq!(run(source, json!([[1,2,3]])), json!([1,2]));
+    assert_eq!(run(source, json!([[1,3]])), json!([1,3]));
+}
+
+#[test]
+fn carried_owners_resume_together_on_miss_and_retire_on_hit() {
+    let source = r#"
+        fn run(xs:List<u32>)->List<u32>{
+            var seen:Map<u32,u32>=Map.empty();
+            var words:Buffer<u32>=Buffer.empty();
+            seen=seen.set(9,42);
+            for x in xs {
+                if seen.contains(x) {return words.push(seen.get_or(x,0)).freeze();}
+                words=words.push(x);
+                seen=seen.set(x,x+1);
+            }
+            seen=seen.set(6,8);
+            return words.push(seen.get_or(9,0)).push(seen.get_or(3,0)).push(seen.len()).freeze();
+        }"#;
+    assert_eq!(run(source, json!([[]])), json!([42,0,2]));
+    assert_eq!(run(source, json!([[3,2]])), json!([3,2,42,4,4]));
+    assert_eq!(run(source, json!([[3,2,3,9]])), json!([3,2,4]));
+}
+
+#[test]
+fn borrowed_while_condition_and_nested_buffer_return() {
+    let source = r#"
+        fn run(n:u32)->List<u32>{
+            var words:Buffer<u32>=Buffer.empty();
+            while words.len()<n limit 4 {
+                let index=words.len();
+                for i in 1..3 {
+                    words=words.push(index+i);
+                    if index==2 {return words.freeze();}
+                }
+            }
+            return words.push(99).freeze();
+        }"#;
+    assert_eq!(run(source, json!([0])), json!([99]));
+    assert_eq!(run(source, json!([2])), json!([1,2,99]));
+    assert_eq!(run(source, json!([4])), json!([1,2,3]));
+}
+
+#[test]
+fn control_flow_still_checks_types_ownership_bounds_and_effects() {
+    for source in [
+        "fn run()->u32{for i in 0..0{return false;}return 1;}",
+        "fn run()->u32{for i in 0..1{return i;}}",
+        "fn run()->u32{for i in 0..1{return i;return 7;}return 2;}",
+        "fn run()->u32{for i in 0..65537{return i;}return 0;}",
+        "fn run()->u32{while true limit 65537{return 1;}return 0;}",
+        "fn run()->u32{for i in 0..2{if i==0{emit seen(i);}return i;}return 0;}",
+        "fn run()->List<u32>{var b:Buffer<u32>=Buffer.empty();
+         while length(b.freeze())>0 limit 2{return [0];}return b.freeze();}",
+        "change run()->u32{for i in 0..1{return i;}return 0;}",
+        "query run()->u32{while true limit 1{return 1;}return 0;}",
+        "fn run(xs:List<u32>)->List<u32>{var b:Buffer<u32>=Buffer.empty();
+         for x in xs{let a=b.freeze();if x==0{return b.freeze();}}return b.freeze();}",
+    ] {
+        assert!(checked(source).is_err(), "accepted {source}");
+    }
+}

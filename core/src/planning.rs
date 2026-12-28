@@ -127,7 +127,11 @@ fn interface(original: &CheckedModule, selected: &CheckedModule) -> LangResult<(
         || a.ids.iter().any(|n|!b.ids.contains(n))
         || a.records.iter().any(|(n,v)|b.records.get(n)!=Some(v))
         || a.enums.iter().any(|(n,v)|b.enums.get(n)!=Some(v))
-        || crate::registry::canonical(&a.states)? != crate::registry::canonical(&b.states)?
+        // Initializers are checked source expressions, independently of
+        // the smaller canonical knowledge-object depth.
+        || a.states.len() != b.states.len()
+        || a.states.iter().zip(&b.states).any(|(x,y)|
+            x.name != y.name || x.ty != y.ty || x.value != y.value)
     {
         return Err("composed plan changes the original public state/interface".into());
     }
@@ -172,16 +176,9 @@ pub fn check_with_units(original:&CheckedModule,package:&Package,units:&crate::p
 /// Integer-only historical packets retain exactly their existing bytes.
 pub fn canonical(package: &Package) -> LangResult<Vec<u8>> {
     let value = serde_json::to_value(package).map_err(|e| e.to_string())?;
-    let mut pending = vec![(&value, 0usize)];
-    while let Some((value, depth)) = pending.pop() {
-        if depth > 256 { return Err("compiled plan transport depth limit".into()); }
-        match value {
-            serde_json::Value::Array(values) => pending.extend(values.iter().map(|v| (v, depth+1))),
-            serde_json::Value::Object(values) => pending.extend(values.values().map(|v| (v, depth+1))),
-            _ => {},
-        }
-    }
-    serde_json::to_vec(&value).map_err(|e| e.to_string())
+    let bytes = serde_json::to_vec(&value).map_err(|e| e.to_string())?;
+    crate::bounded_json::check_packet(&bytes)?;
+    Ok(bytes)
 }
 pub fn identity(package: &Package) -> LangResult<String> {
     use sha2::{Digest, Sha256};

@@ -12,6 +12,9 @@ use std::collections::{BTreeMap, BTreeSet};
 const MAX_ELABORATION_STEPS: usize = 6_400_000;
 const MAX_NAME_VISITS: usize = 3_200_000;
 const DEVELOPMENT_SCALE: usize = 4;
+/// Surface expansion also visits intermediate scopes which disappear from
+/// the checked program. Bound the walk before constructing deeper terms.
+pub const MAX_ELABORATION_DEPTH: usize = 160;
 
 #[derive(Clone, Default)]
 pub struct SurfaceProgram {
@@ -59,6 +62,30 @@ impl SurfaceProgram {
         self.elaborate_impl(Some(origins), MAX_ELABORATION_STEPS, MAX_NAME_VISITS)
     }
     fn elaborate_impl(
+        self,
+        origins: Option<&mut crate::origins::Origins>,
+        steps: usize,
+        name_visits: usize,
+    ) -> LangResult<Program> {
+        // In an unoptimised build the recursive visitor retains the scratch
+        // space of every expression variant. In particular, recursive
+        // callback rejection and wide record updates must reach the depth
+        // diagnostic even on a small test or editor worker stack.
+        #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
+        {
+            std::thread::scope(|scope| {
+                let worker = std::thread::Builder::new()
+                    .name("ink-elaborate".into())
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(scope, move || self.elaborate_program(origins, steps, name_visits))
+                    .map_err(|e| format!("cannot start elaboration: {e}"))?;
+                worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+        }
+        #[cfg(any(not(debug_assertions), target_arch = "wasm32"))]
+        self.elaborate_program(origins, steps, name_visits)
+    }
+    fn elaborate_program(
         mut self,
         origins: Option<&mut crate::origins::Origins>,
         steps: usize,
@@ -469,7 +496,7 @@ impl Elaborator<'_> {
         }
     }
     fn step(&mut self, depth: usize) -> LangResult<()> {
-        if depth > 64 || self.work == 0 {
+        if depth > MAX_ELABORATION_DEPTH || self.work == 0 {
             return Err(format!("surface elaboration budget exceeded (depth {depth}, remaining work {}, instances {})", self.work, self.instances.len()));
         }
         self.work -= 1;
@@ -723,7 +750,7 @@ impl Elaborator<'_> {
                     // scope and concrete type before installing this private,
                     // unforgeable continuation under its hygienic lets. Reuse
                     // that result, retaining the old deepest nesting bound.
-                    if depth + prepared.projection_depth > 64 {
+                    if depth + prepared.projection_depth > MAX_ELABORATION_DEPTH {
                         return Err(format!("surface elaboration budget exceeded (depth {}, remaining work {}, instances {})",depth+prepared.projection_depth,self.work,self.instances.len()));
                     }
                     self.skip_fresh_prefixes(prepared.unused_prefixes)?;

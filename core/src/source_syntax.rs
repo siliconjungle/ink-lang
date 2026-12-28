@@ -92,6 +92,7 @@ struct Encoder<'a> {
     roles: &'a Roles,
     nodes: Vec<Term>,
     left: usize,
+    max_depth: usize,
 }
 impl Encoder<'_> {
     fn construct(&mut self, id: &str, tag: usize, args: Vec<Term>) -> LangResult<Term> {
@@ -126,64 +127,86 @@ impl Encoder<'_> {
             .collect::<LangResult<Vec<_>>>()?;
         self.tree(&id, &leaves)
     }
-    fn node(&mut self, v: &Value, depth: usize) -> LangResult<u64> {
-        if depth > 128 {
-            return Err("source syntax JSON depth limit".into());
+    // Emit children before their container, retaining sorted key/value order.
+    // The JSON can be hundreds of containers deep even for a checked body.
+    // Keep pending work off the native stack and bounded by the term budget.
+    fn node(&mut self, root: &Value) -> LangResult<u64> {
+        enum Work<'a> {
+            Visit(&'a Value, usize),
+            Text(&'a str),
+            Array(usize),
+            Object(usize),
         }
         let id = self.roles.node.clone();
-        let node = match v {
-            Value::Null => self.construct(&id, 0, vec![])?,
-            Value::Bool(v) => self.construct(&id, 1, vec![Term::Bool(*v)])?,
-            Value::Number(n) => self.construct(
-                &id,
-                2,
-                vec![Term::U64(
-                    n.as_u64()
-                        .ok_or("source syntax requires unsigned integer JSON")?,
-                )],
-            )?,
-            Value::String(text) => {
-                let bytes = text.as_bytes();
-                let words = bytes
-                    .chunks(8)
-                    .map(|chunk| {
+        let fields = self.roles.fields.clone();
+        let mut pending = vec![Work::Visit(root, 0)];
+        let mut refs = Vec::new();
+        while let Some(work) = pending.pop() {
+            let node = match work {
+                Work::Visit(_, depth) if depth > self.max_depth => {
+                    return Err("source syntax JSON depth limit".into());
+                }
+                Work::Visit(Value::Null, _) => self.construct(&id, 0, vec![])?,
+                Work::Visit(Value::Bool(v), _) => self.construct(&id, 1, vec![Term::Bool(*v)])?,
+                Work::Visit(Value::Number(n), _) => {
+                    let n = n.as_u64().ok_or("source syntax requires unsigned integer JSON")?;
+                    self.construct(&id, 2, vec![Term::U64(n)])?
+                }
+                Work::Visit(Value::String(text), _) => {
+                    pending.push(Work::Text(text));
+                    continue;
+                }
+                Work::Text(text) => {
+                    let words = text.as_bytes().chunks(8).map(|chunk| {
                         let mut word = [0; 8];
                         word[..chunk.len()].copy_from_slice(chunk);
                         u64::from_le_bytes(word)
-                    })
-                    .collect::<Vec<_>>();
-                let words = self.words(&words)?;
-                self.construct(&id, 3, vec![Term::U64(bytes.len() as u64), words])?
-            }
-            Value::Array(xs) => {
-                let refs = xs
-                    .iter()
-                    .map(|x| self.node(x, depth + 1))
-                    .collect::<LangResult<Vec<_>>>()?;
-                let words = self.words(&refs)?;
-                self.construct(&id, 4, vec![words])?
-            }
-            Value::Object(xs) => {
-                let fields = self.roles.fields.clone();
-                let mut leaves = vec![];
-                let mut sorted = xs.iter().collect::<Vec<_>>();
-                sorted.sort_by(|a, b| a.0.cmp(b.0));
-                for (k, v) in sorted {
-                    let key = self.node(&Value::String(k.clone()), depth + 1)?;
-                    let value = self.node(v, depth + 1)?;
-                    leaves.push(self.construct(
-                        &fields,
-                        1,
-                        vec![Term::U64(key), Term::U64(value)],
-                    )?);
+                    }).collect::<Vec<_>>();
+                    let words = self.words(&words)?;
+                    self.construct(&id, 3, vec![Term::U64(text.len() as u64), words])?
                 }
-                let fields = self.tree(&fields, &leaves)?;
-                self.construct(&id, 5, vec![fields])?
-            }
-        };
-        let index = self.nodes.len() as u64;
-        self.nodes.push(node);
-        Ok(index)
+                Work::Visit(Value::Array(xs), depth) => {
+                    if xs.len() >= self.left.saturating_sub(pending.len()) {
+                        return Err("source syntax term budget exhausted".into());
+                    }
+                    pending.push(Work::Array(refs.len()));
+                    pending.extend(xs.iter().rev().map(|x| Work::Visit(x, depth + 1)));
+                    continue;
+                }
+                Work::Visit(Value::Object(xs), depth) => {
+                    if xs.len().saturating_mul(2) >= self.left.saturating_sub(pending.len()) {
+                        return Err("source syntax term budget exhausted".into());
+                    }
+                    pending.push(Work::Object(refs.len()));
+                    let mut sorted = xs.iter().collect::<Vec<_>>();
+                    sorted.sort_by(|a, b| a.0.cmp(b.0));
+                    for (key, value) in sorted.into_iter().rev() {
+                        pending.push(Work::Visit(value, depth + 1));
+                        pending.push(Work::Text(key));
+                    }
+                    continue;
+                }
+                Work::Array(start) => {
+                    let words = self.words(&refs[start..])?;
+                    refs.truncate(start);
+                    self.construct(&id, 4, vec![words])?
+                }
+                Work::Object(start) => {
+                    let mut leaves = vec![];
+                    for pair in refs[start..].chunks_exact(2) {
+                        leaves.push(self.construct(
+                            &fields, 1, vec![Term::U64(pair[0]), Term::U64(pair[1])],
+                        )?);
+                    }
+                    refs.truncate(start);
+                    let tree = self.tree(&fields, &leaves)?;
+                    self.construct(&id, 5, vec![tree])?
+                }
+            };
+            refs.push(self.nodes.len() as u64);
+            self.nodes.push(node);
+        }
+        refs.pop().ok_or_else(|| "empty source syntax image".into())
     }
 }
 fn roles(r: &Roles) -> LangResult<()> {
@@ -203,15 +226,18 @@ fn roles(r: &Roles) -> LangResult<()> {
 /// Expected literal definition; no producer controls the source or typed tree.
 pub fn definition(actions: &CheckedActions, r: &Roles) -> LangResult<Declaration> {
     roles(r)?;
-    let module: Value =
-        serde_json::from_slice(&actions.module().bytes()?).map_err(|e| e.to_string())?;
-    let actions: Value = serde_json::from_slice(&actions.bytes()?).map_err(|e| e.to_string())?;
-    let value = serde_json::json!({"schema":1,"semantics":SEMANTICS,"module":module,"typed_actions":actions});
+    let module = actions.module().json()?;
+    let actions: Value = crate::bounded_json::decode_source(&actions.bytes()?)?;
+    let mut value = serde_json::json!({"schema":1,"semantics":SEMANTICS});
+    value["module"] = module;
+    value["typed_actions"] = actions;
     let bytes = serde_json::to_vec(&value).map_err(|e| e.to_string())?;
     if bytes.len() > crate::core::MAX_BYTES * 2 {
         return Err("source syntax image byte limit".into());
     }
-    let body = image(&value, r)?;
+    // The outer image adds one level to the two independently bounded
+    // components. Keep the term count and kernel depth checks unchanged.
+    let body = encode_image(&value, r, crate::bounded_json::SOURCE_DEPTH + 1)?;
     Ok(Declaration::Function {
         params: vec![],
         result: Sort::Data(r.image.clone()),
@@ -219,13 +245,14 @@ pub fn definition(actions: &CheckedActions, r: &Roles) -> LangResult<Declaration
         recursive: None,
     })
 }
-fn image(value: &Value, r: &Roles) -> LangResult<Term> {
+fn encode_image(value: &Value, r: &Roles, max_depth: usize) -> LangResult<Term> {
     let mut encoder = Encoder {
         roles: r,
+        max_depth,
         nodes: vec![],
         left: MAX_TERMS,
     };
-    let root = encoder.node(value, 0)?;
+    let root = encoder.node(value)?;
     let nodes = std::mem::take(&mut encoder.nodes);
     let leaves = nodes
         .into_iter()
@@ -343,7 +370,7 @@ mod tests {
         for n in [0, 1, 2, 3, 7, 8, 9, 63, 64, 65, 255, 256, 257] {
             let value = serde_json::json!({"text":"\u{0}🙂é\r\n", "maximum":u64::MAX,
                 "empty":{}, "booleans":[true,false,null], "ordered":(0..n).collect::<Vec<u64>>()});
-            let term = image(&value, &roles).unwrap();
+            let term = encode_image(&value, &roles, 128).unwrap();
             assert_eq!(decode(&term), value);
             // The immutable database's existing depth bound must accept the encoding.
             crate::registry::canonical(&term).unwrap();
@@ -386,15 +413,15 @@ mod tests {
     fn bounded_invalid_values_fail_without_relaxing_kernel_limits() {
         let roles = roles();
         for invalid in [serde_json::json!(-1), serde_json::json!(1.5)] {
-            assert!(image(&invalid, &roles).is_err());
+            assert!(encode_image(&invalid, &roles, 128).is_err());
         }
         let wide = Value::Array(vec![Value::Null; 30_000]);
-        assert!(image(&wide, &roles).unwrap_err().contains("budget"));
+        assert!(encode_image(&wide, &roles, 128).unwrap_err().contains("budget"));
         let mut deep = Value::Null;
         for _ in 0..130 {
             deep = Value::Array(vec![deep]);
         }
-        assert!(image(&deep, &roles).unwrap_err().contains("depth"));
+        assert!(encode_image(&deep, &roles, 128).unwrap_err().contains("depth"));
     }
 }
 /// Private witness authenticates complete code data. It does not bind an

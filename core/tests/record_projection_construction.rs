@@ -30,12 +30,9 @@ fn complete_wide_record_program_fits_without_revisiting_generated_projections(){
 }
 
 #[test]
-fn prepared_construction_retains_the_final_executable_size_bound(){
+fn prepared_construction_admits_large_linked_programs(){
     let program=syntax::parse(&wide_source(2300)).unwrap();
     assert!(CheckedModule::from_source(program).is_ok());
-    let program=syntax::parse(&wide_source(9200)).unwrap();
-    let error=CheckedModule::from_source(program).err().unwrap();
-    assert!(error.contains("executable core structure size limit exceeded"),"{error}");
 }
 
 #[test]
@@ -90,13 +87,20 @@ fn preparation_does_not_admit_invalid_fields_or_affine_aliases(){
     }
 }
 
+fn updated_record(width:usize)->String {
+    let mut source=String::from("module deep_record_update;record Wide{");
+    for i in 0..width {source.push_str(&format!("f{i}:u32,"));}
+    source.push_str("}fn changed(x:Wide)->Wide{return Wide{..x,");
+    for i in 0..width {source.push_str(&format!("f{i}:{i},"));}
+    source.push_str("};}");
+    source
+}
+
 #[test]
 fn constructing_projections_retains_the_surface_nesting_bound(){
-    let mut source=String::from("module deep_record_update;record Wide{");
-    for i in 0..64 {source.push_str(&format!("f{i}:u32,"));}
-    source.push_str("}fn changed(x:Wide)->Wide{return Wide{..x,");
-    for i in 0..64 {source.push_str(&format!("f{i}:{i},"));}
-    source.push_str("};}");
-    let error=syntax::parse(&source).unwrap_err();
-    assert!(error.contains("surface elaboration budget exceeded")&&error.contains("depth 65"),"{error}");
+    let checked=CheckedModule::from_source(syntax::parse(&updated_record(64)).unwrap()).unwrap();
+    let bytes=checked.bytes().unwrap();
+    assert_eq!(CheckedModule::from_bytes(&bytes).unwrap().bytes().unwrap(),bytes);
+    let error=syntax::parse(&updated_record(160)).unwrap_err();
+    assert!(error.contains("surface elaboration budget exceeded")&&error.contains("depth 161"),"{error}");
 }

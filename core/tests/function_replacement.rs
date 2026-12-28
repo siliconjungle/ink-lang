@@ -54,7 +54,7 @@ fn request(a: &CheckedModule, b: &CheckedModule, names: &[&str]) -> FunctionRepl
     objects.extend(after.objects.clone());
     FunctionReplacement {
         schema: 1, semantics: FUNCTION_SEMANTICS.into(), input_core_sha256: a.identity().unwrap(),
-        selected: serde_json::from_slice(&b.bytes().unwrap()).unwrap(),
+        selected: b.json().unwrap(),
         knowledge: bundle(objects),
         proofs: names.into_iter().map(|name| {
             let args = before.functions[&name].params.iter()
@@ -245,4 +245,29 @@ fn mutable_graph_projection_matches_owned_source_execution() {
             assert_eq!(context.evaluate(&[],&invocation).unwrap(),list(&f.result,&expected));
         }
     }
+}
+
+#[test]
+fn deep_callback_survives_a_separately_proved_function_replacement() {
+    let n = ink_core::core::MAX_EXPRESSION_DEPTH - 2;
+    let nested = format!("{}v{}", "identity(".repeat(n), ")".repeat(n));
+    let a = module(&format!("module deep;
+        fn identity(x:u32)->u32{{return x;}}
+        fn run(x:u32)->u32{{return identity(x);}}
+        fn later(xs:List<u32>)->List<u32>{{return xs.map(fn(v)=>{nested});}}"));
+    let b = selected(&a, Expr::Var("x".into()));
+    let packet = planning::Package {
+        schema: 1, semantics: planning::SEMANTICS.into(), input_core_sha256: a.identity().unwrap(),
+        steps: vec![planning::Step::Functions(request(&a, &b, &["run"]))],
+    };
+    let bytes = planning::canonical(&packet).unwrap();
+    assert_eq!(planning::wire_identity(&bytes).unwrap(), planning::identity(&packet).unwrap());
+    let mut decoded = planning::from_bytes(&bytes).unwrap();
+    let checked = planning::check(&a, &decoded).unwrap();
+    assert_eq!(checked.module().bytes().unwrap(), b.bytes().unwrap());
+    // The transport allowance must not make any additional edit admissible.
+    let planning::Step::Functions(change) = &mut decoded.steps[0] else { unreachable!() };
+    let callback = &mut change.selected["program"]["functions"][2]["body"]["Method"][2][0];
+    callback["Lambda"][1] = serde_json::json!({"Num":1});
+    assert!(planning::check(&a, &decoded).unwrap_err().contains("exactly every changed function proof"));
 }
