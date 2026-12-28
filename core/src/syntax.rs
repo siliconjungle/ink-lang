@@ -486,7 +486,9 @@ impl Parser {
     fn expr(&mut self, min: u8) -> LangResult<Expr> {
         let begin = self.at;
         self.depth += 1;
-        if self.depth > 128 {
+        // The core counts expression edges from zero. Here the function
+        // block and the root expression have already taken two frames.
+        if self.depth > crate::core::MAX_EXPRESSION_DEPTH + 2 {
             return Err(self.err("expression nesting limit exceeded"));
         }
         let mut lhs = if self.ordered_query_start() {
