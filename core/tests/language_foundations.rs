@@ -344,6 +344,7 @@ fn word_operations_are_total_and_reject_non_words() {
 fn local_mutation_and_finite_iteration_preserve_scope_and_order() {
     let source = r#"module loops;
       fn nested()->u32{var x:u32=0;for i in 0..3{for j in 0..2{x=x+i+j;}}return x;}
+      fn early()->u32{var x:u32=9;for i in 0..3{return i;}return x;}
       fn bounded(n:u32)->u32{var x:u32=0;while x<n limit 4{x=x+1;}return x;}
       fn range()->u32{var total:u32=0;for i in 2..5{total=total+i;}return total;}
       fn ordered(xs:List<u32>)->u32{var total:u32=0;for x in xs{total=total*10+x;}return total;}
@@ -358,6 +359,7 @@ fn local_mutation_and_finite_iteration_preserve_scope_and_order() {
       query changed(c:Bool)->u32{var x:u32=7;if c {x=9;let x=99;}return x;}
     "#;
     assert_eq!(pure(source, "nested", json!([])), json!(9));
+    assert_eq!(pure(source, "early", json!([])), json!(0));
     for (n, want) in [(0, 0), (2, 2), (9, 4)] {
         assert_eq!(pure(source, "bounded", json!([n])), json!(want));
     }
@@ -390,7 +392,7 @@ fn local_mutation_and_finite_iteration_preserve_scope_and_order() {
         "module bad;fn f()->u32{let x=0;x=1;return x;}",
         "module bad;fn f()->u32{var x=0;return x;}",
         "module bad;fn f()->u32{var x:u32=0;for i in 0..65537{x=x+i;}return x;}",
-        "module bad;fn f()->u32{var x:u32=0;for i in 0..3{return i;}return x;}",
+        "module bad;fn f()->u32{var x:u32=0;for i in 0..3{return false;}return x;}",
         "module bad;fn f()->u32{var x:u32=0;for i in 0..3{i=1;}return x;}",
     ] {
         assert!(

@@ -163,7 +163,7 @@ fn planning_state(
     checked: &verified_language::planning::CheckedPlan,
 ) -> LangResult<serde_json::Value> {
     Ok(
-        serde_json::json!({"source":checked.module().identity()?,"core":serde_json::from_slice::<serde_json::Value>(&checked.module().bytes()?).map_err(|e|e.to_string())?,
+        serde_json::json!({"source":checked.module().identity()?,"core":checked.module().json()?,
         "representation":checked.representation().map(|r|r.request()),
         "definition_choices":checked.representation().map(|r|r.definition().choices()),
         "definitions":checked.representation().map(|r|r.definition().reachable_executable_declarations()).transpose()?,

@@ -96,18 +96,23 @@ continuations retain the concrete field/scope summary established at constructio
 and disappear before core admission. They reuse that summary instead of walking
 already constructed projections again. Unused synthetic names advance through
 the original reserved namespaces without allocating strings. Generated names, field order,
-ownership checks and the deepest generated nesting remain unchanged; the
-200,000-step elaboration and independent source/core bounds are retained. This
-is compiler construction machinery, not a program rewrite, layout choice or
-profitability decision.
+and ownership checks are preserved. Prepared projections consume the same
+elaboration depth budget as ordinary expressions. The general loader admits
+6,400,000 elaboration steps, with an independent checked-program budget.
 
 The complete `record_preparation` CPU comparison covers reserved-name collisions,
 raw F32 values, ordered action operands/events, affine record fields and rollback,
 including 64 calls and portable restores on reference, native, JavaScript and
-Rust Wasm. Deep construction still rejects at the existing nesting bound, and
-the 2,300-function wide-record control still rejects at the final core structure
-bound. Passing compiler checks or preserving earlier emitted game bytes does
-not establish whole-application behavior or performance.
+Rust Wasm. The 2,300-function wide-record control now fits. The checker limits
+the executable structure to 8,192,000 steps across all linked declarations.
+
+Elaboration accepts depths through 160. Executable expressions accept 96
+edges. Up to 96 leading local bindings can precede a function body, with at
+least 24 expression edges available to the final value. Type and statement
+nesting each retain their own 32-level bound. Source packets have a separate
+byte and JSON depth check before decoding. A plain local record named
+`Result` can coexist with the generic `Result<T,E>`. The angle brackets
+select the type constructor.
 
 Executable callbacks accept `fn(a,b)=>a+b` and signatures `fn(T,T)->T`, as do
 external laws. They elaborate to existing curried lambdas. Callback templates
@@ -158,6 +163,12 @@ fn bounded(n:u32)->u32 {
     while x<n limit 4 { x=x+1; }
     return x;
 }
+fn firstLarge(xs:List<u32>)->Option<u32> {
+    for value in xs {
+        if value>12 {return Some(value);}
+    }
+    return None;
+}
 ```
 
 `var` requires an explicit type. Assignment elaborates to a new lexical binding;
@@ -168,9 +179,14 @@ step and executes at most its literal limit. Reaching the limit continues with
 its current state even if the condition remains true; it is not a termination
 claim or an error. Limit zero never executes a step.
 
-Loops carry at most 16 visible mutable locals in a generated record. Buffers and
-maps retain affine checking. Loop bodies cannot return or emit. Effectful action
-loops remain unsupported; actions can call a pure finite helper.
+Pure list, range and bounded `while` loops can return from the enclosing
+function. The first return skips later steps, condition tests and the
+function continuation, including through nested loops. On fallthrough the
+continuation sees the updated locals. Loops carry at most 16 visible mutable
+locals in a generated record. Buffers and maps retain affine checking.
+An early result must fit an immutable `Option`, so freeze a returned buffer
+to a list first. Pure loops cannot emit events. Actions can call a finite
+pure helper.
 
 `foldl` and `foldr` accept independent item and accumulator types, including owned
 accumulator state. Their callback order is `fn(item)=>fn(accumulated)=>body`;
@@ -203,8 +219,12 @@ capabilities to a caller. See `core/tests/projected_arrays.rs`,
 Pure unary function parameters use `fn(T)->U`. A call supplies a literal lambda
 or a named pure function. Bounded hygienic specialisation emits ordinary checked
 bindings and callbacks; there is no runtime function carrier or indirect call.
-Immutable captures are supported. Captured temporary owners, effectful callbacks,
-escaping closures and functions returning callable values are rejected.
+Synchronous `List.map` and `map_indexed` callbacks may pass a captured
+map or a map field to a helper that only observes that parameter. The
+checker follows forwarding calls and rejects mutation, escape or conflicting
+moves. Ordinary calls outside those callbacks still transfer ownership.
+Effectful callbacks, escaping closures and functions returning callable
+values are rejected.
 
 ## External collection libraries and laws
 
