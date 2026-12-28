@@ -105,8 +105,14 @@ impl SurfaceProgram {
         // Parsed modules have already resolved their own lexical calls. This
         // also covers source-law tools that construct a surface program directly.
         crate::contracts::collections::resolve(&mut self.program)?;
-        let occupied = surface_names(&self.program, name_visits)?;
-        let reserved_fresh = occupied.iter().filter_map(|name| fresh_serial(name)).collect();
+        // Hygiene only queries serials of generated names. Observe all the
+        // same nodes, but avoid cloning and sorting unrelated identifiers.
+        let mut reserved_fresh = BTreeSet::new();
+        visit_surface_names(&self.program, name_visits, |name| {
+            if let Some(serial) = fresh_serial(name) {
+                reserved_fresh.insert(serial);
+            }
+        })?;
         let wide_arithmetic=crate::float64::needed(&self.program)
             || self.aliases.values().any(crate::float64::type_needed)
             || self.applications.values().any(|(_,ts)|ts.iter().any(crate::float64::type_needed))
@@ -132,7 +138,6 @@ impl SurfaceProgram {
             instance_bases: BTreeMap::new(),
             constant_parameters: self.constant_parameters,
             arrays: BTreeMap::new(),
-            occupied,
             reserved_fresh,
             abstract_records: self.abstract_records,
             access_origins: self.access_origins,
@@ -451,7 +456,6 @@ struct Elaborator<'a> {
     instance_bases: BTreeMap<String, String>,
     constant_parameters: BTreeMap<String, BTreeSet<String>>,
     arrays: BTreeMap<String, (Type, u32)>,
-    occupied: BTreeSet<String>,
     reserved_fresh: BTreeSet<usize>,
     abstract_records: BTreeMap<String, String>,
     access_origins: BTreeMap<String, String>,
@@ -469,7 +473,7 @@ impl Elaborator<'_> {
     // an expression walk. Advance their historical naming sequence in one
     // bounded range pass, without allocating unused strings/names. Generated
     // prefixes are monotonically allocated; only original source names can
-    // reserve a future serial. Ordinary fresh_prefix still checks occupancy.
+    // reserve a future serial. Both allocation paths consult the same set.
     fn skip_fresh_prefixes(&mut self, count: usize) -> LangResult<()> {
         let mut end = self.fresh.checked_add(count).ok_or("surface fresh-name overflow")?;
         for serial in self.reserved_fresh.range(self.fresh..) {
@@ -480,20 +484,14 @@ impl Elaborator<'_> {
         Ok(())
     }
     fn fresh_prefix(&mut self) -> String {
-        loop {
-            let prefix = format!("__ink_surface_{}", self.fresh);
+        // The serial only advances. A name we generated earlier (including
+        // its suffixed bindings) can never conflict with a future serial.
+        while self.reserved_fresh.contains(&self.fresh) {
             self.fresh += 1;
-            // occupied is ordered: the prefix itself or the first name after
-            // "{prefix}_" decides whether any occupied name starts with it.
-            let scoped = format!("{prefix}_");
-            if self.occupied.contains(&prefix)
-                || self.occupied.range(scoped.clone()..).next().is_some_and(|n| n.starts_with(&scoped))
-            {
-                continue;
-            }
-            self.occupied.insert(prefix.clone());
-            return prefix;
         }
+        let serial = self.fresh;
+        self.fresh += 1;
+        format!("__ink_surface_{serial}")
     }
     fn step(&mut self, depth: usize) -> LangResult<()> {
         if depth > MAX_ELABORATION_DEPTH || self.work == 0 {
@@ -1947,37 +1945,40 @@ fn constant(t: &Type) -> Option<u32> {
     }
 }
 
-fn surface_names(p: &Program, mut remaining: usize) -> LangResult<BTreeSet<String>> {
+fn visit_surface_names(
+    p: &Program,
+    mut remaining: usize,
+    mut visit: impl FnMut(&str),
+) -> LangResult<()> {
     // Literal leaves cannot reserve an identifier. Do not enqueue them for a
     // second visit; ordinary elaboration/checking still processes every value.
     // All name-bearing forms and their children retain the existing bound.
     fn push<'a>(work:&mut Vec<&'a Expr>,e:&'a Expr){
         if !matches!(e,Expr::Num(_)|Expr::Float(_)|Expr::Double(_)|Expr::Bool(_)|Expr::String(_)|Expr::Unit){work.push(e);}
     }
-    let mut names = BTreeSet::new();
     let mut expressions = vec![];
     let mut statements = vec![];
     for f in &p.functions {
-        names.insert(f.name.clone());
+        visit(&f.name);
         for (n, _) in &f.params {
-            names.insert(n.clone());
+            visit(n);
         }
         push(&mut expressions,&f.body);
     }
     for a in &p.actions {
-        names.insert(a.name.clone());
+        visit(&a.name);
         for (n, _) in &a.params {
-            names.insert(n.clone());
+            visit(n);
         }
         statements.extend(&a.body);
     }
     for d in p.states.iter().chain(&p.keeps) {
-        names.insert(d.name.clone());
+        visit(&d.name);
         push(&mut expressions,&d.value);
     }
     for r in &p.rules {
         for (n, _) in &r.params {
-            names.insert(n.clone());
+            visit(n);
         }
         push(&mut expressions,&r.from);
         push(&mut expressions,&r.to);
@@ -1988,7 +1989,7 @@ fn surface_names(p: &Program, mut remaining: usize) -> LangResult<BTreeSet<Strin
             .ok_or("surface node budget exceeded")?;
         match s {
             Statement::Let(n, _, e) | Statement::Emit(n, e) => {
-                names.insert(n.clone());
+                visit(n);
                 push(&mut expressions,e);
             }
             Statement::Return(e) | Statement::Expr(e) => push(&mut expressions,e),
@@ -2005,21 +2006,21 @@ fn surface_names(p: &Program, mut remaining: usize) -> LangResult<BTreeSet<Strin
             .ok_or("surface node budget exceeded")?;
         match e {
             Expr::Var(n) => {
-                names.insert(n.clone());
+                visit(n);
             }
             Expr::Let(n, _, a, b) => {
-                names.insert(n.clone());
+                visit(n);
                 push(&mut expressions,a);
                 push(&mut expressions,b);
             }
             Expr::Lambda(n, b) => {
-                names.insert(n.clone());
+                visit(n);
                 push(&mut expressions,b);
             }
             Expr::Neg(x) | Expr::Try(x) | Expr::Field(x, _) => push(&mut expressions,x),
             Expr::Binary(_, a, b) => {push(&mut expressions,a);push(&mut expressions,b);},
             Expr::Call(n, args) => {
-                names.insert(n.clone());
+                visit(n);
                 for a in args{push(&mut expressions,a);}
             }
             Expr::Method(x, _, args) => {
@@ -2027,13 +2028,13 @@ fn surface_names(p: &Program, mut remaining: usize) -> LangResult<BTreeSet<Strin
                 for a in args{push(&mut expressions,a);}
             }
             Expr::Record(n, fields) => {
-                names.insert(n.clone());
+                visit(n);
                 for (_,e)in fields{push(&mut expressions,e);}
             }
             _ => (),
         }
     }
-    Ok(names)
+    Ok(())
 }
 
 
@@ -2107,14 +2108,40 @@ mod tests {
         p.functions[0].params=vec![("parameter".into(),Type::U32)];
         p.functions[0].body=Expr::Call("callee".into(),args);
         let expected=["entry_0","parameter","callee","__ink_surface_1","__ink_surface_2_base","local","__ink_surface_3","lambda_body","negated","tried","receiver","left","right","list","argument","RecordType","field_value"].into_iter().map(str::to_owned).collect();
-        assert_eq!(surface_names(&p, MAX_NAME_VISITS).unwrap(),expected);
+        let mut names = BTreeSet::new();
+        visit_surface_names(&p, MAX_NAME_VISITS, |name| { names.insert(name.to_owned()); }).unwrap();
+        assert_eq!(names, expected);
+    }
+
+    #[test]
+    fn serials_reserve_exact_names_and_underscore_suffixes_only() {
+        let mut names: Vec<_> = ["__ink_surface_00", "__ink_surface_07_more",
+            "__ink_surface_02_", "__ink_surface_+4", "__ink_surface_",
+            "__ink_surface_8x", "before__ink_surface_9", "__ink_surface_10_",
+            "__ink_surface_999999999999999999999999999999"]
+            .into_iter().map(str::to_owned).collect();
+        for k in (1..4096).step_by(3) {
+            names.push(format!("__ink_surface_{k}"));
+        }
+        for k in (5..4096).step_by(7) {
+            names.push(format!("__ink_surface_{k}_argument_9"));
+        }
+        let reserved: BTreeSet<_> = names.iter().filter_map(|s| fresh_serial(s)).collect();
+        let occupied: BTreeSet<_> = names.into_iter().collect();
+        for serial in 0..4097 {
+            let prefix = format!("__ink_surface_{serial}");
+            let scoped = format!("{prefix}_");
+            let conflict = occupied.contains(&prefix)
+                || occupied.range(scoped.clone()..).next().is_some_and(|s| s.starts_with(&scoped));
+            assert_eq!(reserved.contains(&serial), conflict, "{prefix}");
+        }
     }
 
     #[test]
     fn name_bearing_nodes_still_exhaust_the_collection_bound(){
         let mut p=large_surface(1).program;
         p.functions[0].body=Expr::Call("callee".into(),vec![Expr::Var("same_name".into());64]);
-        assert!(surface_names(&p,65).is_ok());
-        assert_eq!(surface_names(&p,64).unwrap_err(),"surface node budget exceeded");
+        assert!(visit_surface_names(&p,65, |_| {}).is_ok());
+        assert_eq!(visit_surface_names(&p,64, |_| {}).unwrap_err(),"surface node budget exceeded");
     }
 }
