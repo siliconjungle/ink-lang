@@ -20,6 +20,26 @@ fn run(body: &str, args: Value) -> Value {
 }
 
 #[test]
+fn value_blocks_keep_branch_and_callback_locals_in_scope() {
+    let source = r#"
+        record Build { drives:List<u32>, }
+        fn make(x:u32)->List<u32> {return [x+1];}
+        fn run(flag:Bool, x:u32)->List<u32> {
+            let part=if flag {
+                let x=x+2;
+                let drives:List<u32>=make(x);
+                Build{drives:drives}
+            } else {Build{drives:[x]}};
+            return part.drives.map(fn(n)=>{let x=n+x; let twice=x*2; twice});
+        }"#;
+    assert_eq!(run(source, json!([true, 3])), json!([18]));
+    assert_eq!(run(source, json!([false, 3])), json!([12]));
+    assert!(checked("fn run(f:Bool)->u32 {let a=if f {let b=2; b} else {3};return a+b;}").is_err());
+    assert!(checked("fn run()->u32 {return {let v:Bool=2; 0};}").is_err());
+    assert!(checked("fn run()->u32 {return {let v=1;};}").is_err());
+}
+
+#[test]
 fn mutable_locals_keep_initializer_types_through_loop_and_branch_scopes() {
     let source = r#"
         fn run(seats:List<u32>, chosen:u32)->u32 {

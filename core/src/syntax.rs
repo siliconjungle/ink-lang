@@ -508,6 +508,8 @@ impl Parser {
                 Box::new(self.expr(11)?),
                 Box::new(Expr::Bool(false)),
             )
+        } else if self.peek() == "{" {
+            self.branch_expression()?
         } else if self.eat("if") {
             let condition = self.expr(0)?;
             let yes = self.branch_expression()?;
@@ -1671,8 +1673,26 @@ impl Parser {
     }
     fn branch_expression(&mut self) -> LangResult<Expr> {
         self.expect("{")?;
-        let value = self.expr(0)?;
+        // Keep each initializer inside the selected arm. The same lexical
+        // Let nodes as a function body preserve shadowing, even in lambdas.
+        let mut bindings = Vec::new();
+        while self.eat("let") {
+            if bindings.len() >= 128 {
+                return Err(self.err("expression block binding limit exceeded"));
+            }
+            let name = self.name()?;
+            let annotation = if self.eat(":") { Some(self.ty()?) } else { None };
+            self.expect("=")?;
+            let init = self.expr(0)?;
+            self.expect(";")?;
+            bindings.push((name, annotation, init));
+        }
+        let mut value = self.expr(0)?;
         self.expect("}")?;
+        for (name, ty, init) in bindings.into_iter().rev() {
+            value = Expr::Let(name, ty.map(Box::new), Box::new(init), Box::new(value));
+        }
+        self.bounded_expression(&value)?;
         Ok(value)
     }
     fn match_expression(&mut self) -> LangResult<Expr> {
