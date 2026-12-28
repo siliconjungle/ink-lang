@@ -37,7 +37,10 @@ fn executable_structure_budget_covers_large_flat_modules_and_stays_bounded() {
 
     program.functions = functions(2_048);
     assert!(CheckedModule::from_source(program.clone()).is_ok());
-    program.functions = functions(8_192);
+    // The current cap is 8,192,000 nodes. With 256 entries per body,
+    // 8,192 definitions are well below it. Include one extra function
+    // even before accounting for the list and declaration nodes.
+    program.functions = functions(8_192_000 / 256 + 1);
     let error = CheckedModule::from_source(program).err().unwrap();
     assert!(error.contains("executable core structure size limit exceeded"));
 }

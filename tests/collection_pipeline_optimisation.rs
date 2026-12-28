@@ -96,10 +96,12 @@ fn pipeline_proofs_replay_and_rehashed_false_laws_fail() {
         );
     }
 }
-fn plan(m: &CheckedModule, dir: &Path, root: &Path) -> Package {
+fn plan(m: &CheckedModule, dir: &Path, root: &Path, prices: Option<&Path>) -> Package {
     fs::create_dir_all(dir).unwrap();
     fs::write(dir.join("core.json"), m.bytes().unwrap()).unwrap();
     let r = Command::new("python3")
+        .env("INK_KNOWLEDGE_ROOT", root)
+        .env("PYTHONPATH", Path::new(env!("CARGO_MANIFEST_DIR")).join("knowledge"))
         .args([
             "planner/plan.py",
             "--compiler",
@@ -111,6 +113,7 @@ fn plan(m: &CheckedModule, dir: &Path, root: &Path) -> Package {
         .arg(root.join("store/snapshot.json"))
         .arg("--knowledge-root")
         .arg(root)
+        .args(prices.into_iter().flat_map(|path| [Path::new("--cost-model"), path]))
         .args(["--budget", "1024", "--rounds", "32", "-o"])
         .arg(dir.join("selection.json"))
         .output()
@@ -127,20 +130,45 @@ fn database_only_selection_removes_pipelines_and_preserves_cpu_results() {
     let dir = root.join("build/collection-pipeline-selection");
     fs::create_dir_all(&dir).unwrap();
     let compiler = Sha256::digest(fs::read(env!("CARGO_BIN_EXE_ink")).unwrap());
+    // Keep the production search in the comparison, with its installed
+    // producers, current prices and full knowledge snapshot.
+    let live = plan(&m, &dir.join("live"), &root.join("knowledge"), None);
+    let live = optimisation::check(&m, &live).unwrap();
+
     let empty = dir.join("empty");
+    let fixture = dir.join("pipeline-laws");
+    let prices = dir.join("prices.json");
+    // Exercise every pipeline proof independently of evolving estimates of
+    // loop length and relative target performance. Charge each operation once.
+    fs::write(&prices, r#"{"schema":1,"operation_costs":{"estimate:loop_iterations":1}}"#).unwrap();
     let r = Command::new("python3")
         .env("PYTHONPATH", root.join("knowledge"))
         .args([
             "-c",
-            "import sys;from ink_knowledge import Store;Store.publish(sys.argv[1],[],{})",
+            // Installed producers can specialize folds even with no stored
+            // objects. Give both controls an empty producer catalogue. Only
+            // the selected control receives the checked pipeline fixture.
+            r#"
+from pathlib import Path
+import ink_knowledge, json, shutil, sys
+view = json.loads(Path('knowledge/store/collection-pipeline-view.json').read_text())
+for dest, entries in [(sys.argv[1], []), (sys.argv[2], view['objects'].values())]:
+    root = Path(dest)
+    ink_knowledge.Store.publish(root, entries, {})
+    package = root / 'ink_knowledge'
+    shutil.copytree(Path(ink_knowledge.__file__).parent, package, dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns('__pycache__'))
+    (package / 'producer-catalog.json').write_text('{"schema":1,"modules":[]}')
+"#,
         ])
         .arg(&empty)
+        .arg(&fixture)
         .output()
         .unwrap();
-    assert!(r.status.success());
-    let baseline = plan(&m, &dir.join("baseline"), &empty);
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let baseline = plan(&m, &dir.join("baseline"), &empty, Some(&prices));
     assert!(baseline.applications.is_empty());
-    let package = plan(&m, &dir.join("selected"), &root.join("knowledge"));
+    let package = plan(&m, &dir.join("selected"), &fixture, Some(&prices));
     let selected = optimisation::check(&m, &package).unwrap();
     let subject = optimisation::subject(selected.module()).unwrap();
     for f in &m.program().functions {
@@ -184,6 +212,7 @@ fn database_only_selection_removes_pipelines_and_preserves_cpu_results() {
     let mut expected = vec![];
     let mut add = |name: &str, args: Value, want: Value| {
         assert_eq!(run(&m, name, args.clone()), want, "baseline {name}");
+        assert_eq!(run(live.module(), name, args.clone()), want, "current search {name}");
         assert_eq!(
             run(selected.module(), name, args.clone()),
             want,
