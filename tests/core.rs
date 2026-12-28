@@ -111,15 +111,21 @@ fn core_rejects_unresolved_types_unsafe_identifiers_inline_rules_and_false_types
     let inline =
         syntax::parse("module t; rewrite r(x:u64){from x+0; to x; proof by arithmetic;}").unwrap();
     assert!(CheckedModule::from_source(inline).is_err());
-    let mut deep = pure();
-    for _ in 0..40 {
-        deep.functions[0].body = Expr::Binary(
-            "+".into(),
-            Box::new(deep.functions[0].body.clone()),
-            Box::new(Expr::Num(0)),
-        );
-    }
-    assert!(CheckedModule::from_source(deep).is_err());
+    // A leaf is at depth zero. Exercise the exact executable boundary,
+    // independently of the structure of a particular example's fold.
+    let nested = |depth| {
+        let mut p = pure();
+        p.functions[0].body = (0..depth).fold(Expr::Var("offset".into()), |body, _| {
+            Expr::Binary("+".into(), Box::new(body), Box::new(Expr::Num(0)))
+        });
+        p
+    };
+    let limit = verified_language::core::MAX_EXPRESSION_DEPTH;
+    let accepted = CheckedModule::from_source(nested(limit)).unwrap();
+    let bytes = accepted.bytes().unwrap();
+    assert_eq!(CheckedModule::from_bytes(&bytes).unwrap().bytes().unwrap(), bytes);
+    let reason = CheckedModule::from_source(nested(limit + 1)).err().unwrap();
+    assert!(reason.contains("executable core nesting limit exceeded"), "{reason}");
 }
 
 #[test]
