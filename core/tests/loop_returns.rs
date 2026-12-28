@@ -49,6 +49,51 @@ fn mutable_locals_keep_initializer_types_through_loop_and_branch_scopes() {
 }
 
 #[test]
+fn loop_return_spreads_a_local_after_a_conditional_empty_list() {
+    let source = r#"
+        record Turn { body:u32, events:List<u32>, }
+        fn members()->List<u32> {return [7];}
+        fn turn(xs:List<u32>)->Turn {return Turn{body:xs.at_or(0,1),events:[]};}
+        fn run(skips:List<Bool>)->Turn {
+            for skip in skips {
+                let sites=if skip {[]} else {members()};
+                let row=turn(sites);
+                if skip {return row;}
+                return Turn{..row,events:[row.body]};
+            }
+            return turn([9]);
+        }"#;
+    checked(&source.replace("let sites=", "let sites:List<u32>=")).unwrap();
+    assert_eq!(
+        run(source, json!([[false, true]])),
+        json!({"body":7,"events":[7]})
+    );
+    assert_eq!(
+        run(source, json!([[true, false]])),
+        json!({"body":1,"events":[]})
+    );
+    assert_eq!(run(source, json!([[]])), json!({"body":9,"events":[]}));
+}
+
+#[test]
+fn empty_list_conditionals_still_require_a_consistent_element_type() {
+    let source = r#"
+        fn run(skip:Bool, xs:List<u32>)->List<u32> {
+            let first=choose(skip,[],xs);
+            let second=choose(skip,xs,[]);
+            return first.concat(second);
+        }"#;
+    for skip in [true, false] {
+        assert_eq!(run(source, json!([skip, [4, 8]])), json!([4, 8]));
+    }
+    checked("fn run()->List<u32>{let xs:List<u32>=choose(true,[],[]);return xs;}").unwrap();
+    for arms in ["[],[]", "[],1", "[],[false]", "[false],[]"] {
+        let invalid = format!("fn run()->List<u32>{{let xs=choose(true,{arms});return xs;}}");
+        assert!(checked(&invalid).is_err(), "{arms}");
+    }
+}
+
+#[test]
 fn list_returns_first_match_or_resumes_with_updated_locals() {
     let source = r#"
         record Hit { found:Bool, total:u32, }

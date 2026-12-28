@@ -35,9 +35,13 @@ apply: an aborted change rolls back writes and staged events. A pure `Err` is a
 value. `count` infers exact `Int`; an explicitly expected `u64` remains supported.
 
 Statement `if`, early returns and lexical shadowing work in pure functions.
-Branch locals do not leak. Action local shadowing invalidates old presence facts;
-state capabilities and import namespaces cannot be shadowed. Expression bindings
-inside actions use resolved lexical slots, not a reconstructed evaluator.
+Branch locals do not leak. Action local shadowing invalidates old presence facts.
+Local values, parameters and callback arguments can shadow an import alias.
+For example, in `xs.map(fn(m)=>m.value)` the field belongs to the argument.
+Outside the callback, `m` still names the imported module. In `let m=m.make();`
+the initializer resolves the outer name. Top-level declarations still cannot
+collide with imports, and state capabilities retain their separate checks.
+Expression bindings inside actions use resolved lexical slots.
 
 ## Word operations
 

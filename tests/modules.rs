@@ -58,6 +58,41 @@ fn planned_rust_build_exports_source_qualified_types() {
 }
 
 #[test]
+fn local_import_shadowing_is_lexical_in_blocks_callbacks_and_loops() {
+    let dir = Path::new("build/module-lexical-imports");
+    fs::create_dir_all(dir).unwrap();
+    fs::write(dir.join("points.ink"), r#"
+        module points;
+        record Point { x:u32, }
+        fn make(n:u32)->Point {return Point{x:n};}
+        fn x(n:u32)->u32 {return n+1;}
+        fn pair(left:u32,right:u32)->u32 {return left+right;}
+    "#).unwrap();
+    fs::write(dir.join("main.ink"), r#"
+        module main;
+        import "points.ink" as p;
+        fn param(p:p.Point)->u32 {return p.x;}
+        fn run()->u32 {
+            let rows=[p.make(2),p.make(3)];
+            let mapped=rows.map(fn(p)=>param(p)+p.x);
+            let n=p.pair(mapped.at_or(1,0),p.x(2));
+            var total:u32=0;
+            for p in rows {total=total+p.x;}
+            if total==5 {
+                let p=p.make(n);
+                total=total+p.x;
+            }
+            return p.x(total);
+        }
+    "#).unwrap();
+    let program = modules::load(dir.join("main.ink")).unwrap().program;
+    CheckedModule::from_source(program.clone()).unwrap();
+    assert_eq!(
+        eval::call(&program, "run", vec![], &mut 10_000).unwrap(),
+        eval::Value::U32(15),
+    );
+}
+#[test]
 fn imported_callback_parameters_shadow_same_named_helpers() {
     let dir=Path::new("build/module-callback-shadowing");
     fs::create_dir_all(dir).unwrap();
@@ -335,8 +370,8 @@ fn imports_reject_cycles_unknown_exports_namespaces_and_module_collisions() {
             "has no declaration",
         ),
         (
-            "module a; import \"b.ink\" as b; fn x(b:u32)->u32{return b;}",
-            "shadows an import",
+            "module a; import \"b.ink\" as b; fn x(b:u32)->u32{return b;} fn z()->u32{return b.absent(0);}",
+            "has no declaration",
         ),
         (
             "module a; import \"b.ink\" as b; fn b(x:u32)->u32{return x;}",

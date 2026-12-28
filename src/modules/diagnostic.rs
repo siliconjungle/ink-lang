@@ -61,7 +61,7 @@ fn range(
         .map(|(name, linked)| (linked.clone(), name.clone()))
         .collect();
     let mut needle = failure.term.clone();
-    expr(&mut needle, &reversed, &BTreeSet::new(), &BTreeSet::new()).ok()?;
+    expr(&mut needle, &reversed, &BTreeSet::new());
     let Expanded {
         text,
         imports,

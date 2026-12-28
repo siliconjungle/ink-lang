@@ -526,8 +526,7 @@ fn expr(
     e: &mut Expr,
     names: &BTreeMap<String, String>,
     locals: &BTreeSet<String>,
-    aliases: &BTreeSet<String>,
-) -> LangResult<()> {
+) {
     match e {
         Expr::Var(n) => {
             if !locals.contains(n) {
@@ -539,101 +538,84 @@ fn expr(
                 renamed(n, names);
             }
             for a in args {
-                expr(a, names, locals, aliases)?;
+                expr(a, names, locals);
             }
         }
         Expr::Record(n, fields) => {
             renamed(n, names);
             for (_, v) in fields {
-                expr(v, names, locals, aliases)?;
+                expr(v, names, locals);
             }
         }
         Expr::Let(n, t, a, b) => {
-            if aliases.contains(n) {
-                return Err(format!("local binding {n} shadows an import namespace"));
-            }
             if let Some(t) = t {
                 ty(t, names);
             }
-            expr(a, names, locals, aliases)?;
+            expr(a, names, locals);
             let mut scope = locals.clone();
             scope.insert(n.clone());
-            expr(b, names, &scope, aliases)?;
+            expr(b, names, &scope);
         }
         Expr::Lambda(n, b) => {
-            if aliases.contains(n) {
-                return Err(format!("lambda binding {n} shadows an import namespace"));
-            }
             let mut scope = locals.clone();
             scope.insert(n.clone());
-            expr(b, names, &scope, aliases)?;
+            expr(b, names, &scope);
         }
         Expr::Binary(_, a, b) => {
-            expr(a, names, locals, aliases)?;
-            expr(b, names, locals, aliases)?;
+            expr(a, names, locals);
+            expr(b, names, locals);
         }
         Expr::Method(x, _, args) => {
-            expr(x, names, locals, aliases)?;
+            expr(x, names, locals);
             for a in args {
-                expr(a, names, locals, aliases)?;
+                expr(a, names, locals);
             }
         }
-        Expr::Neg(x) | Expr::Try(x) | Expr::Field(x, _) => expr(x, names, locals, aliases)?,
+        Expr::Neg(x) | Expr::Try(x) | Expr::Field(x, _) => expr(x, names, locals),
         _ => {}
     }
-    Ok(())
 }
 fn params(
     ps: &mut [(String, Type)],
     names: &BTreeMap<String, String>,
-    aliases: &BTreeSet<String>,
-) -> LangResult<BTreeSet<String>> {
+) -> BTreeSet<String> {
     let mut locals = BTreeSet::new();
     for (n, t) in ps {
-        if aliases.contains(n) {
-            return Err(format!("parameter {n} shadows an import namespace"));
-        }
         locals.insert(n.clone());
         ty(t, names);
     }
-    Ok(locals)
+    locals
 }
 fn statements(
     ss: &mut [Statement],
     names: &BTreeMap<String, String>,
     mut locals: BTreeSet<String>,
-    aliases: &BTreeSet<String>,
-) -> LangResult<()> {
+) {
     for s in ss {
         match s {
             Statement::Let(n, t, e) => {
-                if aliases.contains(n) {
-                    return Err(format!("local binding {n} shadows an import namespace"));
-                }
                 if let Some(t) = t {
                     ty(t, names);
                 }
-                expr(e, names, &locals, aliases)?;
+                expr(e, names, &locals);
                 locals.insert(n.clone());
             }
-            Statement::Return(e) | Statement::Expr(e) => expr(e, names, &locals, aliases)?,
+            Statement::Return(e) | Statement::Expr(e) => expr(e, names, &locals),
             Statement::Emit(n, e) => {
                 renamed(n, names);
-                expr(e, names, &locals, aliases)?;
+                expr(e, names, &locals);
             }
             Statement::If(c, a, b) => {
-                expr(c, names, &locals, aliases)?;
-                statements(a, names, locals.clone(), aliases)?;
-                statements(b, names, locals.clone(), aliases)?;
+                expr(c, names, &locals);
+                statements(a, names, locals.clone());
+                statements(b, names, locals.clone());
             }
         }
     }
-    Ok(())
 }
 fn link(
     mut p: Program,
     names: &BTreeMap<String, String>,
-    aliases: &BTreeSet<String>,
 ) -> LangResult<Program> {
     for n in &mut p.ids {
         renamed(n, names);
@@ -669,7 +651,7 @@ fn link(
     for b in p.states.iter_mut().chain(&mut p.keeps) {
         renamed(&mut b.name, names);
         ty(&mut b.ty, names);
-        expr(&mut b.value, names, &BTreeSet::new(), aliases)?;
+        expr(&mut b.value, names, &BTreeSet::new());
     }
     let measures = std::mem::take(&mut p.termination.measures);
     for (mut name, mut measure) in measures {
@@ -680,33 +662,33 @@ fn link(
             .ok_or("termination function missing during linking")?;
         let locals = f.params.iter().map(|(n, _)| n.clone()).collect();
         renamed(&mut name, names);
-        expr(&mut measure, names, &locals, aliases)?;
+        expr(&mut measure, names, &locals);
         p.termination.measures.insert(name, measure);
     }
     for f in &mut p.functions {
         renamed(&mut f.name, names);
-        let locals = params(&mut f.params, names, aliases)?;
+        let locals = params(&mut f.params, names);
         ty(&mut f.result, names);
-        expr(&mut f.body, names, &locals, aliases)?;
+        expr(&mut f.body, names, &locals);
     }
     for a in &mut p.actions {
         renamed(&mut a.name, names);
-        let locals = params(&mut a.params, names, aliases)?;
+        let locals = params(&mut a.params, names);
         ty(&mut a.result, names);
         for n in a.reads.iter_mut().chain(&mut a.writes).chain(&mut a.emits) {
             renamed(n, names);
         }
-        statements(&mut a.body, names, locals, aliases)?;
+        statements(&mut a.body, names, locals);
     }
     for r in &mut p.rules {
         renamed(&mut r.name, names);
-        let locals = params(&mut r.params, names, aliases)?;
-        expr(&mut r.from, names, &locals, aliases)?;
-        expr(&mut r.to, names, &locals, aliases)?;
+        let locals = params(&mut r.params, names);
+        expr(&mut r.from, names, &locals);
+        expr(&mut r.to, names, &locals);
     }
     for spec in &mut p.contracts.specifications {
         renamed(&mut spec.name, names);
-        let mut locals = params(&mut spec.params, names, aliases)?;
+        let mut locals = params(&mut spec.params, names);
         ty(&mut spec.result, names);
         for n in spec
             .reads
@@ -717,11 +699,11 @@ fn link(
             renamed(n, names);
         }
         for e in &mut spec.requires {
-            expr(e, names, &locals, aliases)?;
+            expr(e, names, &locals);
         }
         locals.insert("result".into());
         for e in &mut spec.ensures {
-            expr(e, names, &locals, aliases)?;
+            expr(e, names, &locals);
         }
     }
     let invariants = std::mem::take(&mut p.contracts.value_invariants);
@@ -731,8 +713,7 @@ fn link(
             &mut predicate,
             names,
             &BTreeSet::from(["value".into()]),
-            aliases,
-        )?;
+        );
         p.contracts.value_invariants.insert(name, predicate);
     }
     for imp in &mut p.contracts.implementations {
@@ -740,7 +721,7 @@ fn link(
         renamed(&mut imp.specification, names);
     }
     for e in &mut p.contracts.invariants {
-        expr(e, names, &BTreeSet::new(), aliases)?;
+        expr(e, names, &BTreeSet::new());
     }
     for n in &mut p.contracts.private_states {
         renamed(n, names);
@@ -883,7 +864,6 @@ type Replacements = Vec<(usize, usize, usize, usize)>;
 struct Expanded {
     text: String,
     imports: BTreeSet<String>,
-    aliases: BTreeSet<String>,
     mapping: Replacements,
 }
 struct Loader<'a> {
@@ -1044,9 +1024,10 @@ impl Loader<'_> {
                 imported_records.insert(self.linked[dep][n].clone());
             }
         }
+        let local = bindings::local_receivers(&node.tokens, &aliases);
         // Scan once per source, not once per import.
         for (position, window) in node.tokens.windows(3).enumerate() {
-            if window[1].text != "." {
+            if window[1].text != "." || local.contains(&position) {
                 continue;
             }
             let Some(&(end, dep)) = bindings.get(window[0].text.as_str()) else {
@@ -1103,11 +1084,11 @@ impl Loader<'_> {
             end = finish;
         }
         text.push_str(&node.text[end..]);
-        Ok(Expanded { text, imports: imported_records, aliases, mapping })
+        Ok(Expanded { text, imports: imported_records, mapping })
     }
     fn program(&self, index: usize, observe: Option<&mut ink_core::origins::Origins>) -> LangResult<SurfaceProgram> {
         let node = &self.nodes[index];
-        let Expanded { text, imports: imported_records, aliases, mapping } = self.expand(index)?;
+        let Expanded { text, imports: imported_records, mapping } = self.expand(index)?;
         let mut written = None;
         let mut parsed = if observe.is_some() {
             parse_with_origins(&text, imported_records).map(|(surface, ranges)| {
@@ -1126,7 +1107,7 @@ impl Loader<'_> {
             parsed.mark_accesses_avoiding(occupied)?;
         }
         let raw = written.map(|w| (w, parsed.program.clone()));
-        parsed.program = link(parsed.program, &self.linked[index], &aliases)
+        parsed.program = link(parsed.program, &self.linked[index])
             .map_err(|e| format!("{}: {e}", node.path.display()))?;
         if let (Some(origins), Some((written, raw))) = (observe, raw) {
             let scopes = node.declarations.iter().enumerate().map(|(i, d)| {
@@ -1259,6 +1240,8 @@ fn positioned_diagnostic(node: &Node, offset: usize, message: &str) -> String {
         node.path.display()
     )
 }
+#[path = "modules/bindings.rs"]
+mod bindings;
 #[path = "modules/diagnostic.rs"]
 mod diagnostic;
 // The semantic checker remains authoritative. On failure, repeat its public
