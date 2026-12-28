@@ -2,6 +2,14 @@
   "schema": 1,
   "keep": [
     {
+      "path": "core/src/snapshot.rs",
+      "reason": "Portable state layout and bounded schema expansion."
+    },
+    {
+      "path": "core/tests/snapshot_budget.rs",
+      "reason": "Reproduces exact and excessive portable application schema sizes."
+    },
+    {
       "path": "hosts/render/instances.mjs",
       "reason": "Graphics pipeline selection, shader emission or ordered rendering support."
     },

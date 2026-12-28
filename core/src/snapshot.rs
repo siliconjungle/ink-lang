@@ -7,7 +7,10 @@ use crate::{
 use sha2::{Digest, Sha256};
 /// Schema nodes per layout. Records are expanded at each use, so a chain of
 /// records that each use the next twice would otherwise grow exponentially.
-const MAX_SCHEMA_NODES: usize = 100_000;
+/// One shared budget across keys, values and events. A large application can
+/// legitimately exceed 100k nodes when several tables use the same records.
+/// Bound the expanded tree, including repeated fields and enum variants.
+const MAX_SCHEMA_NODES: usize = 256 * 1024;
 struct Expansion<'a> {
     p: &'a Program,
     stack: Vec<String>,
