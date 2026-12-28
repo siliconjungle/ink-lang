@@ -121,3 +121,37 @@ fn checked_helper_preconditions_retain_complete_arguments_and_cycles_fail_closed
         vec![record(&[("detail", Demand::All)])]
     );
 }
+
+#[test]
+fn indexed_helper_resolution_is_local_to_each_program_and_walk() {
+    let helpers = (0..32)
+        .map(|i| format!("fn ignore{i}()->u32{{return {i};}}"))
+        .collect::<String>();
+    let left = module(&format!(
+        "{helpers}fn get(d:Detail)->u32{{return d.key;}}
+         fn top(r:Row)->u32{{return get(r.detail);}}
+         fn flat(d:Detail)->u32{{return get(d);}}"
+    ));
+    let right = module(&format!(
+        "{helpers}fn get(d:Detail)->f32{{return d.value;}}
+         fn top(r:Row)->f32{{return get(r.detail);}}
+         fn flat(d:Detail)->f32{{return get(d);}}"
+    ));
+    let check = |m: &CheckedModule, field: &str| {
+        let p = m.program();
+        let flat = ink_core::declarations::function(p, "flat").unwrap();
+        assert_eq!(
+            input_demand::fields(flat, p),
+            vec![Some([field.to_owned()].into_iter().collect())]
+        );
+        assert_eq!(
+            demand(m, "top"),
+            vec![record(&[("detail", record(&[(field, Demand::All)]))])]
+        );
+    };
+    ink_core::declarations::indexed(left.program(), || {
+        check(&left, "key");
+        check(&right, "value");
+        check(&left, "key");
+    });
+}
