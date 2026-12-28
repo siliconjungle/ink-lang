@@ -718,6 +718,16 @@ fn infer_call(e: &Expr, env: &Env, p: &Program, want: Option<&Type>) -> LangResu
                 return Err("choose expects three arguments".into());
             }
             infer_as(&args[0], env, p, &Type::Bool)?;
+            // An empty first arm contributes no element type. Without an
+            // enclosing type, check the other arm first, just as a trailing
+            // empty list would use the type of the leading arm. Only the
+            // checking order changes. Evaluation still uses the original arms.
+            if want.is_none()
+                && matches!(&args[1], Expr::Call(n, items) if n == "list" && items.is_empty())
+            {
+                let ty = infer(&args[2], env, p)?;
+                return infer_as(&args[1], env, p, &ty);
+            }
             let context = want
                 .cloned()
                 .or_else(|| hint(&args[1], env, p))
