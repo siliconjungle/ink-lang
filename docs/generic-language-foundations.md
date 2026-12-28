@@ -49,6 +49,11 @@ the lookup only in the selected branch. Each initializer sees the previous
 bindings. The block's locals go out of scope at the closing brace. Callbacks
 and match arms can use the same expression block syntax.
 
+Both statements and expressions accept `else if` chains. A value-producing
+chain needs a final `else`. Only the first matching branch runs. For example,
+`let size:u32 = if small {12} else if large {24} else {18};` selects one size.
+An operator following the last brace applies to the entire result.
+
 ## Word operations
 
 `u32`, `u64` and `i32` support `&`, `|`, `^`, `~`, `wrapping_shl`,
