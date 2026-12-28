@@ -445,7 +445,7 @@ impl Uses {
                 if matches!(x.as_ref(),Expr::Var(v) if v=="Buffer" || v=="Map") {
                     return Ok(());
                 }
-                let xt = check::infer(x, env, p)?;
+                let xt = check::infer_context(x, env, p, check::method_receiver_context(n, Some(&t)))?;
                 let read =
                     ["len", "at_or", "get_or", "contains", "keys", "values", "borrow_range"].contains(&n.as_str());
                 self.walk(x, env, p, Some(&xt), read)?;
