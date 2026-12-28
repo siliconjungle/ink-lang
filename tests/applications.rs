@@ -347,7 +347,9 @@ fn check_storage_packet(out: &Path) {
             import {readFileSync} from 'node:fs';
             const app=await createModel({read:url=>new Uint8Array(readFileSync(url))});
             try {
-                const full=Array(2*1024*1024).fill(255);
+                const {storageBytes}=await import('./web/platform.mjs');
+                assert.equal(storageBytes,4*1024*1024);
+                const full=Array(storageBytes).fill(255);
                 const event={type:'Completion',value:{token:23,result:{Ok:full}}};
                 const original=app.version;
                 const frame=await app.step({sequence:0,dt:0,events:[event]});
@@ -355,6 +357,8 @@ fn check_storage_packet(out: &Path) {
                 assert.equal(frame.present,true);
                 // No state mutation if an invalid aggregate packet bypasses the input queue.
                 await assert.rejects(app.step({sequence:1,dt:0,events:[event,event]}));
+                full.fill(0);
+                await assert.rejects(app.step({sequence:1,dt:0,events:[event,event]}),/input limit for completion data/);
                 assert.equal(app.version,frame.version);
                 const next=await app.step({sequence:1,dt:0,events:[]});
                 assert.notEqual(next.version,frame.version);

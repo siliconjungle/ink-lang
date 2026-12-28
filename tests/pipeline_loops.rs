@@ -11,6 +11,45 @@ mod parity;
 
 const SOURCE: &str = r#"module pipeline_loops;
 record Item {id:u64,price:u64,qty:u64,open:Bool,weight:f32,}
+fn staged_words(xs:List<u32>,limit:u32)->u32{
+    let kept=xs.filter(fn(x)=>x<limit);
+    let shifted=kept.map(fn(x)=>x*3+1);
+    return sum(shifted);
+}
+fn staged_signed(xs:List<i32>,bias:i32)->i32{
+    let a=xs.map(fn(x)=>x+bias);
+    let b=a.filter(fn(x)=>x>=bias);
+    return sum(b.map(fn(x)=>x*7));
+}
+fn shared_words(xs:List<u32>,k:u32)->u32{
+    let a=xs.map(fn(x)=>x+k);
+    return sum(a.map(fn(x)=>x+length(a)))+length(a);
+}
+fn first_word(xs:List<u32>,k:u32)->u32{return xs.filter(fn(x)=>x>k).at_or(0,length(xs));}
+fn first_weight(items:List<Item>)->f32{
+    return items.filter(fn(i)=>i.open).at_or(0,Item{id:0,price:0,qty:0,open:false,weight:0.0}).weight;
+}
+fn first_mapped(items:List<Item>)->u64{
+    return items.filter(fn(i)=>i.open).map(fn(i)=>i.qty*i.price).at_or(0,99);
+}
+fn first_float(xs:List<f32>)->f32{return xs.filter(fn(x)=>x!=0.5).at_or(0,0.0);}
+fn first_list(rows:List<List<u32>>)->List<u32>{return rows.filter(fn(r)=>length(r)>1).at_or(0,[]);}
+fn indexed(xs:List<u32>,k:u32)->u32{return xs.filter(fn(x)=>x>0).at_or(k,5);}
+fn row_low()->List<f32>{return [0.0,-0.0,-0.75,1.25];}
+fn row_high()->List<f32>{return [2.25,-3.5];}
+fn row(j:u32)->List<f32>{return choose(j<3,row_low(),row_high());}
+fn lookup_grid(j:u32,i:u32)->f32{
+    let low=row(j);let high=row(j+1);return low.at_or(i,high.at_or(1,-9.0));
+}
+fn signed_table()->List<i32>{return [-2147483648,2147483647,1];}
+fn integer_at(i:u32)->i32{let xs=signed_table();return xs.at_or(i,0);}
+fn doubles()->List<f64>{return [0f64,-0f64,2.5f64,-1.5f64];}
+fn double_at(i:u32)->f64{let row=doubles();return row.at_or(i,1f64);}
+fn booleans()->List<Bool>{return [false,true];}
+fn bool_at(i:u32)->Bool{let xs=booleans();return xs.at_or(i,false);}
+fn from_helpers(xs:List<u32>,i:u32)->u32{
+    return staged_words(xs,i)+first_word(xs,i);
+}
 fn sum32(xs:List<u32>,limit:u32)->u32{return sum(xs.filter(fn(x)=>x<limit).map(fn(x)=>x*17+3));}
 fn sum64(xs:List<u64>,limit:u64)->u64{return sum(xs.filter(fn(x)=>x<limit).map(fn(x)=>x*17+3));}
 fn sumi(xs:List<i32>)->i32{return sum(xs.map(fn(x)=>x*3).filter(fn(x)=>x>-100));}
@@ -85,6 +124,23 @@ fn pipeline_loops_agree_on_every_backend() {
             json!({"id": i, "price": price, "qty": qty, "open": open, "weight": weight})
         }).collect();
         let limit = [0u32, 4, 2147483649, 4294967295][round % 4];
+        add("staged_words", json!([words, limit]));
+        add("staged_signed", json!([signed, limit as i32]));
+        add("shared_words", json!([words, limit]));
+        add("first_word", json!([words, limit]));
+        add("first_weight", json!([items]));
+        add("first_mapped", json!([items]));
+        add("first_float", json!([xs]));
+        add("first_list", json!([[[], words, others]]));
+        add("indexed", json!([words, round % 4]));
+        let row = [0u32, 2, 3, u32::MAX][round % 4];
+        let col = (round / 4) as u32;
+        add("lookup_grid", json!([row, col]));
+        add("row", json!([row]));
+        add("integer_at", json!([col]));
+        add("double_at", json!([col]));
+        add("bool_at", json!([col]));
+        add("from_helpers", json!([words,limit]));
         add("sum32", json!([words, limit]));
         add("sum64", json!([wide, limit as u64]));
         add("sumi", json!([signed]));
@@ -108,5 +164,27 @@ fn pipeline_loops_agree_on_every_backend() {
         add("reused", json!([others]));
         add("nested", json!([[words, others, []]]));
     }
-    parity::conformance("pipeline-loops", p.clone(), SOURCE, steps, expected);
+    parity::conformance("pipeline-loops", p.clone(), SOURCE, steps.clone(), expected.clone());
+
+    // Native applications also compile a checked, read-only parameter plan.
+    // The same public source must work with both owned and borrowed entries.
+    use verified_language::{core::CheckedModule, physical, planning, state_native};
+    let module = CheckedModule::from_source(p).unwrap();
+    let id = module.identity().unwrap();
+    let package = serde_json::from_value(json!({
+        "schema":1,"semantics":planning::SEMANTICS,"input_core_sha256":id,
+        "steps":[{"kind":"physical","package":{
+            "schema":1,"semantics":physical::SEMANTICS,"input_core_sha256":id,
+            "borrow_reads":physical::parameter_read_sites(&module).unwrap()
+        }}]
+    })).unwrap();
+    let plan = planning::check(&module,&package).unwrap();
+    let code = state_native::emit_planned(&plan).unwrap();
+    for name in ["staged_words","first_word","first_weight","first_mapped"] {
+        let prefix = format!("pub fn ink_borrowed_function_l_{name}(");
+        let function = code.lines().find(|line|line.starts_with(&prefix)).unwrap();
+        assert!(!function.contains(".collect::"), "{function}");
+    }
+    assert!(code.contains("self.ink_literal_"));
+    parity::conformance_planned("borrowed-pipeline-loops", &plan, SOURCE, steps, expected);
 }
