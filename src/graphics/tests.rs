@@ -1,5 +1,32 @@
 use super::*;
 
+#[test]
+fn ink_locals_can_use_future_wgsl_keywords_without_capturing_identifiers() {
+    let source = r#"graphics {
+        const inkLocal_move_0:f32 = 0.25;
+        fn helper(active:f32)->f32 {
+            // let move=active; retain this comment
+            let move=active+inkLocal_move_0;
+            var class=move;
+            class=class+move;
+            return class;
+        }
+        @fragment fn mover()->@location(0) Vec4<f32>{
+            return Vec4<f32>(helper(0.25));
+        }
+    }"#;
+    let regions = [0..source.len()];
+    let shader = compile(std::iter::once(Unit {
+        path: Path::new("example.ink"), module: "Example",
+        source, regions: &regions, aliases: BTreeMap::new(),
+    })).unwrap().unwrap().wgsl;
+    assert!(shader.contains("let inkLocal_move_1=inkLocal_active_0+inkLocal_move_0;"));
+    assert!(shader.contains("var inkLocal_class_0=inkLocal_move_1;"));
+    assert!(shader.contains("// let move=active; retain this comment"));
+    assert!(shader.contains("fn mover()"));
+    assert_eq!(shader.lines().count(), source.lines().count());
+}
+
 const RASTER: &str = r#"
 struct Scene { tint: vec4<f32>, }
 const LAST: u32 = 2u;
