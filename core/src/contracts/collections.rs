@@ -14,7 +14,7 @@ pub(crate) fn resolve_expression(e:&mut Expr,declared:&BTreeSet<String>,locals:&
     expr(e,declared,locals,0)
 }
 fn expr(e:&mut Expr,declared:&BTreeSet<String>,locals:&BTreeSet<String>,depth:usize)->LangResult<()> {
-        if depth>128{return Err("collection syntax resolution depth".into())}
+        if depth>crate::surface::MAX_ELABORATION_DEPTH{return Err("collection syntax resolution depth".into())}
         match e {
             Expr::Call(name,args)=>{
                 if ["unique","unique_ids","unique_by","multiset","singleton"].contains(&name.as_str())
