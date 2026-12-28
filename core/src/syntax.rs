@@ -1721,6 +1721,17 @@ impl Parser {
                     }
                     out = vec![Statement::Return(e.clone())].into();
                 }
+                // Only branches containing local reassignments can leave
+                // different lexical bindings for the rest of this segment.
+                // Ordinary branches already have executable block semantics,
+                // including effects and early returns. Keep the suffix in the
+                // parent instead of copying it into every path. This also
+                // preserves the scope of names in the two arms.
+                Statement::If(_, a, b)
+                    if !self.action_assignments(a) && !self.action_assignments(b) =>
+                {
+                    out.push_front(first.clone());
+                }
                 Statement::If(c, a, b) => {
                     let returning = Self::returns(a) && Self::returns(b);
                     let next = if returning {
