@@ -32,10 +32,12 @@ fn run(m: &CheckedModule, name: &str, args: Value) -> Value {
         .collect();
     eval::call(p, name, values, &mut 10_000_000).unwrap().json()
 }
-fn plan(m: &CheckedModule, dir: &Path, root: &Path) -> Package {
+fn plan(m: &CheckedModule, dir: &Path, root: &Path, prices: Option<&Path>) -> Package {
     fs::create_dir_all(dir).unwrap();
     fs::write(dir.join("core.json"), m.bytes().unwrap()).unwrap();
     let r = Command::new("python3")
+        .env("INK_KNOWLEDGE_ROOT", root)
+        .env("PYTHONPATH", Path::new(env!("CARGO_MANIFEST_DIR")).join("knowledge"))
         .args([
             "planner/plan.py",
             "--compiler",
@@ -47,6 +49,7 @@ fn plan(m: &CheckedModule, dir: &Path, root: &Path) -> Package {
         .arg(root.join("store/snapshot.json"))
         .arg("--knowledge-root")
         .arg(root)
+        .args(prices.into_iter().flat_map(|path| [Path::new("--cost-model"), path]))
         .args(["--budget", "4096", "--rounds", "32", "--cache-dir"])
         .arg(dir.join("search-cache"))
         .arg("-o")
@@ -56,6 +59,8 @@ fn plan(m: &CheckedModule, dir: &Path, root: &Path) -> Package {
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
     serde_json::from_slice(&fs::read(dir.join("selection.json")).unwrap()).unwrap()
 }
+#[path = "support/semantic_controls.rs"]
+mod semantic_controls;
 #[path = "support/parity.rs"]
 mod parity;
 #[test]
@@ -137,20 +142,28 @@ fn same_sequence_is_required_and_fusion_matches_all_cpu_paths() {
     fs::create_dir_all(&dir).unwrap();
     let compiler = Sha256::digest(fs::read(env!("CARGO_BIN_EXE_ink")).unwrap());
     let empty = dir.join("empty");
-    let r = Command::new("python3")
-        .env("PYTHONPATH", root.join("knowledge"))
-        .args([
-            "-c",
-            "import sys;from ink_knowledge import Store;Store.publish(sys.argv[1],[],{})",
-        ])
-        .arg(&empty)
-        .output()
-        .unwrap();
-    assert!(r.status.success());
-    assert!(plan(&m, &dir.join("baseline"), &empty)
+    let fixture = dir.join("shared-laws");
+    // pair_total composes zip/map fusion with the separate checked law
+    // that lowers sum(map(xs, f)) to a single fold over xs.
+    semantic_controls::publish(
+        &empty,
+        &fixture,
+        "shared-sequence-view.json",
+        &[("collection-pipeline-view.json", "web-stack/mapped_sum_u32")],
+    );
+    // Check the live installation on the same histories. The proof fixture
+    // below isolates the exact fusions from competing laws and producers.
+    let live = plan(&m, &dir.join("live"), &root.join("knowledge"), None);
+    assert!(!live.applications.is_empty());
+    let live = optimisation::check(&m, &live).unwrap();
+    // Use a fixed one-iteration estimate in both controls, so this test
+    // exercises composition even if the target's loop estimates change.
+    let prices = dir.join("prices.json");
+    fs::write(&prices, r#"{"schema":1,"operation_costs":{"estimate:loop_iterations":1}}"#).unwrap();
+    assert!(plan(&m, &dir.join("baseline"), &empty, Some(&prices))
         .applications
         .is_empty());
-    let package = plan(&m, &dir.join("selected"), &root.join("knowledge"));
+    let package = plan(&m, &dir.join("selected"), &fixture, Some(&prices));
     let selected = optimisation::check(&m, &package).unwrap();
     for f in &m.program().functions {
         if f.name != "unrelated" {
@@ -230,6 +243,7 @@ fn same_sequence_is_required_and_fusion_matches_all_cpu_paths() {
     let mut expected = vec![];
     let mut add = |name: &str, args: Value, want: Value| {
         assert_eq!(run(&m, name, args.clone()), want, "baseline {name}");
+        assert_eq!(run(live.module(), name, args.clone()), want, "live {name}");
         assert_eq!(
             run(selected.module(), name, args.clone()),
             want,

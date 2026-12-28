@@ -121,6 +121,8 @@ fn plan(m: &CheckedModule, dir: &Path, root: &Path, prices: Option<&Path>) -> Pa
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
     serde_json::from_slice(&fs::read(dir.join("selection.json")).unwrap()).unwrap()
 }
+#[path = "support/semantic_controls.rs"]
+mod semantic_controls;
 #[path = "support/parity.rs"]
 mod parity;
 #[test]
@@ -141,31 +143,7 @@ fn database_only_selection_removes_pipelines_and_preserves_cpu_results() {
     // Exercise every pipeline proof independently of evolving estimates of
     // loop length and relative target performance. Charge each operation once.
     fs::write(&prices, r#"{"schema":1,"operation_costs":{"estimate:loop_iterations":1}}"#).unwrap();
-    let r = Command::new("python3")
-        .env("PYTHONPATH", root.join("knowledge"))
-        .args([
-            "-c",
-            // Installed producers can specialize folds even with no stored
-            // objects. Give both controls an empty producer catalogue. Only
-            // the selected control receives the checked pipeline fixture.
-            r#"
-from pathlib import Path
-import ink_knowledge, json, shutil, sys
-view = json.loads(Path('knowledge/store/collection-pipeline-view.json').read_text())
-for dest, entries in [(sys.argv[1], []), (sys.argv[2], view['objects'].values())]:
-    root = Path(dest)
-    ink_knowledge.Store.publish(root, entries, {})
-    package = root / 'ink_knowledge'
-    shutil.copytree(Path(ink_knowledge.__file__).parent, package, dirs_exist_ok=True,
-                    ignore=shutil.ignore_patterns('__pycache__'))
-    (package / 'producer-catalog.json').write_text('{"schema":1,"modules":[]}')
-"#,
-        ])
-        .arg(&empty)
-        .arg(&fixture)
-        .output()
-        .unwrap();
-    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    semantic_controls::publish(&empty, &fixture, "collection-pipeline-view.json", &[]);
     let baseline = plan(&m, &dir.join("baseline"), &empty, Some(&prices));
     assert!(baseline.applications.is_empty());
     let package = plan(&m, &dir.join("selected"), &fixture, Some(&prices));

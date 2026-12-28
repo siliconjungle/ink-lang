@@ -129,12 +129,14 @@ fn all_new_proofs_check_and_rehashed_false_proofs_are_rejected() {
     package.applications[0].premises.push(Proof::Normalize);
     assert!(optimisation::check(&p, &package).is_err());
 }
-fn plan(m: &CheckedModule, dir: &Path, snapshot: &Path, root: &Path) -> Package {
+fn plan(m: &CheckedModule, dir: &Path, root: &Path) -> Package {
     fs::create_dir_all(dir).unwrap();
     let core = dir.join("core.json");
     fs::write(&core, m.bytes().unwrap()).unwrap();
     let out = dir.join("selection.json");
     let result = Command::new("python3")
+        .env("INK_KNOWLEDGE_ROOT", root)
+        .env("PYTHONPATH", Path::new(env!("CARGO_MANIFEST_DIR")).join("knowledge"))
         .args([
             "planner/plan.py",
             "--compiler",
@@ -143,7 +145,7 @@ fn plan(m: &CheckedModule, dir: &Path, snapshot: &Path, root: &Path) -> Package 
         ])
         .arg(&core)
         .arg("--snapshot")
-        .arg(snapshot)
+        .arg(root.join("store/snapshot.json"))
         .arg("--knowledge-root")
         .arg(root)
         .args(["--budget", "1024", "-o"])
@@ -157,6 +159,8 @@ fn plan(m: &CheckedModule, dir: &Path, snapshot: &Path, root: &Path) -> Package 
     );
     serde_json::from_slice(&fs::read(out).unwrap()).unwrap()
 }
+#[path = "support/semantic_controls.rs"]
+mod semantic_controls;
 #[path = "support/parity.rs"]
 mod parity;
 #[test]
@@ -167,20 +171,14 @@ fn database_changes_plans_with_same_compiler_and_all_cpu_paths_agree() {
     let dir = root.join("build/local-collection-selection");
     fs::create_dir_all(&dir).unwrap();
     let empty = dir.join("empty");
-    let py = Command::new("python3")
-        .env("PYTHONPATH", root.join("knowledge"))
-        .arg("-c")
-        .arg("import sys;from ink_knowledge import Store;Store.publish(sys.argv[1],[],{})")
-        .arg(&empty)
-        .output()
-        .unwrap();
-    assert!(py.status.success());
-    let base = plan(
-        &m,
-        &dir.join("baseline"),
-        &empty.join("store/snapshot.json"),
-        &empty,
-    );
+    // Search the live database as well. Its growing set of alternatives
+    // can choose a different subset of rewrites under the same work cap.
+    let live = plan(&m, &dir.join("live"), &root.join("knowledge"));
+    assert!(!live.applications.is_empty());
+    let live = optimisation::check(&m, &live).unwrap();
+    let fixture = dir.join("local-laws");
+    semantic_controls::publish(&empty, &fixture, "local-collection-view.json", &[]);
+    let base = plan(&m, &dir.join("baseline"), &empty);
     assert!(base.applications.is_empty());
     assert_eq!(
         optimisation::check(&m, &base)
@@ -190,12 +188,7 @@ fn database_changes_plans_with_same_compiler_and_all_cpu_paths_agree() {
             .unwrap(),
         m.identity().unwrap()
     );
-    let package = plan(
-        &m,
-        &dir.join("selected"),
-        &root.join("knowledge/store/snapshot.json"),
-        &root.join("knowledge"),
-    );
+    let package = plan(&m, &dir.join("selected"), &fixture);
     let selected = optimisation::check(&m, &package).unwrap();
     let functions = package
         .applications
@@ -231,6 +224,7 @@ fn database_changes_plans_with_same_compiler_and_all_cpu_paths_agree() {
         let actual = run(&m, name, args.clone());
         assert_eq!(actual, want);
         assert_eq!(run(selected.module(), name, args.clone()), actual);
+        assert_eq!(run(live.module(), name, args.clone()), actual, "current search {name}");
         steps.push(json!({"pure":name,"args":args}));
         expected.push(json!({"reply":{"value":actual},"snapshot":snapshot}));
     };
