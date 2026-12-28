@@ -266,3 +266,45 @@ fn rust_projects_package_the_same_contracts_as_inline_source() {
     }
     assert_eq!(reconstructed, inline);
 }
+
+#[test]
+fn partitioned_json_entries_select_exact_names_in_both_dispatchers() {
+    let _native = NATIVE_EXECUTION.lock().unwrap();
+    let mut source = String::from("module Routed;");
+    // Deliberately different source, numerical and lexical order.
+    for i in (0..93).rev() {
+        source.push_str(&format!(
+            "fn item{i}(x:u32)->u32{{return x+{i};}}
+             query fetch{i}(x:u32)->u32{{return item{i}(x);}}"
+        ));
+    }
+    let code = state_native::emit(&parse(&source).unwrap()).unwrap();
+    assert!(code.contains("fn __ink_call_json_1"));
+    assert!(code.contains("fn __ink_invoke_json_1"));
+    let runner = r#"
+use compiled_state::State;
+use serde_json::json;
+fn main() {
+    let mut state = State::new();
+    for i in 0..93 {
+        let f = format!("item{i}");
+        let q = format!("fetch{i}");
+        assert_eq!(state.call_json(&f, &json!([100])).unwrap(), json!(i + 100));
+        assert_eq!(state.invoke_json(&q, &json!([100])).unwrap()["result"], json!(i + 100));
+        assert_eq!(state.call_json(&f, &json!([])).unwrap_err(), format!("{f} expects 1 arguments"));
+        assert_eq!(state.invoke_json(&q, &json!([])).unwrap_err(), format!("{q} expects 1 arguments"));
+    }
+    for missing in ["","a","item100","item43_","fetch999","z"] {
+        assert_eq!(state.call_json(missing, &json!([])).unwrap_err(), "unknown function");
+        assert_eq!(state.invoke_json(missing, &json!([])).unwrap_err(), "unknown action");
+    }
+    assert_eq!(state.call_json("", &json!(null)).unwrap_err(),"arguments must be a JSON array");
+    assert_eq!(state.invoke_json("", &json!({})).unwrap_err(),"arguments must be a JSON array");
+    print!("true");
+}
+"#;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let actual =
+        compile_and_run_with_runner(&root.join("build/partitioned-json"), &code, &[], runner);
+    assert_eq!(actual, json!(true));
+}
