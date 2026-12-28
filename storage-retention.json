@@ -2,6 +2,14 @@
   "schema": 1,
   "keep": [
     {
+      "path": "core/src/snapshot_wire.rs",
+      "reason": "Retain bounded snapshot traversal and the shader source keyword and binding tests."
+    },
+    {
+      "path": "core/tests/snapshot_wire_depth.rs",
+      "reason": "Retain bounded snapshot traversal and the shader source keyword and binding tests."
+    },
+    {
       "path": "core/src/collection_facts.rs",
       "reason": "Keep signature queries and reduction input facts consumed by the standalone lowering packages at fa2a743e8af5c73b4b544c626cf72292aa73cfd3."
     },
