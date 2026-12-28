@@ -142,3 +142,90 @@ fn external_calls_cannot_export_owned_handles() {
     let e = eval::call(&p, "internal", vec![eval::Value::List(vec![])], &mut 1000).unwrap_err();
     assert!(e.contains("internal to a pure invocation"));
 }
+
+#[test]
+fn long_binding_chains_restore_shadows_and_still_reject_the_first_move() {
+    use ink_core::local_collections::check_ownership;
+    use ink_core::syntax::{Expr, Function, Program, Type};
+    let buffer = Type::Buffer(Box::new(Type::U32));
+    let mut p = Program::default();
+    // Repeated shadowing must generate separate affine identities, including
+    // when the same source name remains live in the enclosing expression.
+    let mut body = Expr::Method(Box::new(Expr::Var("b".into())), "len".into(), vec![]);
+    for i in 0..256 {
+        body = Expr::Let(
+            "b".into(),
+            (i % 2 == 0).then(|| Box::new(buffer.clone())),
+            Box::new(Expr::Var("b".into())),
+            Box::new(body),
+        );
+    }
+    p.functions.push(Function {
+        name: "chain".into(),
+        params: vec![("b".into(), buffer)],
+        result: Type::U32,
+        body,
+    });
+    check_ownership(&p).unwrap();
+    let chain = std::mem::replace(&mut p.functions[0].body, Expr::Unit);
+    p.functions[0].body = Expr::Let(
+        "read".into(),
+        None,
+        Box::new(chain),
+        Box::new(Expr::Method(Box::new(Expr::Var("b".into())), "len".into(), vec![])),
+    );
+    assert_eq!(
+        check_ownership(&p).unwrap_err(),
+        "function chain: owned temporary storage used after move at b0"
+    );
+}
+
+#[test]
+fn choice_union_keeps_later_sibling_reads_and_rejects_either_branch_owner() {
+    use ink_core::local_collections::check_ownership;
+    for (read, rejected) in [("p.xy", false), ("p.x", true), ("other", true)] {
+        let source = format!(r#"module Conditional;
+            record Pair {{ x:Buffer<u32>, xy:Buffer<u32>, }}
+            fn take(p:Pair, other:Buffer<u32>, flag:Bool)->u32{{
+                let chosen=choose(flag,p.x,other);
+                return {read}.len();
+            }}"#);
+        let p = parse(&source).unwrap();
+        let result = check_ownership(&p);
+        if rejected {
+            assert!(result.unwrap_err().contains("used after move"));
+        } else {
+            result.unwrap();
+        }
+    }
+}
+
+#[test]
+fn short_circuit_and_variant_moves_do_not_escape_later_checks() {
+    use ink_core::local_collections::check_ownership;
+    for op in ["&&", "||"] {
+        let source = format!(r#"module Guards;
+            fn check(xs:List<u32>, flag:Bool)->u32{{
+                let b=buffer(xs);
+                let ok=flag {op} (length(b.freeze())==0);
+                return b.len();
+            }}"#);
+        let p = parse(&source).unwrap();
+        assert!(check_ownership(&p).unwrap_err().contains("used after move"));
+    }
+    for (read, rejected) in [("p.xy", false), ("p.x", true)] {
+        let source = format!(r#"module Branches;
+            record Pair {{ x:Buffer<u32>, xy:Buffer<u32>, }}
+            fn take(p:Pair, x:Option<u32>)->u32{{
+                let held=x.fold(fn(v)=>p.x.push(v),fn(u)=>p.x);
+                return {read}.len();
+            }}"#);
+        let p = parse(&source).unwrap();
+        let result = check_ownership(&p);
+        if rejected {
+            assert!(result.unwrap_err().contains("used after move"));
+        } else {
+            result.unwrap();
+        }
+    }
+}

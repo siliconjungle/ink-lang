@@ -347,7 +347,7 @@ pub fn callback_parameter_loans(e:&Expr,env:&Env,p:&Program,params:&[Type],resul
         uses.bind(name);ids.push(uses.ids[name].clone());ts.insert(name.clone(),t.clone());body=nested;
     }
     uses.walk(body,&ts,p,Some(result),false)?;
-    Ok(ids.iter().map(|id|!uses.moved.iter().any(|m|m==id||m.starts_with(&format!("{id}.")))).collect())
+    Ok(ids.iter().map(|id| !uses.conflicts(id, true)).collect())
 }
 impl Uses {
     fn bind(&mut self, n: &str) {
@@ -362,12 +362,30 @@ impl Uses {
             _ => None,
         }
     }
+    /// A whole-value use conflicts with a move of any component. A field
+    /// read conflicts with a move of the same path or one of its ancestors.
+    fn conflicts(&self, path: &str, whole: bool) -> bool {
+        if self.moved.is_empty() {
+            return false;
+        }
+        if self.moved.contains(path)
+            || path.match_indices('.').any(|(end, _)| self.moved.contains(&path[..end]))
+        {
+            return true;
+        }
+        if !whole {
+            return false;
+        }
+        // All descendants are contiguous in the ordered set. Include the
+        // separator so b1 cannot match b10, nor a field x its sibling xy.
+        use std::ops::Bound::{Included, Unbounded};
+        let prefix = format!("{path}.");
+        self.moved.range::<str, _>((Included(prefix.as_str()), Unbounded))
+            .next()
+            .is_some_and(|m| m.starts_with(&prefix))
+    }
     fn use_path(&mut self, path: &str, consume: bool) -> LangResult<()> {
-        if self.moved.iter().any(|m| {
-            m == path
-                || path.starts_with(&format!("{m}."))
-                || (consume && m.starts_with(&format!("{path}.")))
-        }) {
+        if self.conflicts(path, consume) {
             return Err(format!("owned temporary storage used after move at {path}"));
         }
         if consume {
@@ -393,18 +411,32 @@ impl Uses {
             return self.use_path(&path, !borrow && owned(&t, p));
         }
         match e {
-            Expr::Let(n, a, x, b) => {
-                let xt = check::infer_context(x, env, p, a.as_deref())?;
-                self.walk(x, env, p, Some(&xt), false)?;
-                let previous = self.ids.get(n).cloned();
-                self.bind(n);
-                let mut ts = env.clone();
-                ts.insert(n.clone(), xt);
-                self.walk(b, &ts, p, Some(&t), borrow)?;
-                if let Some(id) = previous {
-                    self.ids.insert(n.clone(), id);
-                } else {
-                    self.ids.remove(n);
+            Expr::Let(..) => {
+                // infer_context has already checked this whole chain. Its
+                // tail has the same result context as the chain. Reuse it
+                // exactly while that context stays unchanged, preserving all
+                // initializer checks, moves and lexical binding identities.
+                let mut local = env.clone();
+                let mut bindings = Vec::new();
+                let mut rest = e;
+                while let Expr::Let(name, annotation, value, tail) = rest {
+                    let ty = check::infer_context(value, &local, p, annotation.as_deref())?;
+                    self.walk(value, &local, p, Some(&ty), false)?;
+                    bindings.push((name, self.ids.get(name).cloned()));
+                    self.bind(name);
+                    local.insert(name.clone(), ty);
+                    rest = tail;
+                    if want != Some(&t) {
+                        break;
+                    }
+                }
+                self.walk(rest, &local, p, Some(&t), borrow)?;
+                for (name, previous) in bindings.into_iter().rev() {
+                    if let Some(id) = previous {
+                        self.ids.insert(name.clone(), id);
+                    } else {
+                        self.ids.remove(name);
+                    }
                 }
             }
             Expr::Call(n, a) if n == "parallel_map" => {
@@ -418,13 +450,11 @@ impl Uses {
             }
             Expr::Call(n, a) if n == "choose" => {
                 self.walk(&a[0], env, p, Some(&Type::Bool), false)?;
-                let mut left = self.clone();
-                left.walk(&a[1], env, p, Some(&t), borrow)?;
                 let mut right = self.clone();
+                self.walk(&a[1], env, p, Some(&t), borrow)?;
                 right.walk(&a[2], env, p, Some(&t), borrow)?;
-                self.moved.extend(left.moved);
                 self.moved.extend(right.moved);
-                self.next = left.next.max(right.next);
+                self.next = self.next.max(right.next);
             }
             Expr::Call(n, a) if n == "repeat" || n == "repeat_until" => {
                 self.walk(&a[0], env, p, Some(&Type::U32), false)?;
@@ -453,7 +483,7 @@ impl Uses {
                     let owner=self.path(x);
                     self.walk(&a[0],env,p,Some(&Type::U32),false)?;
                     self.walk(&a[1],env,p,Some(&Type::U32),false)?;
-                    if owner.is_some_and(|path|self.moved.iter().any(|m|m==&path||m.starts_with(&format!("{path}."))||path.starts_with(&format!("{m}.")))) {
+                    if owner.is_some_and(|path| self.conflicts(&path, true)) {
                         return Err("borrow_range parameters cannot consume the borrowed owner".into());
                     }
                     self.callback(&a[2],env,p,&[xt.clone()],&t,true)?;
@@ -465,13 +495,11 @@ impl Uses {
                         Type::Result(a, b) => (*a, *b),
                         _ => unreachable!(),
                     };
-                    let mut first = self.clone();
-                    first.once_callback(&a[0], env, p, &[left], &t)?;
                     let mut second = self.clone();
+                    self.once_callback(&a[0], env, p, &[left], &t)?;
                     second.once_callback(&a[1], env, p, &[right], &t)?;
-                    self.moved.extend(first.moved);
                     self.moved.extend(second.moved);
-                    self.next = first.next.max(second.next);
+                    self.next = self.next.max(second.next);
                     return Ok(());
                 }
                 if matches!(&xt, Type::Buffer(_))
@@ -660,7 +688,7 @@ impl Uses {
                     self.walk(e, env, p, Some(t), lend)?;
                 }
             }
-            Expr::Binary(op, a, b) => {
+            Expr::Binary(_, a, b) => {
                 let at = if check::is_number(&t) {
                     t.clone()
                 } else {
@@ -669,14 +697,9 @@ impl Uses {
                         .unwrap_or(check::infer(a, env, p)?)
                 };
                 self.walk(a, env, p, Some(&at), false)?;
-                if op == "&&" || op == "||" {
-                    let mut branch = self.clone();
-                    branch.walk(b, env, p, Some(&at), false)?;
-                    self.moved.extend(branch.moved);
-                    self.next = self.next.max(branch.next);
-                } else {
-                    self.walk(b, env, p, Some(&at), false)?;
-                }
+                // A possible move on the right of && or || must be counted
+                // after the expression. The skipped branch adds no moves.
+                self.walk(b, env, p, Some(&at), false)?;
             }
             Expr::Record(n, fs) => {
                 for (k, e) in fs {
@@ -714,13 +737,11 @@ impl Uses {
     }
     fn callback_mode(&mut self,e:&Expr,env:&Env,p:&Program,params:&[Type],result:&Type,borrow_acc:bool,mode:CaptureMode)->LangResult<()> {
         let consume_captures = mode == CaptureMode::Once;
-        let captured = self.ids.values().cloned().collect::<Vec<_>>();
-        let before = self.moved.clone();
         let mut local = self.clone();
         local.parallel |= mode == CaptureMode::Parallel;
         local.map_captures.clear();
         if mode == CaptureMode::ListMap && !local.parallel {
-            local.map_captures.extend(captured.iter().cloned());
+            local.map_captures.extend(self.ids.values().cloned());
         }
         let mut ts = env.clone();
         let mut body = e;
@@ -737,22 +758,23 @@ impl Uses {
             body = b;
         }
         local.walk(body, &ts, p, Some(result), false)?;
-        for m in local.moved.difference(&before) {
-            if (!consume_captures && captured
-                .iter()
-                .any(|id| m == id || m.starts_with(&format!("{id}."))))
-                || borrowed_id
-                    .as_ref()
-                    .is_some_and(|id| m == id || m.starts_with(&format!("{id}.")))
-            {
+        // Only the local copy changes during callback checking. Accumulate
+        // transfers separately so an error cannot partially consume a capture.
+        let mut transfer = Vec::new();
+        for moved in local.moved.difference(&self.moved) {
+            // Binding identities come from bind() and never contain a dot.
+            let root = moved.split_once('.').map_or(moved.as_str(), |(id, _)| id);
+            let captured = self.ids.values().any(|id| id == root);
+            if (!consume_captures && captured) || borrowed_id.as_deref() == Some(root) {
                 return Err(
                     "callback cannot consume captured or borrowed temporary storage".into(),
                 );
             }
+            if captured {
+                transfer.push(moved.clone());
+            }
         }
-        if consume_captures {
-            self.moved.extend(local.moved.difference(&before).filter(|m|captured.iter().any(|id|*m==id||m.starts_with(&format!("{id}.")))).cloned());
-        }
+        self.moved.extend(transfer);
         self.next = self.next.max(local.next);
         Ok(())
     }
@@ -847,4 +869,35 @@ pub fn check_ownership(p: &Program) -> LangResult<()> {
         action_expr(&k.value, p)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn indexed_moves_match_a_full_scan_at_component_boundaries() {
+        let paths = [
+            "b1", "b10", "b1.x", "b1.xy", "b1.x.y", "b1.x.y2", "b10.x",
+            "b1.Δ", "b1.Δ.z", "b1.x$", "b1.x_",
+        ];
+        for mask in 0..1usize << paths.len() {
+            let mut uses = Uses::default();
+            for (i, path) in paths.iter().enumerate() {
+                if mask & (1 << i) != 0 {
+                    uses.moved.insert(path.to_string());
+                }
+            }
+            for path in paths {
+                for whole in [false, true] {
+                    let scan = uses.moved.iter().any(|m| {
+                        m == path
+                            || path.starts_with(&format!("{m}."))
+                            || (whole && m.starts_with(&format!("{path}.")))
+                    });
+                    assert_eq!(uses.conflicts(path, whole), scan, "{mask} {path} {whole}");
+                }
+            }
+        }
+    }
 }
