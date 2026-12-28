@@ -8,6 +8,19 @@ Ink's core types and semantics are unchanged.
 ink build examples/particles.ink --target javascript -o build/particles.mjs
 ```
 
+For modules with large interfaces, use `--js-metadata parsed` to load the
+public metadata and input descriptors through `JSON.parse`. This saves the
+engine from compiling thousands of type declarations as object literals.
+The imported `metadata` object stays deeply frozen and has the same fields.
+Bundled WebGPU hosts use this form. An ordinary standalone build defaults
+to `--js-metadata literal` so tools can continue to read JSON from the
+source. Either mode writes the backend descriptors to the plan sidecar.
+The two spellings produce distinct JavaScript hashes.
+
+```sh
+ink build examples/particles.ink --target javascript --js-metadata parsed -o build/particles.mjs
+```
+
 ```js
 import { functions } from './particles.mjs';
 const velocities = functions.kick([[1, 2, 3]], 0.5, [0, -2, 0]);

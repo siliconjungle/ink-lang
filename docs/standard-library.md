@@ -111,8 +111,10 @@ helpers. Use `ink targets FILE` to check your program on a particular backend.
 - `Load` Request an application-local byte read by key and completion token.
 - `Stream` Request a byte range of a declared asset with a completion token.
 - `Volume` Describe a gain change for a playing voice.
+- `Region` Specify a rectangle in physical render pixels, measured from the top left of the output.
 - `Command` Describe a host effect to perform after a committed model transition.
 - `Output` Return ordered commands and a flag telling the host whether to present the frame.
+- `subview` Render again into the specified regions and present them with the base frame. Pixels outside those regions keep their previous values.
 - `upload` Build a command to update a named buffer from 32-bit words.
 - `upload_floats` Preserve the exact bits of each 32-bit float when building a buffer upload.
 - `title` Request a change to the host window title.
@@ -151,6 +153,7 @@ helpers. Use `ink targets FILE` to check your program on a particular backend.
 - `load` Preserve the target image from an earlier pass when this pass begins.
 - `direct` Draw a fixed number of vertices and instances.
 - `packed` Draw with the leading word of a named resident list as the instance count. Bind the same list as read-only storage.
+- `indexed16` Draw an ordered list of triangle meshes using a draw packet and pairs of 16-bit indices packed into each word, low half first.
 
 
 ## std:depth
