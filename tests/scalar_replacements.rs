@@ -192,6 +192,11 @@ fn general_scalar_library_reproduces_and_legacy_search_flag_fails_closed() {
         .output()
         .unwrap();
     assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("retired"));
+    // The removed option is rejected by the shared option parser before
+    // emit-rust can read the old database or create the output.
+    assert_eq!(
+        String::from_utf8_lossy(&result.stderr).trim(),
+        "error: unknown option --database"
+    );
     assert!(!output.exists());
 }

@@ -63,14 +63,11 @@ fn scalar_keeps_retain_exact_values_across_actions_abort_restore_and_host_rollba
     let mut code = verified_language::javascript::lower(&module)
         .unwrap()
         .javascript;
-    assert!(code.contains("function __computeKeep0"));
-    assert!(code.contains("function __computeKeep1"));
-    assert!(
-        !code.contains("function __computeKeep2"),
-        "mutable composite keeps must retain their ownership path"
-    );
-    code.insert_str(0, "const keepRuns=[0,0];\n");
-    for i in 0..2 {
+    // List<Row> is an immutable Ink value. It can be retained privately,
+    // but mutations to either the public list or its rows must not leak in.
+    code.insert_str(0, "const keepRuns=[0,0,0];\n");
+    for i in 0..3 {
+        assert!(code.contains(&format!("function __computeKeep{i}(ctx,rt){{")));
         code = code.replace(
             &format!("function __computeKeep{i}(ctx,rt){{"),
             &format!("function __computeKeep{i}(ctx,rt){{keepRuns[{i}]++;"),
@@ -98,9 +95,9 @@ import assert from 'node:assert/strict';
 const state=createState();
 const normalized=x=>JSON.parse(JSON.stringify(x,(_k,v)=>typeof v==='bigint'?Number(v):v));
 for(const item of history)assert.deepEqual(normalized(state.invoke(item.name,item.args)),item.expected);
-assert.deepEqual(keepRuns,[2,2]); // one cold calculation and one inside the aborted action
+assert.deepEqual(keepRuns,[2,2,0]); // one cold calculation and one inside the aborted action
 for(let i=0;i<100;i++)assert.equal(state.invoke('twice',[]).result,22n);
-assert.deepEqual(keepRuns,[2,2]);
+assert.deepEqual(keepRuns,[2,2,0]);
 const before=await state.checkpoint();
 state.beginTransaction();state.invoke('put',[0n,{value:17n,active:true}]);
 assert.equal(state.invoke('twice',[]).result,34n);
@@ -118,6 +115,16 @@ const detached=state.invoke('rows',[]).result;detached[0].value=999n;
 assert.equal(state.invoke('rows',[]).result[0].value,11n);
 assert.equal(state.invoke('total_query',[]).result,11n);
 const shared=state.invoke('pair',[]).result;assert.strictEqual(shared.left,shared.right);shared.left[0].value=555n;assert.equal(state.invoke('rows',[]).result[0].value,11n);
+assert.equal(keepRuns[2],1);
+state.beginTransaction();
+state.invoke('put',[0n,{value:27n,active:false}]);
+assert.equal(state.invoke('rows',[]).result[0].value,27n);
+state.rollbackTransaction();
+assert.equal(state.invoke('rows',[]).result[0].value,11n);
+assert.equal(keepRuns[2],2);
+await state.restore(before);
+assert.equal(state.invoke('rows',[]).result[0].value,11n);
+assert.equal(keepRuns[2],3);
 const publicEvents=state.outbox;publicEvents.length=0;assert(state.outbox.length>0);
 "#);
     let dir = dir("keeps");
