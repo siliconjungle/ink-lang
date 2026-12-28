@@ -104,6 +104,9 @@ fn scalar_and_packed_browser_bundles_have_complete_module_dependencies() {
         verified_language::runtime::emit_gpu(&program, &dir).unwrap();
         let manifest: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("manifest.json")).unwrap()).unwrap();
         assert_eq!(manifest["schema"], schema);
+        assert_eq!(manifest["javascript"]["metadata_encoding"], "parsed");
+        let program = fs::read_to_string(dir.join("program.mjs")).unwrap();
+        assert!(program.contains("export const metadata = JSON.parse('"));
         // Import the emitted host, not source-tree modules: an absent transitive
         // asset prevents browser startup before any CPU/GPU choice is possible.
         let output = std::process::Command::new("node")
