@@ -2,44 +2,63 @@
 use crate::{core::{Expr,Type,Program,Statement}, LangResult};
 use std::collections::{BTreeMap,BTreeSet};
 
-/// Immediate children in source evaluation order. Exhaustive over executable IR.
-pub fn children(e: &Expr) -> Vec<&Expr> {
+/// Append immediate children in source order. Reuse the traversal stack
+/// instead of allocating a new child vector at every internal node.
+fn append_children<'a>(e: &'a Expr, stack: &mut Vec<&'a Expr>) {
     match e {
-        Expr::Let(_, _, a, b) | Expr::Binary(_, a, b) => vec![a, b],
-        Expr::Lambda(_, a) | Expr::Neg(a) | Expr::Field(a, _) | Expr::Try(a) => vec![a],
-        Expr::Call(_, args) => args.iter().collect(),
-        Expr::Method(receiver, _, args) => std::iter::once(receiver.as_ref()).chain(args).collect(),
-        Expr::Record(_, fields) => fields.iter().map(|(_, e)| e).collect(),
+        Expr::Let(_, _, a, b) | Expr::Binary(_, a, b) => {
+            stack.push(a);
+            stack.push(b);
+        }
+        Expr::Lambda(_, a) | Expr::Neg(a) | Expr::Field(a, _) | Expr::Try(a) => stack.push(a),
+        Expr::Call(_, args) => stack.extend(args),
+        Expr::Method(receiver, _, args) => {
+            stack.push(receiver);
+            stack.extend(args);
+        }
+        Expr::Record(_, fields) => stack.extend(fields.iter().map(|(_, e)| e)),
         Expr::Num(_)
         | Expr::Float(_)
         | Expr::Double(_)
         | Expr::Bool(_)
         | Expr::String(_)
         | Expr::Unit
-        | Expr::Var(_) => vec![],
+        | Expr::Var(_) => (),
     }
+}
+
+/// Immediate children in source evaluation order. Exhaustive over executable IR.
+pub fn children(e: &Expr) -> Vec<&Expr> {
+    let mut result = Vec::new();
+    append_children(e, &mut result);
+    result
+}
+
+/// Visit in source order. An incomplete walk returns no count; consumers
+/// must discard any partial observations in that case.
+pub(crate) fn walk_bounded(e: &Expr, limit: usize, mut visit: impl FnMut(&Expr)) -> Option<usize> {
+    let mut pending = vec![e];
+    let mut count = 0;
+    while let Some(e) = pending.pop() {
+        if count == limit {
+            return None;
+        }
+        count += 1;
+        visit(e);
+        let start = pending.len();
+        append_children(e, &mut pending);
+        pending[start..].reverse();
+    }
+    Some(count)
 }
 
 /// Iterative traversal: source nesting cannot exhaust the analysis call stack.
-pub fn walk(e: &Expr, mut visit: impl FnMut(&Expr)) {
-    let mut pending = vec![e];
-    while let Some(e) = pending.pop() {
-        visit(e);
-        pending.extend(children(e).into_iter().rev());
-    }
+pub fn walk(e: &Expr, visit: impl FnMut(&Expr)) {
+    let _ = walk_bounded(e, usize::MAX, visit);
 }
 
 pub fn node_count(e: &Expr, limit: usize) -> Option<usize> {
-    let mut pending = vec![e];
-    let mut count = 0usize;
-    while let Some(e) = pending.pop() {
-        count = count.checked_add(1)?;
-        if count > limit {
-            return None;
-        }
-        pending.extend(children(e));
-    }
-    Some(count)
+    walk_bounded(e, limit, |_| {})
 }
 
 /// Executable names needed by one function after source elaboration. This is
@@ -304,6 +323,31 @@ pub(crate) fn program_names(p: &Program) -> BTreeSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bounded_walk_keeps_child_order_and_fails_closed_at_the_exact_limit() {
+        let call = Expr::Call("f".into(), vec![Expr::Num(1), Expr::Num(2)]);
+        let tree = Expr::Method(
+            Box::new(call),
+            "map".into(),
+            vec![
+                Expr::Lambda("v".into(), Box::new(Expr::Num(3))),
+                Expr::Record("R".into(), vec![("x".into(), Expr::Num(4)), ("y".into(), Expr::Num(5))]),
+            ],
+        );
+        let mut order = Vec::new();
+        walk(&tree, |e| {
+            if let Expr::Num(n) = e { order.push(*n); }
+        });
+        assert_eq!(order, [1, 2, 3, 4, 5]);
+        assert_eq!(node_count(&tree, 9), Some(9));
+        assert_eq!(node_count(&tree, 8), None);
+        let mut visited = 0;
+        assert_eq!(walk_bounded(&tree, 0, |_| visited += 1), None);
+        assert_eq!(visited, 0);
+        assert_eq!(walk_bounded(&tree, 8, |_| visited += 1), None);
+        assert_eq!(visited, 8);
+    }
+
     #[test]
     fn contextual_walk_retains_variant_callback_and_constructor_types() {
         let checked = crate::core::CheckedModule::from_source(crate::syntax::parse(
