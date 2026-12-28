@@ -121,8 +121,8 @@ including 64 calls and portable restores on reference, native, JavaScript and
 Rust Wasm. The 2,300-function wide-record control now fits. The checker limits
 the executable structure to 8,192,000 steps across all linked declarations.
 
-Elaboration accepts depths through 160. Executable expressions accept 96
-edges. Up to 96 leading local bindings can precede a function body, with at
+Elaboration accepts depths through 160. Executable expressions accept 128
+edges. Up to 128 leading local bindings can precede a function body, with at
 least 24 expression edges available to the final value. Type and statement
 nesting each retain their own 32-level bound. Source packets have a separate
 byte and JSON depth check before decoding. A plain local record named

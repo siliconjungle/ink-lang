@@ -188,7 +188,7 @@ impl Parser {
             if nodes > 100_000 || bytes > 16_000_000 {
                 return Err(self.err("expression elaboration size limit exceeded"));
             }
-            if depth > 128 {
+            if depth > crate::surface::MAX_ELABORATION_DEPTH {
                 return Err(self.err("expression tree nesting limit exceeded"));
             }
             let next = depth + 1;
@@ -1567,7 +1567,7 @@ impl Parser {
         continuation: Option<Expr>,
         exit: Option<&LoopExit>,
     ) -> LangResult<Expr> {
-        if statements.len() > 128 {
+        if statements.len() > crate::surface::MAX_ELABORATION_DEPTH {
             return Err(self.err("pure block elaboration limit exceeded"));
         }
         let Some((first, rest)) = statements.split_first() else {
