@@ -984,9 +984,15 @@ pub fn check(p: &Program) -> LangResult<()> {
         .chain(p.actions.iter().map(|a| &a.name))
         .chain(p.functions.iter().map(|f| &f.name))
     {
+        // Record literals and plain types are syntactically distinct from
+        // generic applications. Preserve the constructor in Result<T,E> even
+        // in a module that declares its own record Result { ... }.
+        let local_record = p.records.contains_key(n)
+            && matches!(n.as_str(), "Vec2" | "Vec3" | "Vec4" | "List" | "Buffer"
+                | "Option" | "Result" | "Map" | "Table");
         if !names.insert(n.clone())
             || crate::word::primitive(n)
-            || [
+            || !local_record && [
                 "Int",
                 "u32",
                 "i32",

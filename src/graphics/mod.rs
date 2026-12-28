@@ -38,6 +38,62 @@ fn name<'a>(words: &'a [Token], at: usize) -> &'a str {
     words.get(at).map(|t| t.text.as_str()).unwrap_or("")
 }
 
+// WGSL reserves words such as "move" and "active" for future use. They
+// are ordinary Ink identifiers. Escape private bindings at the token
+// boundary, without changing public entry points, attributes or members.
+fn private_spellings(
+    words: &[Token],
+    imports: &BTreeMap<&str, BTreeSet<String>>,
+) -> BTreeMap<String, String> {
+    let mut result = BTreeMap::new();
+    let mut braces = 0usize;
+    let mut signature = false;
+    for (i, token) in words.iter().enumerate().skip(2) {
+        let id = token.text.as_str();
+        match id {
+            "fn" if braces == 0 => signature = true,
+            "{" => {
+                braces += 1;
+                signature = false;
+            }
+            "}" => braces = braces.saturating_sub(1),
+            _ => {}
+        }
+        let declaration = match name(words, i - 1) {
+            "let" | "var" | "const" => braces > 0,
+            ">" if braces > 0 && i >= 4 => name(words, i - 4) == "var"
+                && name(words, i - 3) == "<" && name(words, i - 2) == "function",
+            _ => signature && name(words, i + 1) == ":",
+        };
+        if !declaration || !naga::keywords::wgsl::RESERVED_SET.contains(id)
+            || result.contains_key(id)
+        {
+            continue;
+        }
+        // Keep actual language keywords as syntax, including booleans.
+        if matches!(id, "alias" | "break" | "case" | "const" | "const_assert"
+            | "continue" | "continuing" | "default" | "diagnostic" | "discard"
+            | "else" | "enable" | "false" | "fn" | "for" | "if" | "let"
+            | "loop" | "override" | "requires" | "return" | "struct" | "switch"
+            | "true" | "var" | "while")
+        {
+            continue;
+        }
+        let mut suffix = 0;
+        let escaped = loop {
+            let candidate = format!("inkLocal_{id}_{suffix}");
+            if !words.iter().any(|t| t.text == candidate)
+                && !imports.values().any(|names| names.contains(&candidate))
+            {
+                break candidate;
+            }
+            suffix += 1;
+        };
+        result.insert(id.to_owned(), escaped);
+    }
+    result
+}
+
 // Preserve original whitespace and line numbering. Only syntax at known token
 // boundaries is translated. No search/replace in comments, literals or substrings.
 fn lower(
@@ -46,6 +102,7 @@ fn lower(
     imports: &BTreeMap<&str, BTreeSet<String>>,
 ) -> LangResult<String> {
     let words = tokens(region, 8_000_000)?;
+    let private = private_spellings(&words, imports);
     let mut edits: BTreeMap<usize, (usize, String)> = BTreeMap::new();
     let mut depth = 0;
     let mut i = 2;
@@ -108,6 +165,8 @@ fn lower(
             }
         }
         let replace = match text {
+            _ if (depth > 0 || pending) && previous != "." && previous != "@"
+                && previous != "fn" && private.contains_key(text) => private[text].as_str(),
             "record" if depth == 0 => "struct",
             "texture" if depth == 0 && previous != "<" => "var",
             "uniform" if depth == 0 && previous != "<" => "var<uniform>",

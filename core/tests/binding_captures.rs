@@ -158,7 +158,7 @@ fn long_block(n: usize, tail: &str) -> String {
 #[test]
 fn straight_line_blocks_round_trip_at_the_limit() {
     use ink_core::core::MAX_LEADING_BINDINGS as MAX;
-    for n in [1, 28, 31, 32, MAX - 1, MAX] {
+    for n in [1, 28, 31, 32, 48, 64, MAX - 1, MAX] {
         let source = long_block(n, &format!("return (((v{n}+1)+1)+1)+1;"));
         let module = CheckedModule::from_source(parse(&source).unwrap()).unwrap();
         let bytes = module.bytes().unwrap();
@@ -185,10 +185,13 @@ fn a_sequential_allowance_never_restarts_in_a_nested_expression() {
         assert!(detail.contains(part), "{detail}");
     }
     denied(long_block(MAX + 1, "return v0;"), "leading binding limit");
-    denied(
-        long_block(MAX, "return ((((v0+1)+1)+1)+1)+1;"),
-        "nesting limit exceeded in function step",
-    );
+    // The prefix still leaves room for a useful final expression, even
+    // when carrying the maximum number of leading sequential bindings.
+    let body = |n| long_block(MAX, &format!("return v0{};", "+1".repeat(n)));
+    let valid = CheckedModule::from_source(parse(&body(24)).unwrap()).unwrap();
+    let checked = CheckedModule::from_bytes(&valid.bytes().unwrap()).unwrap();
+    assert_eq!(call_checked(&checked, "step", vec![U32(7)], &mut 100000).unwrap(), U32(31));
+    denied(body(25), "nesting limit exceeded in function step");
     denied(
         long_block(MAX - 1, "let bad:Bool=7;return v0;"),
         "let binding type mismatch",
@@ -208,12 +211,13 @@ fn a_sequential_allowance_never_restarts_in_a_nested_expression() {
 #[test]
 fn longest_prefix_with_nested_records_keeps_json_depth_headroom() {
     // A record introduces additional JSON levels for its field pairs.
-    let full = long_block(48, "return v48;");
+    let bindings = ink_core::core::MAX_LEADING_BINDINGS;
+    let full = long_block(bindings, &format!("return v{bindings};"));
     let mut p = parse(&full).unwrap();
     use ink_core::core::{Expr, Type};
     let mut t = Type::U32;
-    let mut value = Expr::Var("v48".into());
-    for i in 0..4 {
+    let mut value = Expr::Var(format!("v{bindings}"));
+    for i in 0..24 {
         let name = format!("Box{i}");
         p.records.insert(name.clone(), vec![("value".into(), t)]);
         t = Type::Named(name.clone());

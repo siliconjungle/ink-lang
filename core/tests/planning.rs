@@ -257,3 +257,76 @@ fn longest_prefix_and_rejections_match_fresh_admission() {
     ).unwrap();
     assert!(planning::Checker::new(changed).check(&package).is_err());
 }
+
+#[test]
+fn executable_record_wire_round_trips_in_both_action_envelopes_and_source_image() {
+    use ink_core::{action_ir::CheckedActions, core::{Expr, Type, MAX_EXPRESSION_DEPTH}, source_syntax};
+    let mut p = module().program().clone();
+    let mut ty = Type::U32;
+    let mut body = Expr::Var("x".into());
+    for i in 0..MAX_EXPRESSION_DEPTH {
+        let name = format!("Box{i}");
+        p.records.insert(name.clone(), vec![("item".into(), ty)]);
+        ty = Type::Named(name.clone());
+        body = Expr::Record(name, vec![("item".into(), body)]);
+    }
+    p.functions[0].result = ty;
+    p.functions[0].body = body;
+    let m = CheckedModule::from_source(p).unwrap();
+    let bytes = m.bytes().unwrap();
+    assert_eq!(CheckedModule::from_bytes(&bytes).unwrap().bytes().unwrap(), bytes);
+    assert!(CheckedModule::from_bytes(&[bytes, b" null".to_vec()].concat()).is_err());
+    let mut selection = optimisation::Package {
+        schema: 1, semantics: optimisation::SEMANTICS.into(), input_core_sha256: m.identity().unwrap(),
+        knowledge: empty(), applications: vec![], contract_refinement: None,
+        action_replacement: Some(serde_json::from_value(serde_json::json!({
+            "selected": m.json().unwrap(), "proofs": {}
+        })).unwrap()),
+    };
+    let bytes = serde_json::to_vec(&selection).unwrap();
+    selection = optimisation::from_bytes(&bytes).unwrap();
+    let packet = planning::Package {
+        schema: 1, semantics: planning::SEMANTICS.into(), input_core_sha256: m.identity().unwrap(),
+        steps: vec![planning::Step::Rewrite(selection)],
+    };
+    let wire = planning::canonical(&packet).unwrap();
+    let escaped = String::from_utf8(wire.clone()).unwrap().replace("\"selected\"", r#""s\u0065lected""#);
+    assert_ne!(escaped.as_bytes(), wire.as_slice());
+    let decoded = planning::from_bytes(escaped.as_bytes()).unwrap();
+    assert_eq!(planning::canonical(&decoded).unwrap(), wire);
+    assert_eq!(planning::wire_identity(&wire).unwrap(), planning::identity(&decoded).unwrap());
+    assert_eq!(planning::check(&m, &decoded).unwrap().module().identity().unwrap(), m.identity().unwrap());
+
+    let roles = source_syntax::Roles {
+        schema: 1, semantics: source_syntax::SEMANTICS.into(),
+        words: format!("{:064x}", 1), fields: format!("{:064x}", 2), node: format!("{:064x}", 3),
+        nodes: format!("{:064x}", 4), image: format!("{:064x}", 5), program: format!("{:064x}", 6),
+    };
+    let actions = CheckedActions::elaborate(&m).unwrap();
+    source_syntax::definition(&actions, &roles).unwrap();
+}
+
+#[test]
+fn extended_depth_is_local_to_the_selected_program() {
+    let nested = |depth| format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+    let unrelated = r#"{"metadata":{"selected":{"program":{"body":null}}}}"#
+        .replace("null", &nested(257));
+    let mut replacement = serde_json::json!({"selected": {}, "proofs": {}});
+    let mut field = serde_json::Value::Null;
+    for _ in 0..128 {
+        field = serde_json::Value::Array(vec![field]);
+    }
+    replacement["selected"]["metadata"] = field;
+    assert!(serde_json::from_value::<ink_core::action_model::Replacement>(replacement)
+        .unwrap_err().to_string().contains("JSON field depth limit"));
+    assert!(planning::wire_identity(unrelated.as_bytes()).unwrap_err().contains("envelope depth limit"));
+    let frozen = r#"{"program":{"frozen":{"table":[[0,null]]}}}"#.replace("null", &nested(129));
+    assert!(CheckedModule::from_bytes(frozen.as_bytes()).unwrap_err().contains("envelope depth limit"));
+    let mut over = b"{\"program\":{\"functions\":".to_vec();
+    over.extend_from_slice(nested(ink_core::core::MAX_EXPRESSION_DEPTH * 4 + 15).as_bytes());
+    over.extend_from_slice(b"}}");
+    assert!(CheckedModule::from_bytes(&over).unwrap_err().contains("envelope depth limit"));
+    for malformed in [b"{\"program\":[}".as_slice(), b"{\"program\":\"unclosed", b"{}{}"] {
+        assert!(planning::wire_identity(malformed).is_err());
+    }
+}

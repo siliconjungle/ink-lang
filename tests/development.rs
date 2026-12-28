@@ -248,7 +248,7 @@ fn check_reports_imported_executable_limits_at_the_declaration() {
         &file,
         r#"module Root; import "helper.ink" as h; fn run()->u32{return h.total()+h.more();}"#,
     ).unwrap();
-    let sum = ["1"; 36].join("+");
+    let sum = ["1"; verified_language::core::MAX_EXPRESSION_DEPTH + 2].join("+");
     fs::write(&helper, format!(
         "module Helper;\n// test\nfn total()->u32{{return {sum};}}\nfn more()->u32{{return {sum};}}"
     )).unwrap();

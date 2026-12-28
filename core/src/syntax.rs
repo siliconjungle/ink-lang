@@ -122,7 +122,26 @@ fn lex(source: &str) -> LangResult<Vec<Token>> {
     Ok(ts)
 }
 
+struct LoopExit {
+    record: String,
+    retired: Expr,
+}
+
+struct LoopBody {
+    seed: Expr,
+    stop: Option<Expr>,
+    step: Expr,
+    record: String,
+    returning: bool,
+    acc: String,
+    index: String,
+}
+
 struct Parser {
+    function_result: Option<Type>,
+    // Hygienic binders whose value is the optional function answer. They must
+    // dispatch the enclosing continuation, not introduce a source variable.
+    loop_exits: std::collections::BTreeSet<String>,
     ts: Vec<Token>,
     probe: Option<Box<Probe>>,
     written: Option<Box<crate::origins::Written>>,
@@ -286,6 +305,13 @@ impl Parser {
             "i32" => Ok(Type::I32),
             "f32" => Ok(Type::F32),
             "f64" => Ok(self.aliases.get("f64").cloned().unwrap_or_else(||if self.records.contains("f64"){Type::Named("f64".into())}else{Type::F64})),
+            // A plain record can share a spelling with a type constructor.
+            // Angle brackets still select the built-in generic type.
+            name @ ("Vec2" | "Vec3" | "Vec4" | "List" | "Buffer" | "Option" | "Result" | "Map" | "Table")
+                if self.peek() != "<" && self.records.contains(name) =>
+            {
+                Ok(Type::Named(name.into()))
+            }
             kind @ ("Vec2" | "Vec3" | "Vec4") => {
                 self.expect("<")?;
                 let t = self.ty()?;
@@ -771,7 +797,10 @@ impl Parser {
                 let name = self.name()?; self.expect("for")?; let specification = self.name()?;
                 self.mutables.clear();
                 self.pure = p.contracts.specifications.iter().find(|s|s.name==specification).is_some_and(|s|s.kind.is_none());
-                let body = self.block()?;
+                let inputs = p.contracts.specifications.iter()
+                    .find(|s| s.name == specification)
+                    .map(|s| s.params.as_slice()).unwrap_or_default();
+                let body = self.function_block(&p, inputs)?;
                 p.contracts.implementations.push(crate::contracts::Implementation { name, specification, body });
             } else if self.eat("invariant") {
                 p.contracts.invariants.push(self.expr(0)?); self.expect(";")?;
@@ -812,8 +841,10 @@ impl Parser {
                         return Err(self.err("duplicate termination measure"));
                     }
                 }
-                let statements = self.block()?;
-                let body = self.pure_body(&statements, None)?;
+                self.function_result = Some(result.clone());
+                let statements = self.function_block(&p, &params)?;
+                self.function_result = None;
+                let body = self.pure_body(&statements, None, None)?;
                 let body = self.contract_expression(body, &result, &requires, &ensures);
                 p.functions.push(Function {
                     name,
@@ -1030,7 +1061,7 @@ impl Parser {
                 // and effects. Keep this recognition local to the action.
                 let outer_state_names = self.state_names.clone();
                 self.state_names.extend(writes.iter().cloned());
-                let statements = self.block();
+                let statements = self.function_block(&p, &params);
                 self.state_names = outer_state_names;
                 let statements = statements?;
                 // Ordinary action blocks already have executable scope/return
@@ -1116,7 +1147,7 @@ impl Parser {
                 if defaults.insert(spec.name.clone()) { let mut default=action.clone(); default.name=spec.name.clone(); p.actions.push(default); }
                 p.actions.push(action);
             } else {
-                let body = self.pure_body(&implementation.body,None)?;
+                let body = self.pure_body(&implementation.body,None,None)?;
                 let function = Function { name:implementation.name.clone(), params:spec.params.clone(), result:spec.result.clone(), body };
                 if defaults.insert(spec.name.clone()) { let mut default=function.clone(); default.name=spec.name.clone(); p.functions.push(default); }
                 p.functions.push(function);
@@ -1379,7 +1410,51 @@ impl Parser {
             })
             .collect()
     }
-    fn block(&mut self) -> LangResult<Vec<Statement>> {
+    fn function_block(
+        &mut self,
+        program: &Program,
+        params: &[(String, Type)],
+    ) -> LangResult<Vec<Statement>> {
+        // Do not type ordinary immutable code twice. Only an unannotated
+        // mutable needs its initializer's type before loop construction.
+        let mut level = 0usize;
+        let mut inferred = false;
+        for tokens in self.ts[self.at..].windows(3) {
+            match tokens[0].text.as_str() {
+                "{" => level += 1,
+                "}" if level <= 1 => break,
+                "}" => level -= 1,
+                "var" if level != 0 && tokens[2].text == "=" => {
+                    inferred = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let locals = inferred.then(|| params.iter().cloned().collect());
+        self.block(program, locals)
+    }
+
+    // Resolve only a type, never the value of a call. An imported receiver
+    // may not yet be linked, but a comparison always has Boolean result.
+    // The assembled program still checks both operands, every assignment,
+    // ownership, and effects with the usual checker.
+    fn initializer_type(value: &Expr, env: &crate::check::Env, program: &Program) -> Option<Type> {
+        match value {
+            Expr::Binary(op, ..) if matches!(op.as_str(),
+                "==" | "!=" | "<" | ">" | "<=" | ">=" | "&&" | "||") => Some(Type::Bool),
+            Expr::Record(name, _) => Some(Type::Named(name.clone())),
+            Expr::Var(name) if env.contains_key(name) => env.get(name).cloned(),
+            Expr::Call(name, _) => program.actions.iter()
+                .find(|a| a.name == *name)
+                .map(|a| a.result.clone())
+                .or_else(|| crate::check::infer(value, env, program).ok())
+                .filter(|t| *t != Type::Unknown),
+            _ => crate::check::infer(value, env, program).ok().filter(|t| *t != Type::Unknown),
+        }
+    }
+
+    fn block(&mut self, program: &Program, mut locals: Option<crate::check::Env>) -> LangResult<Vec<Statement>> {
         self.depth += 1;
         if self.depth > 128 {
             return Err(self.err("block nesting limit exceeded"));
@@ -1399,29 +1474,40 @@ impl Parser {
                 self.expect("=")?;
                 let e = self.expr(0)?;
                 self.expect(";")?;
-                if mutable {
-                    self.mutables.insert(
-                        n.clone(),
-                        ty.clone().ok_or("var requires an explicit type")?,
-                    );
+                let known = ty.clone().or_else(|| {
+                    locals.as_ref().and_then(|env| Self::initializer_type(&e, env, program))
+                });
+                if let Some(env) = &mut locals {
+                    env.remove(&n);
+                    if let Some(t) = &known {
+                        env.insert(n.clone(), t.clone());
+                    }
+                }
+                let annotation = if mutable {
+                    let t = known.ok_or_else(|| self.err(
+                        &format!("cannot infer type of mutable local {n}; supply a type annotation")
+                    ))?;
+                    self.mutables.insert(n.clone(), t.clone());
+                    Some(t)
                 } else {
                     self.mutables.remove(&n);
-                }
-                body.push(Statement::Let(n, ty, e));
+                    ty
+                };
+                body.push(Statement::Let(n, annotation, e));
             } else if self.eat("for") {
                 if !self.pure {
                     return Err(
                         self.err("effectful iteration requires an explicit checked action helper")
                     );
                 }
-                body.extend(self.for_loop()?);
+                body.extend(self.for_loop(program, locals.clone())?);
             } else if self.eat("while") {
                 if !self.pure {
                     return Err(
                         self.err("effectful iteration requires an explicit checked action helper")
                     );
                 }
-                body.extend(self.while_loop()?);
+                body.extend(self.while_loop(program, locals.clone())?);
             } else if self.ts.get(self.at + 1).is_some_and(|t| t.text == "=") {
                 let begin = self.at;
                 let n = self.name()?;
@@ -1451,9 +1537,9 @@ impl Parser {
                 body.push(Statement::Return(e));
             } else if self.eat("if") {
                 let e = self.expr(0)?;
-                let yes = self.block()?;
+                let yes = self.block(program, locals.clone())?;
                 let no = if self.eat("else") {
-                    self.block()?
+                    self.block(program, locals.clone())?
                 } else {
                     vec![]
                 };
@@ -1482,6 +1568,7 @@ impl Parser {
         &mut self,
         statements: &[Statement],
         continuation: Option<Expr>,
+        exit: Option<&LoopExit>,
     ) -> LangResult<Expr> {
         if statements.len() > 128 {
             return Err(self.err("pure block elaboration limit exceeded"));
@@ -1495,10 +1582,25 @@ impl Parser {
                 if !rest.is_empty() {
                     return Err(self.err("unreachable statements after return"));
                 }
-                e.clone()
+                Self::return_value(exit, e.clone())
+            }
+            Statement::Let(n, _, flow) if self.loop_exits.contains(n) => {
+                let next = self.pure_body(rest, continuation, exit)?;
+                let value = self.fresh_name();
+                Expr::Method(
+                    Box::new(flow.clone()),
+                    "fold".into(),
+                    vec![
+                        Expr::Lambda(
+                            value.clone(),
+                            Box::new(Self::return_value(exit, Expr::Var(value))),
+                        ),
+                        Expr::Lambda(n.clone(), Box::new(next)),
+                    ],
+                )
             }
             Statement::Let(n, t, Expr::Try(value)) => {
-                let next = self.pure_body(rest, continuation)?;
+                let next = self.pure_body(rest, continuation, exit)?;
                 let input = self.fresh_name();
                 let error = self.fresh_name();
                 let body = Expr::Let(
@@ -1514,7 +1616,10 @@ impl Parser {
                         Expr::Lambda(input, Box::new(body)),
                         Expr::Lambda(
                             error.clone(),
-                            Box::new(Expr::Call("Err".into(), vec![Expr::Var(error)])),
+                            Box::new(Self::return_value(
+                                exit,
+                                Expr::Call("Err".into(), vec![Expr::Var(error)]),
+                            )),
                         ),
                     ],
                 )
@@ -1523,7 +1628,7 @@ impl Parser {
                 self.assignments.get(n).unwrap_or(n).clone(),
                 t.clone().map(Box::new),
                 Box::new(e.clone()),
-                Box::new(self.pure_body(rest, continuation)?),
+                Box::new(self.pure_body(rest, continuation, exit)?),
             ),
             Statement::If(c, yes, no) => {
                 // A fully returning conditional needs no continuation. Otherwise
@@ -1531,15 +1636,15 @@ impl Parser {
                 let next = if Self::returns(yes) && Self::returns(no) {
                     None
                 } else {
-                    Some(self.pure_body(rest, continuation)?)
+                    Some(self.pure_body(rest, continuation, exit)?)
                 };
                 if next.is_none() && !rest.is_empty() {
                     return Err(self.err("unreachable statements after returning conditional"));
                 }
                 let yes = self.scoped_branch(yes, &std::collections::BTreeMap::new());
                 let no = self.scoped_branch(no, &std::collections::BTreeMap::new());
-                let a = self.pure_body(&yes, next.clone())?;
-                let b = self.pure_body(&no, next)?;
+                let a = self.pure_body(&yes, next.clone(), exit)?;
+                let b = self.pure_body(&no, next, exit)?;
                 Expr::Call("choose".into(), vec![c.clone(), a, b])
             }
             Statement::Expr(e) => {
@@ -1549,7 +1654,7 @@ impl Parser {
                     n,
                     None,
                     Box::new(e.clone()),
-                    Box::new(self.pure_body(rest, continuation)?),
+                    Box::new(self.pure_body(rest, continuation, exit)?),
                 )
             }
             Statement::Emit(..) => return Err(self.err("pure functions cannot emit events")),
@@ -1647,6 +1752,9 @@ impl Parser {
                         return Statement::Let(marker, t.clone(), value);
                     }
                     let fresh = self.fresh_name();
+                    if self.loop_exits.contains(n) {
+                        self.loop_exits.insert(fresh.clone());
+                    }
                     names.insert(n.clone(), fresh.clone());
                     Statement::Let(fresh, t.clone(), value)
                 }
@@ -1846,7 +1954,7 @@ impl Parser {
         variables.retain(|name, _| used.contains(name));
         variables
     }
-    fn for_loop(&mut self) -> LangResult<Vec<Statement>> {
+    fn for_loop(&mut self, program: &Program, mut locals: Option<crate::check::Env>) -> LangResult<Vec<Statement>> {
         let item = self.name()?;
         self.expect("in")?;
         let input = self.expr(0)?;
@@ -1867,73 +1975,26 @@ impl Parser {
         };
         let all_variables = self.mutables.clone();
         self.mutables.remove(&item);
-        let body = self.block()?;
+        if let Some(env) = &mut locals {
+            let it = if range.is_some() {
+                Some(Type::U32)
+            } else if let Some(Type::List(t)) = Self::initializer_type(&input, env, program) {
+                Some(*t)
+            } else {
+                None
+            };
+            env.remove(&item);
+            if let Some(t) = it { env.insert(item.clone(), t); }
+        }
+        let body = self.block(program, locals)?;
         self.mutables = all_variables.clone();
-        fn control(body: &[Statement]) -> bool {
-            body.iter().any(|s| match s {
-                Statement::Return(_) | Statement::Emit(..) => true,
-                Statement::If(_, a, b) => control(a) || control(b),
-                _ => false,
-            })
-        }
-        if control(&body) {
-            return Err(self.err("finite loop body cannot return or emit; use its carried state"));
-        }
         let element = self.fresh_name();
         let scoped = self.scoped_branch(&body, &[(item, element.clone())].into_iter().collect());
         let variables = self.loop_variables(all_variables, &scoped, None);
-        if variables.len() > 16 {
-            return Err(self.err("loop state exceeds 16 mutable locals"));
-        }
-        let record = format!("__ink_loop_{}_{}", self.application_prefix, self.fresh);
-        self.fresh += 1;
-        if self.ts.iter().any(|t| t.text == record) {
-            return Err(self.err("generated loop state collision"));
-        }
-        self.generated_records.insert(
-            record.clone(),
-            variables
-                .iter()
-                .map(|(n, t)| (n.clone(), t.clone()))
-                .collect(),
-        );
-        let record = if self.generic_scope.is_empty() {
-            record
-        } else {
-            self.parameters
-                .insert(record.clone(), self.generic_scope.clone());
-            self.constant_parameters
-                .insert(record.clone(), self.constant_scope.clone());
-            self.application(
-                record,
-                self.generic_scope
-                    .iter()
-                    .cloned()
-                    .map(Type::Named)
-                    .collect(),
-            )?
-        };
-        let accumulator = self.fresh_name();
-        let index = self.fresh_name();
-        let fields = || {
-            variables
-                .keys()
-                .map(|n| (n.clone(), Expr::Var(n.clone())))
-                .collect()
-        };
-        let mut step = self.pure_body(&scoped, Some(Expr::Record(record.clone(), fields())))?;
-        for (n, t) in variables.iter().rev() {
-            step = Expr::Let(
-                n.clone(),
-                Some(Box::new(t.clone())),
-                Box::new(Expr::Field(
-                    Box::new(Expr::Var(accumulator.clone())),
-                    n.clone(),
-                )),
-                Box::new(step),
-            );
-        }
-        let iteration = if let Some((start, count)) = range {
+        let LoopBody {
+            seed, stop, mut step, record, returning, acc: accumulator, index,
+        } = self.loop_body(&scoped, &variables, None)?;
+        let (source, item, ordinary, until) = if let Some((start, count)) = range {
             let value = if start == 0 {
                 Expr::Var(index.clone())
             } else {
@@ -1949,38 +2010,39 @@ impl Parser {
                 Box::new(value),
                 Box::new(step),
             );
-            Expr::Call(
-                "repeat".into(),
-                vec![
-                    Expr::Num(count),
-                    Expr::Record(record.clone(), fields()),
-                    Expr::Lambda(index, Box::new(Expr::Lambda(accumulator, Box::new(step)))),
-                ],
-            )
+            (Expr::Num(count), index, "repeat", "repeat_until")
         } else {
-            Expr::Call(
-                "foldl".into(),
-                vec![
-                    input,
-                    Expr::Record(record.clone(), fields()),
-                    Expr::Lambda(element, Box::new(Expr::Lambda(accumulator, Box::new(step)))),
-                ],
-            )
+            (input, element, "foldl", "fold_until")
         };
-        let result = self.fresh_name();
-        let ty = Type::Named(record);
-        let mut out = vec![Statement::Let(result.clone(), Some(ty), iteration)];
-        for (n, t) in variables {
-            let marker = self.assignment(n.clone());
-            out.push(Statement::Let(
-                marker,
-                Some(t),
-                Expr::Field(Box::new(Expr::Var(result.clone())), n),
-            ));
-        }
-        Ok(out)
+        let mut args = vec![source, seed];
+        let op = if let Some(predicate) = stop {
+            // fold_until includes the item that satisfies its stop test.
+            // For a source return the preceding step already produced the
+            // answer, so pass it through without entering the body again.
+            // repeat_until instead stops before calling its step.
+            if range.is_none() {
+                step = Expr::Call(
+                    "choose".into(),
+                    vec![predicate.clone(), Expr::Var(accumulator.clone()), step],
+                );
+            }
+            let test = Expr::Lambda(accumulator.clone(), Box::new(predicate));
+            args.push(if range.is_some() {
+                test
+            } else {
+                Expr::Lambda(item.clone(), Box::new(test))
+            });
+            until
+        } else {
+            ordinary
+        };
+        args.push(Expr::Lambda(
+            item,
+            Box::new(Expr::Lambda(accumulator, Box::new(step))),
+        ));
+        Ok(self.loop_result(variables, Expr::Call(op.into(), args), record, returning))
     }
-    fn while_loop(&mut self) -> LangResult<Vec<Statement>> {
+    fn while_loop(&mut self, program: &Program, locals: Option<crate::check::Env>) -> LangResult<Vec<Statement>> {
         let condition = self.expr(0)?;
         self.expect("limit")?;
         let Expr::Num(limit) = self.expr(0)? else {
@@ -1990,34 +2052,31 @@ impl Parser {
             return Err(self.err("while exceeds iteration bound"));
         }
         let all_variables = self.mutables.clone();
-        let body = self.block()?;
-        fn control(body: &[Statement]) -> bool {
-            body.iter().any(|s| match s {
-                Statement::Return(_) | Statement::Emit(..) => true,
-                Statement::If(_, a, b) => control(a) || control(b),
-                _ => false,
-            })
-        }
-        if control(&body) {
-            return Err(self.err("bounded loop body cannot return or emit; use its carried state"));
-        }
+        let body = self.block(program, locals)?;
         let scoped = self.scoped_branch(&body, &Default::default());
         let variables = self.loop_variables(all_variables, &scoped, Some(&condition));
-        if variables.len() > 16 {
-            return Err(self.err("loop state exceeds 16 mutable locals"));
-        }
+        let LoopBody {
+            seed, stop, step, record, returning, acc, index,
+        } = self.loop_body(&scoped, &variables, Some(&condition))?;
+        let iteration = Expr::Call(
+            "repeat_until".into(),
+            vec![
+                Expr::Num(limit),
+                seed,
+                Expr::Lambda(acc.clone(), Box::new(stop.expect("while condition"))),
+                Expr::Lambda(index, Box::new(Expr::Lambda(acc, Box::new(step)))),
+            ],
+        );
+        Ok(self.loop_result(variables, iteration, record, returning))
+    }
+
+    fn loop_record(&mut self, fields: Vec<(String, Type)>) -> LangResult<String> {
         let record = format!("__ink_loop_{}_{}", self.application_prefix, self.fresh);
         self.fresh += 1;
         if self.ts.iter().any(|t| t.text == record) {
             return Err(self.err("generated loop state collision"));
         }
-        self.generated_records.insert(
-            record.clone(),
-            variables
-                .iter()
-                .map(|(n, t)| (n.clone(), t.clone()))
-                .collect(),
-        );
+        self.generated_records.insert(record.clone(), fields);
         let record = if self.generic_scope.is_empty() {
             record
         } else {
@@ -2034,26 +2093,113 @@ impl Parser {
                     .collect(),
             )?
         };
+        Ok(record)
+    }
+
+    // Only the function answer belongs in an immutable Option. Loop locals
+    // may own temporary storage, so keep them in a sibling record. The stop
+    // predicate reads only the tag and projected condition inputs on loan.
+    fn loop_flow(exit: &LoopExit, state: Expr, answer: Option<Expr>) -> Expr {
+        Expr::Record(
+            exit.record.clone(),
+            vec![
+                ("stopped".into(), Expr::Bool(answer.is_some())),
+                ("locals".into(), state),
+                ("answer".into(), match answer {
+                    Some(value) => Expr::Call("Some".into(), vec![value]),
+                    None => Expr::Var("None".into()),
+                }),
+            ],
+        )
+    }
+    fn return_value(exit: Option<&LoopExit>, value: Expr) -> Expr {
+        match exit {
+            Some(frame) => Self::loop_flow(frame, frame.retired.clone(), Some(value)),
+            None => value,
+        }
+    }
+    fn empty_owner(kind: &str) -> Expr {
+        Expr::Method(Box::new(Expr::Var(kind.into())), "empty".into(), vec![])
+    }
+    fn loop_body(
+        &mut self,
+        body: &[Statement],
+        variables: &std::collections::BTreeMap<String, Type>,
+        condition: Option<&Expr>,
+    ) -> LangResult<LoopBody> {
+        if variables.len() > 16 {
+            return Err(self.err("loop state exceeds 16 mutable locals"));
+        }
+        let mut returning = false;
+        let mut pending: Vec<_> = body.iter().collect();
+        while let Some(statement) = pending.pop() {
+            match statement {
+                Statement::Emit(..) => return Err(self.err("pure functions cannot emit events")),
+                Statement::Return(_) | Statement::Let(_, _, Expr::Try(_)) => returning = true,
+                Statement::Let(n, ..) if self.loop_exits.contains(n) => returning = true,
+                Statement::If(_, yes, no) => {
+                    pending.extend(yes);
+                    pending.extend(no);
+                }
+                _ => {}
+            }
+        }
+        let record = self.loop_record(
+            variables.iter().map(|(n, t)| (n.clone(), t.clone())).collect(),
+        )?;
+        let exit = if returning {
+            let result = self.function_result.clone().ok_or_else(|| {
+                self.err("loop return requires an enclosing pure function")
+            })?;
+            // A return expression may itself consume a carried owner. Its
+            // slot is dead on that path, so never move that owner again.
+            let retired = Expr::Record(
+                record.clone(),
+                variables.iter().map(|(n, t)| {
+                    let field = match t {
+                        Type::Buffer(_) => Self::empty_owner("Buffer"),
+                        Type::Map(..) => Self::empty_owner("Map"),
+                        _ => Expr::Var(n.clone()),
+                    };
+                    (n.clone(), field)
+                }).collect(),
+            );
+            let wrapper = self.loop_record(vec![
+                ("stopped".into(), Type::Bool),
+                ("locals".into(), Type::Named(record.clone())),
+                ("answer".into(), Type::Option(Box::new(result))),
+            ])?;
+            Some(LoopExit { record: wrapper, retired })
+        } else {
+            None
+        };
         let acc = self.fresh_name();
         let index = self.fresh_name();
-        let fields = || {
-            variables
-                .keys()
-                .map(|n| (n.clone(), Expr::Var(n.clone())))
-                .collect()
-        };
-        let mut step = self.pure_body(&scoped, Some(Expr::Record(record.clone(), fields())))?;
-        // repeat_until lends the state to its stop predicate. A let that
-        // extracts even an unused Buffer would move it out of that loan.
-        // Project reads directly, so the existing ownership checker can
-        // still reject a consuming method in the condition. Only step owns
-        // a state and may unpack it into mutable locals.
-        let read = |n: &String| Expr::Field(Box::new(Expr::Var(acc.clone())), n.clone());
-        let stop = Expr::Binary(
-            "==".into(),
-            Box::new(map_free(&condition, &variables, &|n, _| read(n))),
-            Box::new(Expr::Bool(false)),
+        let state = Expr::Record(
+            record.clone(),
+            variables.keys().map(|n| (n.clone(), Expr::Var(n.clone()))).collect(),
         );
+        let seed = match &exit {
+            Some(frame) => Self::loop_flow(frame, state, None),
+            None => state,
+        };
+        let mut step = self.pure_body(body, Some(seed.clone()), exit.as_ref())?;
+        let field = |n: &str| Expr::Field(Box::new(Expr::Var(acc.clone())), n.into());
+        let locals = if returning { field("locals") } else { Expr::Var(acc.clone()) };
+        let read = |n: &String| Expr::Field(Box::new(locals.clone()), n.clone());
+        let finished = condition.map(|test| Expr::Binary(
+            "==".into(),
+            Box::new(map_free(test, variables, &|n, _| read(n))),
+            Box::new(Expr::Bool(false)),
+        ));
+        let stop = match (returning, finished) {
+            (true, Some(done)) => Some(Expr::Call(
+                "choose".into(),
+                vec![field("stopped"), Expr::Bool(true), done],
+            )),
+            (true, None) => Some(field("stopped")),
+            (false, done) => done,
+        };
         for (n, t) in variables.iter().rev() {
             step = Expr::Let(
                 n.clone(),
@@ -2062,30 +2208,94 @@ impl Parser {
                 Box::new(step),
             );
         }
-        let iteration = Expr::Call(
-            "repeat_until".into(),
-            vec![
-                Expr::Num(limit),
-                Expr::Record(record.clone(), fields()),
-                Expr::Lambda(acc.clone(), Box::new(stop)),
-                Expr::Lambda(index, Box::new(Expr::Lambda(acc, Box::new(step)))),
-            ],
-        );
-        let result = self.fresh_name();
+        Ok(LoopBody {
+            seed, step, stop, record: exit.map_or(record, |frame| frame.record),
+            returning, acc, index,
+        })
+    }
+    fn resume_local(&mut self, out: &mut Vec<Statement>, field: Expr, ty: &Type) -> Expr {
+        let mut snapshot = |method: &str| {
+            let name = self.fresh_name();
+            out.push(Statement::Let(
+                name.clone(),
+                None,
+                Expr::Method(Box::new(field.clone()), method.into(), vec![]),
+            ));
+            Expr::Var(name)
+        };
+        match ty {
+            Type::Buffer(_) => Expr::Call("buffer".into(), vec![snapshot("freeze")]),
+            Type::Map(key, _) => {
+                // keys() and values() are aligned in map order. The size
+                // before inserting each distinct key is its exact index.
+                let keys = snapshot("keys");
+                let values = snapshot("values");
+                let item = self.fresh_name();
+                let acc = self.fresh_name();
+                let k = self.fresh_name();
+                let index = Expr::Method(Box::new(Expr::Var(acc.clone())), "len".into(), vec![]);
+                let fallback = if **key == Type::Bool { Expr::Bool(false) } else { Expr::Num(0) };
+                let step = Expr::Let(
+                    k.clone(),
+                    Some(key.clone()),
+                    Box::new(Expr::Method(Box::new(keys), "at_or".into(), vec![index, fallback])),
+                    Box::new(Expr::Method(
+                        Box::new(Expr::Var(acc.clone())),
+                        "set".into(),
+                        vec![Expr::Var(k), Expr::Var(item.clone())],
+                    )),
+                );
+                Expr::Call("foldl".into(), vec![
+                    values,
+                    Self::empty_owner("Map"),
+                    Expr::Lambda(item, Box::new(Expr::Lambda(acc, Box::new(step)))),
+                ])
+            }
+            _ => field,
+        }
+    }
+    fn loop_result(
+        &mut self,
+        variables: std::collections::BTreeMap<String, Type>,
+        iteration: Expr,
+        record: String,
+        returning: bool,
+    ) -> Vec<Statement> {
+        let value = self.fresh_name();
         let mut out = vec![Statement::Let(
-            result.clone(),
+            value.clone(),
             Some(Type::Named(record)),
             iteration,
         )];
+        let locals = if returning {
+            Expr::Field(Box::new(Expr::Var(value.clone())), "locals".into())
+        } else {
+            Expr::Var(value.clone())
+        };
+        let mut restore = Vec::new();
         for (n, t) in variables {
-            let marker = self.assignment(n.clone());
+            let field = Expr::Field(Box::new(locals.clone()), n.clone());
+            // Option.fold's continuation is read-only over captures. Transfer
+            // direct owners through immutable views once at the boundary,
+            // never per step. Only the fallthrough arm recreates an owner.
+            let read = if returning {
+                self.resume_local(&mut out, field, &t)
+            } else {
+                field
+            };
+            restore.push(Statement::Let(self.assignment(n), Some(t), read));
+        }
+        if returning {
+            let binding = self.fresh_name();
+            self.loop_exits.insert(binding.clone());
             out.push(Statement::Let(
-                marker,
-                Some(t),
-                Expr::Field(Box::new(Expr::Var(result.clone())), n),
+                binding,
+                None,
+                Expr::Field(Box::new(Expr::Var(value)), "answer".into()),
             ));
         }
-        Ok(out)
+        out.extend(restore);
+        out
     }
 }
 
@@ -2281,6 +2491,8 @@ fn parser(
         .collect();
     let state_names=ts.windows(2).filter(|w|w[0].text=="state").map(|w|w[1].text.clone()).collect();
     Ok(Parser {
+        function_result: None,
+        loop_exits: Default::default(),
         probe: None,
         written: None,
         state_names,

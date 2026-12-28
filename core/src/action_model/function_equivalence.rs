@@ -78,7 +78,7 @@ pub struct FunctionReplacement {
     pub schema: u32,
     pub semantics: String,
     pub input_core_sha256: String,
-    #[serde(deserialize_with = "crate::bounded_json::value")]
+    #[serde(deserialize_with = "crate::bounded_json::selected")]
     pub selected: serde_json::Value,
     pub knowledge: registry::Bundle,
     pub proofs: BTreeMap<String, Proof>,
@@ -97,11 +97,12 @@ pub fn check_functions(module: &CheckedModule, request: &FunctionReplacement) ->
     if a.functions.len() != b.functions.len() { return Err("pure replacement changes function declarations".into()); }
     let mut changed = BTreeSet::new();
     for (old, new) in a.functions.iter().zip(&b.functions) {
-        let mut signature = old.clone(); signature.body = new.body.clone();
-        if registry::canonical(&signature)? != registry::canonical(new)? {
+        // Compare the checked executable fields directly. Knowledge object
+        // canonicalization has a separate, smaller JSON nesting budget.
+        if old.name != new.name || old.params != new.params || old.result != new.result {
             return Err("pure replacement changes function interface".into());
         }
-        if registry::canonical(&old.body)? != registry::canonical(&new.body)? { changed.insert(old.name.clone()); }
+        if old.body != new.body { changed.insert(old.name.clone()); }
     }
     let mut same = a.clone(); same.functions = b.functions.clone();
     if serde_json::to_vec(&same).map_err(|e|e.to_string())? != serde_json::to_vec(b).map_err(|e|e.to_string())? {

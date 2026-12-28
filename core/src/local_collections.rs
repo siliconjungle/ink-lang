@@ -6,6 +6,9 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+mod readonly;
+pub use readonly::readonly_map_parameter;
+
 pub fn key_type(t: &Type) -> bool {
     matches!(t, Type::U32 | Type::U64 | Type::I32 | Type::Bool)
 }
@@ -315,8 +318,19 @@ fn infer_with_receiver(
     })())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureMode {
+    Ordinary,
+    Once,
+    ListMap,
+    Parallel,
+}
+
 #[derive(Clone, Default)]
 struct Uses {
+    // Binding identities, so rebinding a name cannot inherit a capture loan.
+    map_captures: BTreeSet<String>,
+    parallel: bool,
     ids: BTreeMap<String, String>,
     moved: BTreeSet<String>,
     next: usize,
@@ -400,7 +414,7 @@ impl Uses {
                 let Type::List(out) = &t else { unreachable!() };
                 self.walk(&a[0], env, p, None, false)?;
                 self.walk(&a[1], env, p, Some(&Type::U32), false)?;
-                self.callback(&a[2], env, p, &[Type::U32, *inner], out, false)?;
+                self.callback_mode(&a[2], env, p, &[Type::U32, *inner], out, false, CaptureMode::Parallel)?;
             }
             Expr::Call(n, a) if n == "choose" => {
                 self.walk(&a[0], env, p, Some(&Type::Bool), false)?;
@@ -486,7 +500,7 @@ impl Uses {
                         unreachable!()
                     };
                     self.walk(&a[0], env, p, Some(&Type::U32), false)?;
-                    self.callback(&a[1], env, p, &[Type::U32, *inner.clone()], inner, false)?;
+                    self.callback_mode(&a[1], env, p, &[Type::U32, *inner.clone()], inner, false, CaptureMode::Parallel)?;
                     return Ok(());
                 }
                 if n == "split_at" {
@@ -534,25 +548,14 @@ impl Uses {
                         _ => vec![],
                     },
                     Type::List(inner) => match n.as_str() {
-                        "map" | "filter" => {
-                            self.callback(
-                                &a[0],
-                                env,
-                                p,
-                                &[*inner],
-                                if n == "filter" {
-                                    &Type::Bool
-                                } else {
-                                    let Type::List(t) = &t else { unreachable!() };
-                                    t
-                                },
-                                false,
-                            )?;
+                        "filter" => {
+                            self.callback(&a[0], env, p, &[*inner], &Type::Bool, false)?;
                             return Ok(());
                         }
-                        "map_indexed" => {
+                        "map" | "map_indexed" => {
                             let Type::List(out) = &t else { unreachable!() };
-                            self.callback(&a[0], env, p, &[Type::U32, *inner], out, false)?;
+                            let params = if n == "map" { vec![*inner] } else { vec![Type::U32, *inner] };
+                            self.callback_mode(&a[0], env, p, &params, out, false, CaptureMode::ListMap)?;
                             return Ok(());
                         }
                         "zip" => {
@@ -564,6 +567,10 @@ impl Uses {
                             self.callback(&a[1], env, p, &[*inner, *other], out, false)?;
                             return Ok(());
                         }
+                        // A computed list or count can move a captured map,
+                        // including while evaluating a later call argument.
+                        "concat" => vec![Type::List(inner)],
+                        "drop" | "take" => vec![Type::U32],
                         "at_or" => vec![Type::U32, *inner],
                         _ => vec![],
                     },
@@ -639,8 +646,18 @@ impl Uses {
                         })
                         .collect::<LangResult<Vec<_>>>()?
                 };
-                for (e, t) in a.iter().zip(ts.iter()) {
-                    self.walk(e, env, p, Some(t), false)?;
+                for (i, (e, t)) in a.iter().zip(&ts).enumerate() {
+                    // Only lend a captured place. Computed arguments and ordinary
+                    // transfers still move. A competing move of the same place
+                    // or its owner fails here or at the callback boundary.
+                    let lend = matches!(t, Type::Map(..))
+                        && !self.map_captures.is_empty()
+                        && crate::collection_facts::lexical_projection(e)
+                            .and_then(|(root, _)| self.ids.get(root))
+                            .is_some_and(|id| self.map_captures.contains(id))
+                        && crate::declarations::function(p, n)
+                            .is_some_and(|f| readonly_map_parameter(p, f, i));
+                    self.walk(e, env, p, Some(t), lend)?;
                 }
             }
             Expr::Binary(op, a, b) => {
@@ -686,18 +703,25 @@ impl Uses {
         result: &Type,
         borrow_acc: bool,
     ) -> LangResult<()> {
-        self.callback_mode(e,env,p,params,result,borrow_acc,false)
+        self.callback_mode(e,env,p,params,result,borrow_acc,CaptureMode::Ordinary)
     }
     /// Variant folds select exactly one arm and invoke it once. Owned result
     /// carriers may consume captures; plain observations remain readonly,
     /// including the callbacks used by source pre/postcondition checks.
     fn once_callback(&mut self,e:&Expr,env:&Env,p:&Program,params:&[Type],result:&Type)->LangResult<()> {
-        self.callback_mode(e,env,p,params,result,false,owned(result,p))
+        let mode = if owned(result, p) { CaptureMode::Once } else { CaptureMode::Ordinary };
+        self.callback_mode(e,env,p,params,result,false,mode)
     }
-    fn callback_mode(&mut self,e:&Expr,env:&Env,p:&Program,params:&[Type],result:&Type,borrow_acc:bool,consume_captures:bool)->LangResult<()> {
+    fn callback_mode(&mut self,e:&Expr,env:&Env,p:&Program,params:&[Type],result:&Type,borrow_acc:bool,mode:CaptureMode)->LangResult<()> {
+        let consume_captures = mode == CaptureMode::Once;
         let captured = self.ids.values().cloned().collect::<Vec<_>>();
         let before = self.moved.clone();
         let mut local = self.clone();
+        local.parallel |= mode == CaptureMode::Parallel;
+        local.map_captures.clear();
+        if mode == CaptureMode::ListMap && !local.parallel {
+            local.map_captures.extend(captured.iter().cloned());
+        }
         let mut ts = env.clone();
         let mut body = e;
         let mut borrowed_id = None;
