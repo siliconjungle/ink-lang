@@ -35,7 +35,16 @@ change step(input:app.Input)->app.Output writes(Session) {
 }
 ```
 
-Build into a fresh directory:
+For data shared by multiple windows, pass `--guard-storage save,world.slot` to
+`ink build-app`. Supply a comma-separated list of distinct storage keys.
+For each guarded key, load the record first. The host remembers the revision
+it returned, including a confirmed missing key. A successful store updates
+that revision. If another session wrote first, the store fails with
+`stale checkpoint` and leaves the newer bytes in place. Reload and resolve
+the conflict before saving again. Never retry a rejected write blindly.
+Keys omitted from the list retain the usual store behavior.
+
+Build into a fresh directory.
 
 ```sh
 ink build-app examples/graphics/application.ink configuration step --frame frame --target all -o build/swatch

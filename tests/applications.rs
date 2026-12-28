@@ -70,6 +70,42 @@ fn web(source: &str) -> [&str; 8] {
     ]
 }
 #[test]
+fn guarded_storage_is_opt_in_and_bound_to_the_packaged_application() {
+    let temp = Temp::new("guard-storage");
+    let mut args = web(SOURCE).to_vec();
+    let ordinary = temp.0.join("ordinary");
+    success(&args, &ordinary);
+    assert!(json(ordinary.join("app.json"))
+        .get("guarded_storage")
+        .is_none());
+    args.extend(["--guard-storage", "world.slot,save-1"]);
+    let guarded = temp.0.join("guarded");
+    success(&args, &guarded);
+    let app = json(guarded.join("app.json"));
+    assert_eq!(
+        app["guarded_storage"],
+        serde_json::json!(["save-1", "world.slot"])
+    );
+    let module = fs::read_to_string(guarded.join("web/manifest.mjs")).unwrap();
+    let raw = module
+        .trim()
+        .strip_prefix("export default ")
+        .unwrap()
+        .strip_suffix(';')
+        .unwrap();
+    assert_eq!(serde_json::from_str::<Value>(raw).unwrap(), app);
+    let long = "a".repeat(97);
+    for invalid in [
+        "", "a,", ",a", "a,a", "a..b", "../save", ".dot", "a b", "β", &long,
+    ] {
+        *args.last_mut().unwrap() = invalid;
+        reject(&args, &temp.0.join("bad"), "--guard-storage");
+    }
+    args.extend(["--guard-storage", "again"]);
+    reject(&args, &temp.0.join("repeated"), "repeated argument");
+}
+
+#[test]
 fn cached_applications_refresh_assets_and_recover_after_damage() {
     let temp = Temp::new("cache-app");
     let source = temp.0.join("swatch.ink");

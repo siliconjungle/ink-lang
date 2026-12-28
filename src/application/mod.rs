@@ -16,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
-pub const HELP:&str="ink build-app SOURCE CONFIGURATION STEP --frame FUNCTION [--graphics SOURCE | --shader FILE] [--target web|native|all] [--web-cpu javascript|wasm32] [--web-transfer json|words] [--native-typed] [--native-share-records MODULE.TYPE,...] [--rust-borrow FUNCTION.PARAMETER,...] [--rust-borrow-type MODULE.TYPE,...] [--web-graphics both|webgpu|webgl2] [--source-map] [--cargo PATH] -o FRESH_DIRECTORY";
+pub const HELP:&str="ink build-app SOURCE CONFIGURATION STEP --frame FUNCTION [--graphics SOURCE | --shader FILE] [--target web|native|all] [--web-cpu javascript|wasm32] [--web-transfer json|words] [--native-typed] [--native-share-records MODULE.TYPE,...] [--rust-borrow FUNCTION.PARAMETER,...] [--rust-borrow-type MODULE.TYPE,...] [--web-graphics both|webgpu|webgl2] [--guard-storage KEY,...] [--source-map] [--cargo PATH] -o FRESH_DIRECTORY";
 struct Request<'a> {
     source: &'a Path,
     config: &'a str,
@@ -28,6 +28,7 @@ struct Request<'a> {
     native: bool,
     typed: bool,
     shared_records: BTreeSet<&'a str>,
+    guarded_storage: BTreeSet<&'a str>,
     source_map: bool,
     rust_borrows: BTreeSet<&'a str>,
     borrow_types: BTreeSet<&'a str>,
@@ -70,6 +71,7 @@ impl<'a> Request<'a> {
                     | "--rust-borrow"
                     | "--rust-borrow-type"
                     | "--native-share-records"
+                    | "--guard-storage"
                     | "--web-graphics"
                     | "--cargo"
                     | "-o"
@@ -95,6 +97,14 @@ impl<'a> Request<'a> {
         }
         if typed && (target == "web" || source_map) {
             return Err("--native-typed requires a native output without --source-map".into());
+        }
+        let mut guarded_storage = BTreeSet::new();
+        if let Some(keys) = get("--guard-storage") {
+            for key in keys.split(',') {
+                if !identifier(key) || !guarded_storage.insert(key) {
+                    return Err("invalid or duplicate --guard-storage key".into());
+                }
+            }
         }
         let mut shared_records = BTreeSet::new();
         if let Some(list) = get("--native-share-records") {
@@ -132,6 +142,7 @@ impl<'a> Request<'a> {
         Ok(Self {
             typed,
             shared_records,
+            guarded_storage,
             rust_borrows,
             borrow_types,
             source: Path::new(source),
@@ -663,6 +674,9 @@ pub fn command(args: &[String]) -> LangResult<()> {
     }
     if req.typed {
         manifest["native_typed"] = json!({"shared_records":req.shared_records,"buffers":"assets"});
+    }
+    if !req.guarded_storage.is_empty() {
+        manifest["guarded_storage"] = json!(&req.guarded_storage);
     }
     let descriptor = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
     write(out, "app.json", &descriptor)?;
