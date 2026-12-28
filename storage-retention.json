@@ -2,6 +2,14 @@
   "schema": 1,
   "keep": [
     {
+      "path": "core/src/syntax.rs",
+      "reason": "Keep the shared continuation of independent action branches in lexical scope."
+    },
+    {
+      "path": "core/tests/language_foundations.rs",
+      "reason": "Reproduce branch size, early return, shadowing and event order checks."
+    },
+    {
       "path": "docs/applications.md",
       "reason": "Packaged application storage guard options and recovery behavior."
     },

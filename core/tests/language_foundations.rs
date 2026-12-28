@@ -735,6 +735,64 @@ fn returning_action_branches_preserve_legacy_fallback_without_executing_it() {
 }
 
 #[test]
+fn mutable_actions_keep_a_single_tail_across_independent_effects() {
+    use ink_core::syntax::Statement;
+
+    let mut source = String::from(
+        r#"module shared_tail;
+        event seen:u32;
+        change play(c:Bool)->u32 emits(seen) {
+          var x:u32=1;
+          x=x+2;
+        "#,
+    );
+    // Even a much shorter sequence used to exceed the expansion limit.
+    for _ in 0..32 {
+        source.push_str("if c {let x:u32=9;emit seen(x);} else {emit seen(x);}");
+    }
+    source.push_str("x=x+1; return x;}");
+    let p = parse(&source).unwrap();
+    let body = &p.actions[0].body;
+    assert_eq!(body.len(), 36);
+    assert!(matches!(body.last(), Some(Statement::Return(_))));
+    let mut r = Runtime::new(p).unwrap();
+    for (flag, value) in [(true, 9), (false, 3)] {
+        let reply = r.invoke_json("play", &json!([flag])).unwrap();
+        assert!(reply.committed);
+        assert_eq!(reply.result.json(), json!(4));
+        assert_eq!(reply.events.len(), 32);
+        assert!(reply.events.iter().all(|e| e.value.json() == json!(value)));
+    }
+}
+
+#[test]
+fn mutable_actions_keep_the_right_bindings_across_early_exit_and_fallthrough() {
+    let source = r#"module mutable_flow;
+      event seen:u32;
+      change play(flag:Bool,stop:Bool)->u32 emits(seen) {
+        var x:u32=5;
+        if flag {x=x+1;} else {x=x+2;}
+        if stop {emit seen(x); return x;}
+        if flag {let v=x+3;emit seen(v);}
+        x=x+10;emit seen(x);return x;
+      }
+    "#;
+    let mut r = Runtime::new(parse(source).unwrap()).unwrap();
+    for (flag, stop, result, events) in [
+        (true, true, 6, json!([6])),
+        (false, true, 7, json!([7])),
+        (true, false, 16, json!([9, 16])),
+        (false, false, 17, json!([17])),
+    ] {
+        let reply = r.invoke_json("play", &json!([flag, stop])).unwrap();
+        assert!(reply.committed);
+        assert_eq!(reply.result.json(), json!(result));
+        let values: Vec<_> = reply.events.iter().map(|e| e.value.json()).collect();
+        assert_eq!(json!(values), events);
+    }
+}
+
+#[test]
 fn mutable_action_branches_rejoin_values_and_discard_caller_continuations_on_return() {
     let source = r#"module mutable_actions;
       enum Error{Failed,}
