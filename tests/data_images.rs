@@ -85,6 +85,23 @@ fn cli_replays_packets_and_rejects_changed_generator_values_or_unsupported_targe
     for file in receipt["data_images"]["providers"].as_array().unwrap() {
         assert!(directory.join("output").join(file["path"].as_str().unwrap()).is_file());
     }
+    let parsed = Command::new(env!("CARGO_BIN_EXE_ink"))
+        .current_dir(&directory)
+        .args(["build", "source.ink", "--target", "javascript", "--js-metadata", "parsed", "--data-images", "images.json", "-o", "output/parsed.mjs"])
+        .output().unwrap();
+    assert!(parsed.status.success(), "{}", String::from_utf8_lossy(&parsed.stderr));
+    let packed: serde_json::Value = serde_json::from_slice(&fs::read(directory.join("output/parsed.mjs.plan.json")).unwrap()).unwrap();
+    for provider in packed["data_images"]["providers"].as_array().unwrap() {
+        let path = provider["path"].as_str().unwrap();
+        assert!(receipt["data_images"]["providers"].as_array().unwrap().iter().all(|plain| plain["path"] != path));
+        if path.ends_with(".mjs") {
+            assert!(fs::read_to_string(directory.join("output").join(path)).unwrap().contains("export const metadata = JSON.parse('"));
+        }
+    }
+    let check = Command::new("node").current_dir(directory.join("output")).args(["--input-type=module", "-e",
+        "import assert from 'node:assert/strict';import * as a from './program.mjs';import * as b from './parsed.mjs';assert.deepEqual(a.functions.asset(),b.functions.asset());assert.deepEqual(a.metadata,b.metadata);"
+    ]).output().unwrap();
+    assert!(check.status.success(), "{}", String::from_utf8_lossy(&check.stderr));
     fs::write(directory.join("generator.ink"),"module generator;fn make()->List<u32>{return [4294967295,0,2];}").unwrap();
     let wrong = run("javascript");
     assert!(!wrong.status.success());

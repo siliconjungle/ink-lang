@@ -10,15 +10,15 @@ ink build game.ink --target javascript -o build/game.mjs
 ink build game.ink --target native -o build/game
 ~~~
 
-The log reports hits, misses, stores, damage and reused Rust inputs on standard
-error. Application packages still require a fresh output directory on every run.
+The log reports hits, misses, stores, damage and reuse after admission on
+standard error. Application packages still require a fresh output directory on every run.
 
 ## Which work can be reused?
 
 | Build | Reused work | Work performed again |
 | --- | --- | --- |
 | `check SOURCE.ink --json` | The successful output line | Import walk and input hashing |
-| Plain `build SOURCE.ink --target javascript -o OUTPUT` | JavaScript and plan file | Import walk, hashing and output publication |
+| Plain `build SOURCE.ink --target javascript [--js-metadata MODE] -o OUTPUT` | JavaScript and plan file | Import walk, hashing and output publication |
 | `emit-rust` and state builds targeting Rust, native or Wasm | Generated source and, for projects, the ABI and wire contracts | Admission, selection, exports, requested initial state, maps, packaging and any required Cargo invocation |
 | `build-app` with a plain Ink entry | CPU emission, evaluated configuration and frame data, and generated shader source | Asset validation and hashing, shader validation, matching the frame to that shader, instance preparation, packaging and Cargo where required |
 | Applications with a separate `--graphics` entry | A separate entry for each source graph | A changed file invalidates each graph that imports it |
@@ -48,6 +48,24 @@ after source generation, such as the browser transfer mode, are applied again.
 Standalone Rust emissions use the checked core identity, table representation
 and any checked selection's input, result and package. Selection and proof
 checking retain their ordinary validation.
+
+### Plain JavaScript builds
+
+On an exact hit, the compiler checks the raw source key and restores the
+module and its plan together. On a miss, it parses and checks the edited
+program. If the checked core identity, source argument, metadata encoding,
+compiler and settings all match a previous build, the log reports
+`reused`. Only a small reference to that verified output is stored for the
+new source key. For example, some comments in imported helpers leave the
+checked module unchanged. A change to a generated type name or to a reachable
+function changes the checked identity and forces fresh emission.
+
+The default encoding and explicit `--js-metadata literal` share an entry.
+`--js-metadata parsed` has a separate identity. A build with a source map,
+a selection, initial data or any other extra option bypasses whole-command
+reuse. The compiler checks the recorded size and digest of both files before
+writing either. It can decompress large pairs concurrently when multiple
+cores are available. Set `INK_THREADS=1` for sequential reads.
 
 ## Cargo
 

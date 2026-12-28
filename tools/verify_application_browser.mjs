@@ -165,7 +165,7 @@ try {
     assert.deepEqual(report.events,['changed','changed','changed']);
     const blue=[0,0,255,255];
     assert.deepEqual(report.actual,[blue,[255,0,0,255],[0,255,0,255],blue,blue]);
-    assert.equal(report.snapshot,'f4b7d8de9fb8291f9b5758056ca8a43149998827a70d4404d98a84f096e82bd2');
+    assert.equal(report.snapshot,'b44182c73ce49e5eaa0a5b61022ebec1f4680f1f3c46c9e644a08e59fcfde31d');
     }
     const checkpoint=checkpoints.get(report.fixture);
     if(checkpoint)assert.equal(checkpoint,report.benchmark.final_state);

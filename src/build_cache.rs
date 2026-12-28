@@ -5,8 +5,11 @@
 //! read are byte-for-byte what they were when the result was produced:
 //!
 //! * `ink check SOURCE.ink --json`
-//! * `ink build SOURCE.ink --target javascript -o OUTPUT`
+//! * `ink build SOURCE.ink --target javascript [--js-metadata MODE] -o OUTPUT`
 //!
+//! A changed plain JavaScript build still admits the new program. If its
+//! checked identity and source argument are unchanged, it can reuse the
+//! original emission and plan. Exact requests point to that shared output.
 //! Rust and application builds can reuse individual source emissions after
 //! checking. They always run the rest of the command. The
 //! directory is trusted exactly as the output directory is: whoever can write
@@ -23,7 +26,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     env, fs,
-    io::{Read, Write},
+    io::{BufReader, Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
 };
@@ -51,13 +54,14 @@ pub fn record_applied_rules(count: usize) {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Shape {
     CheckJson,
-    BuildJavascript { out: String },
+    BuildJavascript { out: String, parsed: bool },
 }
 
 impl Shape {
     fn name(&self) -> &'static str {
         match self {
             Self::CheckJson => "check-json",
+            Self::BuildJavascript { parsed: true, .. } => "build-javascript-parsed",
             Self::BuildJavascript { .. } => "build-javascript",
         }
     }
@@ -76,18 +80,36 @@ fn shape(args: &[String]) -> Option<(Shape, &str)> {
             plain_source(source).map(|source| (Shape::CheckJson, source))
         }
         [cmd, source, rest @ ..] if cmd == "build" => {
-            let out = match rest {
-                [t, js, o, out] | [o, out, t, js]
-                    if t == "--target" && js == "javascript" && o == "-o" =>
-                {
-                    out
+            let mut target = false;
+            let mut out = None;
+            let mut metadata = None;
+            for pair in rest.chunks(2) {
+                let [key, value] = pair else { return None };
+                match key.as_str() {
+                    "--target" if !target && value == "javascript" => target = true,
+                    "-o" if out.is_none() && !value.is_empty() && !value.starts_with('-') => {
+                        out = Some(value)
+                    }
+                    "--js-metadata" if metadata.is_none() => {
+                        metadata = Some(match value.as_str() {
+                            "parsed" => true,
+                            "literal" => false,
+                            _ => return None,
+                        })
+                    }
+                    _ => return None,
                 }
-                _ => return None,
-            };
-            if out.is_empty() || out.starts_with('-') {
+            }
+            if !target {
                 return None;
             }
-            plain_source(source).map(|source| (Shape::BuildJavascript { out: out.clone() }, source))
+            Some((
+                Shape::BuildJavascript {
+                    out: out?.clone(),
+                    parsed: metadata.unwrap_or(false),
+                },
+                plain_source(source)?,
+            ))
         }
         _ => None,
     }
@@ -127,6 +149,29 @@ fn inflate(stored: &[u8], length: u64) -> Option<Vec<u8>> {
         .read_to_end(&mut bytes)
         .ok()?;
     (bytes.len() as u64 == length).then_some(bytes)
+}
+
+/// Stream the compressed input. Reserve the output plus the byte used to
+/// detect a false length, with a bounded hint even for a damaged manifest.
+fn read_output(entry: &Path, index: usize, suffix: &str, record: &Value) -> Option<Vec<u8>> {
+    let length = record["bytes"].as_u64()?;
+    let limit = length.checked_add(1)?;
+    let expected = record["sha256"].as_str()?;
+    if record["suffix"] != suffix || !is_digest(expected) {
+        return None;
+    }
+    let file = fs::File::open(entry.join(index.to_string())).ok()?;
+    let reserve = limit
+        .min(file.metadata().ok()?.len().saturating_mul(32))
+        .min(1 << 28);
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(reserve as usize).ok()?;
+    let input = BufReader::with_capacity(1 << 17, file);
+    flate2::bufread::DeflateDecoder::new(input)
+        .take(limit)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 == length && hex(&bytes) == expected).then_some(bytes)
 }
 
 /// Replace `path` as one step so a reader never sees a partial file.
@@ -234,6 +279,11 @@ fn settings() -> Vec<(String, String)> {
     settings
 }
 
+enum Lookup {
+    Exact,
+    Checked,
+}
+
 /// One cached command line, bound to the inputs it had when opened.
 pub struct Request {
     root: PathBuf,
@@ -241,6 +291,8 @@ pub struct Request {
     shape: Shape,
     source: String,
     key: String,
+    checked: Option<String>,
+    reused: bool,
 }
 
 impl Request {
@@ -257,6 +309,8 @@ impl Request {
             shape,
             source: source.to_owned(),
             key,
+            checked: None,
+            reused: false,
         })
     }
 
@@ -264,14 +318,36 @@ impl Request {
         self.root.join("v2")
     }
 
-    fn entry(&self) -> PathBuf {
-        self.entries().join(&self.key[..2]).join(&self.key)
+    fn entry(&self, key: &str) -> PathBuf {
+        self.entries().join(&key[..2]).join(key)
+    }
+
+    // An exact source request names a checked output by digest. Bind both
+    // digests so a damaged or misplaced link cannot select another program.
+    fn link(&self) -> PathBuf {
+        self.entry(&self.key).with_extension("ref")
+    }
+
+    fn reference(&self, output: &str) -> String {
+        let checksum = hex(format!("{}{output}", self.key).as_bytes());
+        format!("{output}{checksum}")
+    }
+
+    fn linked_output(&self) -> Option<String> {
+        let mut text = String::new();
+        fs::File::open(self.link())
+            .ok()?
+            .take(129)
+            .read_to_string(&mut text)
+            .ok()?;
+        let output = text.get(..64)?;
+        (is_digest(output) && self.reference(output) == text).then(|| output.to_owned())
     }
 
     fn outputs(&self) -> Vec<(&'static str, PathBuf)> {
         match &self.shape {
             Shape::CheckJson => vec![],
-            Shape::BuildJavascript { out } => vec![
+            Shape::BuildJavascript { out, .. } => vec![
                 ("", PathBuf::from(out)),
                 (PLAN_SUFFIX, PathBuf::from(format!("{out}{PLAN_SUFFIX}"))),
             ],
@@ -281,12 +357,50 @@ impl Request {
     /// Write the stored outputs and return the standard output to repeat, or
     /// `None` to run the command. A damaged entry is removed.
     pub fn restore(&self) -> Option<String> {
-        let entry = self.entry();
-        let Ok(bytes) = fs::read(entry.join("manifest.json")) else {
-            log("miss", &self.key);
-            return None;
+        let output = match self.shape {
+            Shape::CheckJson => None,
+            Shape::BuildJavascript { .. } => self.linked_output(),
         };
-        let restored = self.read(&entry, &bytes);
+        self.restore_entry(output.as_deref().unwrap_or(&self.key), Lookup::Exact)
+    }
+
+    /// Only called after full admission. The plain JavaScript shape has no
+    /// supplied plan, source map, initial state, data images or other inputs.
+    /// Its output depends on the source argument and checked module, not
+    /// the byte positions of the tokens in any imported file.
+    pub fn checked_javascript(&mut self, module: &crate::core::CheckedModule) -> Option<String> {
+        if !matches!(self.shape, Shape::BuildJavascript { .. }) {
+            return None;
+        }
+        let key = hex(&serde_json::to_vec(&(
+            FORMAT,
+            "checked-javascript",
+            self.shape.name(),
+            &self.compiler,
+            &self.source,
+            settings(),
+            module.identity().ok()?,
+        ))
+        .ok()?);
+        self.checked = Some(key.clone());
+        let line = self.restore_entry(&key, Lookup::Checked)?;
+        self.reused = true;
+        Some(line)
+    }
+
+    fn restore_entry(&self, output: &str, lookup: Lookup) -> Option<String> {
+        let entry = self.entry(output);
+        // Entries are published by renaming a complete staging directory.
+        // An existing directory with no manifest is damaged, too.
+        if !entry.is_dir() {
+            if let Lookup::Exact = lookup {
+                log("miss", &self.key);
+            }
+            return None;
+        }
+        let restored = fs::read(entry.join("manifest.json"))
+            .ok()
+            .and_then(|bytes| self.read(&entry, &bytes, output));
         if restored.is_none() {
             log("damaged", &self.key);
             let _ = fs::remove_dir_all(&entry);
@@ -298,39 +412,59 @@ impl Request {
             }
             fs::write(path, blob).ok()?;
         }
-        log("hit", &self.key);
+        log(
+            match lookup {
+                Lookup::Exact => "hit",
+                Lookup::Checked => "reused",
+            },
+            &self.key,
+        );
         Some(match &self.shape {
             Shape::CheckJson => stdout,
-            Shape::BuildJavascript { out } => {
+            Shape::BuildJavascript { out, .. } => {
                 format!("{}\n", javascript_notice(out, stdout.parse().ok()?))
             }
         })
     }
 
-    fn read(&self, entry: &Path, manifest: &[u8]) -> Option<(Vec<Vec<u8>>, String)> {
+    fn read(&self, entry: &Path, manifest: &[u8], output: &str) -> Option<(Vec<Vec<u8>>, String)> {
         let manifest: Value = serde_json::from_slice(manifest).ok()?;
         let outputs = self.outputs();
         let recorded = manifest["outputs"].as_array()?;
         if manifest["format"] != FORMAT
             || manifest["shape"] != self.shape.name()
-            || manifest["key"] != self.key.as_str()
+            || manifest["key"] != output
             || recorded.len() != outputs.len()
         {
             return None;
-        }
-        let mut blobs = Vec::with_capacity(outputs.len());
-        for (index, ((suffix, _), record)) in outputs.iter().zip(recorded).enumerate() {
-            let stored = fs::read(entry.join(index.to_string())).ok()?;
-            let blob = inflate(&stored, record["bytes"].as_u64()?)?;
-            if record["suffix"] != *suffix || record["sha256"] != hex(&blob).as_str() {
-                return None;
-            }
-            blobs.push(blob);
         }
         let stdout = manifest["stdout"].as_str()?;
         if manifest["stdout_sha256"] != hex(stdout.as_bytes()).as_str() {
             return None;
         }
+        // The program and its plan are independent. Verify both completely
+        // before publishing either, including on the single-thread path.
+        let load = |i: usize| read_output(entry, i, outputs[i].0, &recorded[i]);
+        let blobs = match recorded.as_slice() {
+            [] => Vec::new(),
+            [js, plan]
+                if js["bytes"].as_u64()? >= 1 << 20
+                    && plan["bytes"].as_u64()? >= 1 << 20
+                    && env::var("INK_THREADS").as_deref() != Ok("1")
+                    && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1) =>
+            {
+                std::thread::scope(|scope| {
+                    let plan = std::thread::Builder::new().spawn_scoped(scope, || load(1));
+                    let main = load(0);
+                    let plan = match plan {
+                        Ok(thread) => thread.join().ok()?,
+                        Err(_) => load(1),
+                    };
+                    Some(vec![main?, plan?])
+                })?
+            }
+            _ => (0..outputs.len()).map(load).collect::<Option<Vec<_>>>()?,
+        };
         Some((blobs, stdout.to_owned()))
     }
 
@@ -350,15 +484,26 @@ impl Request {
         if key(&self.compiler, &self.shape, &self.source)? != self.key {
             return None;
         }
+        let output = self.checked.as_deref().unwrap_or(&self.key);
+        if !self.reused {
+            self.store_entry(output, stdout)?;
+        }
+        if self.checked.is_some() {
+            publish(&self.link(), self.reference(output).as_bytes())?;
+        }
+        Some(())
+    }
+
+    fn store_entry(&self, output: &str, stdout: Option<&str>) -> Option<()> {
         let stdout = match (&self.shape, stdout) {
             (Shape::CheckJson, Some(text)) => text.to_owned(),
             (Shape::BuildJavascript { .. }, None) => APPLIED_RULES.load(Relaxed).to_string(),
             _ => return None,
         };
-        let entry = self.entry();
-        let staging =
-            self.entries()
-                .join(format!(".tmp-{}-{}", std::process::id(), &self.key[..16]));
+        let entry = self.entry(output);
+        let staging = self
+            .entries()
+            .join(format!(".tmp-{}-{}", std::process::id(), &output[..16]));
         let _ = fs::remove_dir_all(&staging);
         fs::create_dir_all(&staging).ok()?;
         let stored = (|| {
@@ -368,7 +513,7 @@ impl Request {
                 fs::write(staging.join(index.to_string()), deflate(&blob)?).ok()?;
                 records.push(json!({"suffix":suffix,"sha256":hex(&blob),"bytes":blob.len()}));
             }
-            let manifest = json!({"format":FORMAT,"shape":self.shape.name(),"key":self.key,
+            let manifest = json!({"format":FORMAT,"shape":self.shape.name(),"key":output,
                 "outputs":records,"stdout":stdout,"stdout_sha256":hex(stdout.as_bytes())});
             fs::write(
                 staging.join("manifest.json"),
@@ -396,9 +541,10 @@ mod tests {
     }
 
     #[test]
-    fn only_the_two_exact_command_lines_are_cached() {
+    fn only_plain_commands_with_recognized_options_are_cached() {
         let build = Shape::BuildJavascript {
             out: "o.mjs".into(),
+            parsed: false,
         };
         for accepted in [
             &["build", "a.ink", "--target", "javascript", "-o", "o.mjs"][..],
@@ -413,6 +559,48 @@ mod tests {
             assert_eq!(shape(&args(accepted)), Some((Shape::CheckJson, "a.ink")));
         }
         for refused in [
+            &[
+                "build",
+                "a.ink",
+                "--target",
+                "javascript",
+                "-o",
+                "o",
+                "--js-metadata",
+                "bad",
+            ][..],
+            &[
+                "build",
+                "a.ink",
+                "--target",
+                "javascript",
+                "-o",
+                "o",
+                "--js-metadata",
+                "parsed",
+                "--js-metadata",
+                "literal",
+            ],
+            &[
+                "build",
+                "a.ink",
+                "--target",
+                "javascript",
+                "--target",
+                "javascript",
+                "-o",
+                "o",
+            ],
+            &[
+                "build",
+                "a.ink",
+                "--target",
+                "javascript",
+                "-o",
+                "o",
+                "-o",
+                "m",
+            ],
             &["build", "a.ink", "--target", "rust", "-o", "o"][..],
             &[
                 "build",

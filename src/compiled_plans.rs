@@ -147,6 +147,20 @@ pub fn build_initialized(
     build_initialized_with_limits(plan, target, output, seed, cargo, crate::runtime::ComputeLimits::default())
 }
 pub fn build_initialized_with_limits(plan: &CheckedPlan, target: &str, output: &Path, seed: &[u8], cargo: Option<&str>, limits: crate::runtime::ComputeLimits) -> LangResult<()> {
+    build_initialized_with_metadata(
+        plan, target, output, seed, cargo, limits, ink_lowering_js::MetadataEncoding::Literal,
+    )
+}
+
+pub fn build_initialized_with_metadata(
+    plan: &CheckedPlan,
+    target: &str,
+    output: &Path,
+    seed: &[u8],
+    cargo: Option<&str>,
+    limits: crate::runtime::ComputeLimits,
+    encoding: ink_lowering_js::MetadataEncoding,
+) -> LangResult<()> {
     limits.validate()?;
     if limits.max_grouped_scalar_float_ops.is_some() && !matches!(target, "gpu" | "webgpu") {
         return Err("GPU compile limits require an initialized webgpu target".into());
@@ -170,7 +184,7 @@ pub fn build_initialized_with_limits(plan: &CheckedPlan, target: &str, output: &
         .unwrap_or_else(|| "cargo".into());
     match target {
         "javascript" => {
-            let code = ink_lowering_js::lower_planned(plan)?.javascript;
+            let code = ink_lowering_js::lower_planned_with_metadata(plan, encoding)?.javascript;
             crate::initial_state::javascript(output, &code, seed)?;
         }
         "rust" | "native" | "wasm32" => {
@@ -284,7 +298,7 @@ fn emit_state_route(plan: &CheckedPlan, target: &str, output: &Path, limits: cra
     crate::runtime::emit_routed_planned_with_limits(plan, &output.join("route"), limits)?;
     crate::runtime::install_usage_identity(&output.join("route"),&plan.original().identity()?)?;
     let entry = &route.package().entry;
-    let javascript = ink_lowering_js::lower(plan.module())?;
+    let javascript = ink_lowering_js::lower_with_metadata(plan.module(), ink_lowering_js::MetadataEncoding::Parsed)?;
     write(&output.join("pure.mjs"), javascript.javascript)?;
     write(
         &output.join("state.mjs"),

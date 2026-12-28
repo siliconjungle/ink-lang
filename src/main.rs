@@ -213,7 +213,7 @@ fn state_table_storage(args: &[String]) -> LangResult<state_native::TableStorage
         _ => Err("--table-storage must be ordered or indexed-slots".into()),
     }
 }
-fn run() -> LangResult<()> {
+fn run(cache: Option<&mut verified_language::build_cache::Request>) -> LangResult<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     let cmd = args.first().map(String::as_str).unwrap_or("help");
     if verified_language::development::COMMANDS.contains(&cmd) { return verified_language::development::command(&args); }
@@ -245,6 +245,7 @@ fn run() -> LangResult<()> {
         "--reference-budget",
         "--evaluation-budget",
         "--data-images",
+        "--js-metadata",
         "--input-receipt",
         "--measurement-mode",
         "--planning-cache",
@@ -319,6 +320,16 @@ fn run() -> LangResult<()> {
         }
     }
     let gpu_limits = gpu_compile_limits(&args,cmd)?;
+    use verified_language::javascript::MetadataEncoding;
+    let js_metadata = match arg_value(&args, "--js-metadata")?.as_deref() {
+        None => MetadataEncoding::Literal,
+        Some(_) if cmd != "build" || arg_value(&args, "--target")?.as_deref() != Some("javascript") => {
+            return Err("--js-metadata requires build --target javascript".into());
+        }
+        Some("literal") => MetadataEncoding::Literal,
+        Some("parsed") => MetadataEncoding::Parsed,
+        _ => return Err("--js-metadata must be literal or parsed".into()),
+    };
     let input_receipt = args.iter().any(|arg| arg == "--input-receipt");
     if arg_value(&args,"--data-images")?.is_some() {
         if cmd != "build" || arg_value(&args,"--target")?.as_deref() != Some("javascript") {
@@ -937,7 +948,7 @@ fn run() -> LangResult<()> {
         );
         println!("ink emit-core SOURCE -o CORE.json [--capture-sources INPUTS.json]\nink check-core CORE.json\nink emit-parameter-loans SOURCE [--core] -o PLAN.json (admissible immutable Rust helper parameters)\nink extend-core SOURCE REQUEST.json [--core] -o CORE.json\nink emit-actions SOURCE -o ACTIONS.json\nink check-actions SOURCE ACTIONS.json\nink emit-effects SOURCE -o EFFECTS.json\nink check-effects SOURCE EFFECTS.json\nink emit-access SOURCE -o ACCESS.json\nink check-access SOURCE ACCESS.json\nExecution/lowering commands also accept --core to read a checked CORE.json instead of source.\nChecked replacement packages: build ... --replacement PACKAGE.json");
         println!("ink verify-model DIRECTORY [--replay] (verify bindings; optionally replay training)\nink build-model SOURCE TRACE.json [--restore MODEL.snapshot] [--freeze | --freeze-roots A,B] [--specialize-frozen] --target TARGET -o NEW_DIRECTORY (train and publish; optionally bind immutable roots and withdraw their writers)\nink train SOURCE TRACE.json [--restore MODEL.snapshot] -o MODEL.snapshot (offline authored learning; complete-state resume)
-ink train SOURCE --objective NAME --data DATA.json [--method coordinate|relaxed] [--holes A,B] [--budget N] [--seed N] [--restore MODEL.snapshot] -o MODEL.snapshot (fit learn holes; also writes MODEL.snapshot.trace.json for build-model)\nink emit-holes SOURCE [-o HOLES.json] (learn hole parameter layout for hosts)\nink learn-rows SOURCE [--restore MODEL.snapshot] (learned parameters as keyed rows)\nink gate-edit SOURCE EDIT.json --objective NAME --data DATA.json [--restore MODEL.snapshot] [--allow-equal] -o MODEL.snapshot (admit a row edit only if the exact objective improves)\nink emit-circuit SOURCE FUNCTION [--restore MODEL.snapshot] -o CIRCUIT.json (exact affine/ReLU/ReGLU circuit of a finite function, checked on every input)\nink emit-mir SOURCE [--simplify] [-o MIR.json] (typed dataflow IR with effect order, placement and schedules)\nink train-circuit SOURCE FUNCTION --data EXAMPLES.json [--restore MODEL.snapshot] [--epochs N] [--seed N] -o EDIT.json (fit learn-hole tables by gradient through the function's exact circuit; writes a row edit for gate-edit)\nink emit-tasks SOURCE [-o TASKS.json] (effect and task manifest for hosts)\nink replay-task SOURCE TRACE.json [--restore SNAPSHOT] [--snapshot-out SNAPSHOT] [--portable] (re-run a recorded task trace sequentially and check it)\nink check SOURCE\nink execute SOURCE SCRIPT.json [--restore SNAPSHOT] [--snapshot-out SNAPSHOT] [--portable]\nink run SOURCE FUNCTION ARGS.json [--evaluation-budget N] [--input-receipt] (reference input identity and value; budget 1..10000000000; default100000000)\nink build SOURCE [--initial-state MODEL.snapshot] [--target native|wasm32|rust|javascript|webgpu] [--cpu x86-64-v3|native] -o OUTPUT (native and wasm32 use typed Rust; wasm32 uses SIMD; INK_WASM_OPT=wasm-opt runs binaryen)\nink build-libraries PACKET.json [--target javascript] -o DIRECTORY (checked immutable links between separately emitted libraries)\nink emit-state SOURCE -o DIRECTORY [--wasm-abi] [--table-storage ordered|indexed-slots]\nink check-representation SOURCE REQUEST.json\nink verify-library LOCK.json");
+ink train SOURCE --objective NAME --data DATA.json [--method coordinate|relaxed] [--holes A,B] [--budget N] [--seed N] [--restore MODEL.snapshot] -o MODEL.snapshot (fit learn holes; also writes MODEL.snapshot.trace.json for build-model)\nink emit-holes SOURCE [-o HOLES.json] (learn hole parameter layout for hosts)\nink learn-rows SOURCE [--restore MODEL.snapshot] (learned parameters as keyed rows)\nink gate-edit SOURCE EDIT.json --objective NAME --data DATA.json [--restore MODEL.snapshot] [--allow-equal] -o MODEL.snapshot (admit a row edit only if the exact objective improves)\nink emit-circuit SOURCE FUNCTION [--restore MODEL.snapshot] -o CIRCUIT.json (exact affine/ReLU/ReGLU circuit of a finite function, checked on every input)\nink emit-mir SOURCE [--simplify] [-o MIR.json] (typed dataflow IR with effect order, placement and schedules)\nink train-circuit SOURCE FUNCTION --data EXAMPLES.json [--restore MODEL.snapshot] [--epochs N] [--seed N] -o EDIT.json (fit learn-hole tables by gradient through the function's exact circuit; writes a row edit for gate-edit)\nink emit-tasks SOURCE [-o TASKS.json] (effect and task manifest for hosts)\nink replay-task SOURCE TRACE.json [--restore SNAPSHOT] [--snapshot-out SNAPSHOT] [--portable] (re-run a recorded task trace sequentially and check it)\nink check SOURCE\nink execute SOURCE SCRIPT.json [--restore SNAPSHOT] [--snapshot-out SNAPSHOT] [--portable]\nink run SOURCE FUNCTION ARGS.json [--evaluation-budget N] [--input-receipt] (reference input identity and value; budget 1..10000000000; default100000000)\nink build SOURCE [--initial-state MODEL.snapshot] [--target native|wasm32|rust|javascript|webgpu] [--js-metadata literal|parsed] [--cpu x86-64-v3|native] -o OUTPUT (native and wasm32 use typed Rust; wasm32 uses SIMD; INK_WASM_OPT=wasm-opt runs binaryen)\nink build-libraries PACKET.json [--target javascript] -o DIRECTORY (checked immutable links between separately emitted libraries)\nink emit-state SOURCE -o DIRECTORY [--wasm-abi] [--table-storage ordered|indexed-slots]\nink check-representation SOURCE REQUEST.json\nink verify-library LOCK.json");
 
         return Ok(());
     }
@@ -1245,6 +1256,7 @@ ink train SOURCE --objective NAME --data DATA.json [--method coordinate|relaxed]
                 if arg.starts_with("--")
                     && ![
                         "--plan",
+                        "--js-metadata",
                         "--initial-state",
                         "--core",
                         "--target",
@@ -1278,13 +1290,14 @@ ink train SOURCE --objective NAME --data DATA.json [--method coordinate|relaxed]
                 println!("wrote complete rust project to {out}");
                 return Ok(());
             };
-            verified_language::compiled_plans::build_initialized_with_limits(
+            verified_language::compiled_plans::build_initialized_with_metadata(
                 &plan,
                 &target,
                 Path::new(&out),
                 &read_bounded(&seed, 64_000_000)?,
                 arg_value(&args, "--cargo")?.as_deref(),
                 gpu_limits,
+                js_metadata,
             )?;
             return Ok(());
         }
@@ -2203,25 +2216,36 @@ ink train SOURCE --objective NAME --data DATA.json [--method coordinate|relaxed]
                 if cmd != "build" {
                     return Err("JavaScript requires build --target javascript".into());
                 }
+                if let Some(line) = cache.and_then(|request| request.checked_javascript(checked)) {
+                    print!("{line}");
+                    return Ok(());
+                }
                 let (emission, data_receipt) = if let Some(packet) = arg_value(&args,"--data-images")? {
                     let images = verified_language::data_image_packets::load(checked, Path::new(&packet))?;
-                    let (emission, receipt) = verified_language::runtime::emit_javascript_data_images(checked, &images, Path::new(&out))?;
+                    let (emission, receipt) = verified_language::runtime::emit_javascript_data_images_with_metadata(checked, &images, Path::new(&out), js_metadata)?;
                     (emission, Some(receipt))
                 } else if let Some(selected) = &semantic_selection {
-                    (verified_language::javascript::lower_selected(selected)?, None)
+                    (verified_language::javascript::lower_selected_with_metadata(selected, js_metadata)?, None)
                 } else {
-                    (verified_language::javascript::lower(checked)?, None)
+                    (verified_language::javascript::lower_with_metadata(checked, js_metadata)?, None)
                 };
                 if data_receipt.is_none() {
                     if let Some(seed)=&initial {verified_language::initial_state::javascript(Path::new(&out),&emission.javascript,seed)?;}
                     else {write(&out, &emission.javascript)?;}
                 }
-                let mut plan = serde_json::json!({"source":path,"target":target,"backend":emission.manifest,"semantic_selection":semantic_selection.as_ref().map(|s|s.evidence()),"semantic_package":semantic_selection.as_ref().map(|s|s.package()),"checked_replacement":replacement,"checked_implementation":implementation,"applied_rule_ids":used,"initial_state":initial_metadata,"input_core_sha256":input_core_sha256,"selected_core_sha256":selected_core_sha256,"trust":"checked transformations; JavaScript emission and engine remain trusted"});
+                // The linked interface can dwarf the executable. Transfer the
+                // manifest directly and stream the plan without cloning the
+                // descriptor tree or retaining a second full file in memory.
+                drop(emission.javascript);
+                let mut plan = serde_json::json!({"source":path,"target":target,"backend":null,"semantic_selection":semantic_selection.as_ref().map(|s|s.evidence()),"semantic_package":semantic_selection.as_ref().map(|s|s.package()),"checked_replacement":replacement,"checked_implementation":implementation,"applied_rule_ids":used,"initial_state":initial_metadata,"input_core_sha256":input_core_sha256,"selected_core_sha256":selected_core_sha256,"trust":"checked transformations; JavaScript emission and engine remain trusted"});
+                plan["backend"] = emission.manifest;
                 if let Some(receipt) = data_receipt { plan["data_images"] = receipt; }
-                write(
-                    &format!("{out}.plan.json"),
-                    &serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?,
-                )?;
+                let file = fs::File::create(format!("{out}.plan.json")).map_err(|e| e.to_string())?;
+                let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+                serde_json::to_writer_pretty(&mut writer, &plan).map_err(|e| e.to_string())?;
+                std::io::Write::flush(&mut writer).map_err(|e| e.to_string())?;
+                drop(writer);
+                drop(plan);
                 if let Some(maps)=&maps { maps.javascript(Path::new(&out))?; }
                 verified_language::build_cache::record_applied_rules(used.len());
                 println!(
@@ -2304,7 +2328,7 @@ fn command() -> ExitCode {
         return ExitCode::FAILURE;
     }
     // Off unless INK_BUILD_CACHE names a directory; see build_cache.
-    let cached=verified_language::build_cache::Request::open(&args);
+    let mut cached=verified_language::build_cache::Request::open(&args);
     if let Some(stdout)=cached.as_ref().and_then(|request|request.restore()) {
         print!("{stdout}");
         return ExitCode::SUCCESS;
@@ -2329,7 +2353,7 @@ fn command() -> ExitCode {
             }
         }
     }
-    match run() {
+    match run(cached.as_mut()) {
         Ok(()) => {
             if let Some(request)=&cached {request.store(None);}
             ExitCode::SUCCESS

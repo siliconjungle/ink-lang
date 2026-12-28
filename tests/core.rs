@@ -37,7 +37,10 @@ fn executable_structure_budget_covers_large_flat_modules_and_stays_bounded() {
 
     program.functions = functions(2_048);
     assert!(CheckedModule::from_source(program.clone()).is_ok());
-    program.functions = functions(8_192);
+    // The current cap is 8,192,000 nodes. With 256 entries per body,
+    // 8,192 definitions are well below it. Include one extra function
+    // even before accounting for the list and declaration nodes.
+    program.functions = functions(8_192_000 / 256 + 1);
     let error = CheckedModule::from_source(program).err().unwrap();
     assert!(error.contains("executable core structure size limit exceeded"));
 }
@@ -108,15 +111,21 @@ fn core_rejects_unresolved_types_unsafe_identifiers_inline_rules_and_false_types
     let inline =
         syntax::parse("module t; rewrite r(x:u64){from x+0; to x; proof by arithmetic;}").unwrap();
     assert!(CheckedModule::from_source(inline).is_err());
-    let mut deep = pure();
-    for _ in 0..40 {
-        deep.functions[0].body = Expr::Binary(
-            "+".into(),
-            Box::new(deep.functions[0].body.clone()),
-            Box::new(Expr::Num(0)),
-        );
-    }
-    assert!(CheckedModule::from_source(deep).is_err());
+    // A leaf is at depth zero. Exercise the exact executable boundary,
+    // independently of the structure of a particular example's fold.
+    let nested = |depth| {
+        let mut p = pure();
+        p.functions[0].body = (0..depth).fold(Expr::Var("offset".into()), |body, _| {
+            Expr::Binary("+".into(), Box::new(body), Box::new(Expr::Num(0)))
+        });
+        p
+    };
+    let limit = verified_language::core::MAX_EXPRESSION_DEPTH;
+    let accepted = CheckedModule::from_source(nested(limit)).unwrap();
+    let bytes = accepted.bytes().unwrap();
+    assert_eq!(CheckedModule::from_bytes(&bytes).unwrap().bytes().unwrap(), bytes);
+    let reason = CheckedModule::from_source(nested(limit + 1)).err().unwrap();
+    assert!(reason.contains("executable core nesting limit exceeded"), "{reason}");
 }
 
 #[test]
