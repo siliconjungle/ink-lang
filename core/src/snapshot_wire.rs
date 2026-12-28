@@ -177,150 +177,229 @@ fn tick(left: &mut usize, depth: usize, limits: Limits) -> R<()> {
     *left -= 1;
     Ok(())
 }
-fn encode_value<'s>(
-    t: &'s Schema,
-    v: &Value,
+
+// Use one frame per enclosing schema node, even for references and tags.
+// The default depth is safe for the codec but can exhaust an engine's call
+// stack when the generated Wasm is compiled without optimisations. A list
+// contributes only its remaining slice, never a frame for each element.
+enum WriteFrame<'s, 'v> {
+    Fields(&'s [(String, Schema)], &'v serde_json::Map<String, Value>),
+    Items(&'s Schema, &'v [Value]),
+    Bind,
+    Single,
+}
+
+fn binding<'s>(bindings: &[(&str, &'s Schema)], name: &str) -> R<&'s Schema> {
+    bindings
+        .iter()
+        .rev()
+        .find(|(n, _)| *n == name)
+        .map(|(_, t)| *t)
+        .ok_or_else(|| "unbound recursive snapshot schema".into())
+}
+
+fn vector_size(inner: &Schema, n: u8) -> R<usize> {
+    if !(2..=4).contains(&n) || !matches!(inner, Schema::U32 | Schema::I32 | Schema::F32) {
+        return Err("invalid vector schema".into());
+    }
+    Ok(n as usize)
+}
+
+fn encode_value<'s, 'v>(
+    mut t: &'s Schema,
+    mut v: &'v Value,
     out: &mut Vec<u8>,
     left: &mut usize,
-    depth: usize,
     limits: Limits,
-    bindings: &mut Vec<(&'s str,&'s Schema)>,
+    stack: &mut Vec<WriteFrame<'s, 'v>>,
 ) -> R<()> {
-    tick(left, depth, limits)?;
-    match t {
-        Schema::Bind(name,body) => {
-            bindings.push((name,body));
-            let result=encode_value(body,v,out,left,depth+1,limits,bindings);
-            bindings.pop();result?;
-        }
-        Schema::Ref(name) => {
-            let body=bindings.iter().rev().find(|(n,_)|*n==name).map(|(_,s)|*s).ok_or("unbound recursive snapshot schema")?;
-            encode_value(body,v,out,left,depth+1,limits,bindings)?;
-        }
-        Schema::Unit => {
-            if !v.is_null() {
-                return Err("expected Unit".into());
+    use WriteFrame::*;
+    debug_assert!(stack.is_empty());
+    let mut bindings: Vec<(&str, &Schema)> = Vec::new();
+    'visit: loop {
+        tick(left, stack.len(), limits)?;
+        match t {
+            Schema::Bind(name, body) => {
+                bindings.push((name, body));
+                stack.push(Bind);
+                t = body;
+                continue;
             }
-        }
-        Schema::Bool => out.push(v.as_bool().ok_or("expected Bool")? as u8),
-        Schema::U32 => out.extend_from_slice(
-            &u32::try_from(v.as_u64().ok_or("expected u32")?)
-                .map_err(|_| "u32 overflow")?
-                .to_le_bytes(),
-        ),
-        Schema::U64 => u64_bytes(out, v.as_u64().ok_or("expected u64")?),
-        Schema::I32 => out.extend_from_slice(
-            &i32::try_from(v.as_i64().ok_or("expected i32")?)
-                .map_err(|_| "i32 overflow")?
-                .to_le_bytes(),
-        ),
-        Schema::F64 => out.extend_from_slice(&f64_bits_from_json(v)?.to_le_bytes()),
-        Schema::F32 => {
-            let bits = if let Some(b) = v.get("F32Bits") {
-                if v.as_object().is_none_or(|o| o.len() != 1) {
-                    return Err("expected only F32Bits field".into());
+            Schema::Ref(name) => {
+                t = binding(&bindings, name)?;
+                stack.push(Single);
+                continue;
+            }
+            Schema::Record(fields) => {
+                let obj = v.as_object().ok_or("expected record")?;
+                if obj.len() != fields.len() {
+                    return Err("record field mismatch".into());
                 }
-                u32::try_from(b.as_u64().ok_or("expected f32 bits")?)
-                    .map_err(|_| "f32 bits overflow")?
-            } else {
-                let f = v.as_f64().ok_or("expected f32")? as f32;
-                if !f.is_finite() {
-                    return Err("finite f32 or F32Bits required".into());
+                if let Some(((name, ty), rest)) = fields.split_first() {
+                    stack.push(Fields(rest, obj));
+                    t = ty;
+                    v = obj.get(name).ok_or("missing record field")?;
+                    continue;
                 }
-                f.to_bits()
-            };
-            out.extend_from_slice(&bits.to_le_bytes());
-        }
-        Schema::Vector(inner, n) => {
-            if !(2..=4).contains(n)
-                || !matches!(inner.as_ref(), Schema::U32 | Schema::I32 | Schema::F32)
-            {
-                return Err("invalid vector schema".into());
             }
-            let xs = v.as_array().ok_or("expected vector")?;
-            if xs.len() != *n as usize {
-                return Err("vector dimension mismatch".into());
+            Schema::List(inner) => {
+                let xs = v.as_array().ok_or("expected List")?;
+                if xs.len() > *left {
+                    return Err("snapshot value limit exceeded".into());
+                }
+                count(out, xs.len());
+                if let Some((first, rest)) = xs.split_first() {
+                    stack.push(Items(inner, rest));
+                    t = inner;
+                    v = first;
+                    continue;
+                }
             }
-            for x in xs {
-                encode_value(inner, x, out, left, depth + 1, limits,bindings)?;
+            Schema::Vector(inner, n) => {
+                let size = vector_size(inner, *n)?;
+                let xs = v.as_array().ok_or("expected vector")?;
+                if xs.len() != size {
+                    return Err("vector dimension mismatch".into());
+                }
+                if let Some((first, rest)) = xs.split_first() {
+                    stack.push(Items(inner, rest));
+                    t = inner;
+                    v = first;
+                    continue;
+                }
             }
-        }
-        Schema::Int => {
-            let n = integer(v)?;
-            let (sign, b) = n.to_bytes_le();
-            out.push(match sign {
-                Sign::NoSign => 0,
-                Sign::Plus => 1,
-                Sign::Minus => 2,
-            });
-            if sign == Sign::NoSign {
-                raw(out, &[])
-            } else {
-                raw(out, &b)
-            }
-        }
-        Schema::String => raw(out, v.as_str().ok_or("expected String")?.as_bytes()),
-        Schema::Id => out.extend_from_slice(&identifier(v)?.to_le_bytes()),
-        Schema::Enum(names) => {
-            let s = v.as_str().ok_or("expected enum string")?;
-            let index = names
-                .iter()
-                .position(|n| n == s)
-                .ok_or("unknown enum variant")?;
-            out.extend_from_slice(&(index as u32).to_le_bytes());
-        }
-        Schema::Record(fields) => {
-            let obj = v.as_object().ok_or("expected record")?;
-            if obj.len() != fields.len() {
-                return Err("record field mismatch".into());
-            }
-            for (n, t) in fields {
-                encode_value(
-                    t,
-                    obj.get(n).ok_or("missing record field")?,
-                    out,
-                    left,
-                    depth + 1,
-                    limits,
-                    bindings,
-                )?;
-            }
-        }
-        Schema::List(inner) => {
-            let xs = v.as_array().ok_or("expected List")?;
-            if xs.len() > *left {
-                return Err("snapshot value limit exceeded".into());
-            }
-            count(out, xs.len());
-            for x in xs {
-                encode_value(inner, x, out, left, depth + 1, limits,bindings)?;
-            }
-        }
-        Schema::Option(inner) => {
-            if let Ok(x) = tag(v, "Some") {
-                out.push(1);
-                encode_value(inner, x, out, left, depth + 1, limits,bindings)?;
-            } else {
+            Schema::Option(inner) => {
+                if let Ok(x) = tag(v, "Some") {
+                    out.push(1);
+                    stack.push(Single);
+                    t = inner;
+                    v = x;
+                    continue;
+                }
                 if !tag(v, "None")?.is_null() {
                     return Err("invalid None".into());
                 }
                 out.push(0);
             }
-        }
-        Schema::Result(a, b) => {
-            if let Ok(x) = tag(v, "Ok") {
-                out.push(0);
-                encode_value(a, x, out, left, depth + 1, limits,bindings)?;
-            } else {
-                out.push(1);
-                encode_value(b, tag(v, "Err")?, out, left, depth + 1, limits,bindings)?;
+            Schema::Result(a, b) => {
+                if let Ok(x) = tag(v, "Ok") {
+                    out.push(0);
+                    t = a;
+                    v = x;
+                } else {
+                    out.push(1);
+                    t = b;
+                    v = tag(v, "Err")?;
+                }
+                stack.push(Single);
+                continue;
+            }
+            Schema::Unit => {
+                if !v.is_null() {
+                    return Err("expected Unit".into());
+                }
+            }
+            Schema::Bool => out.push(v.as_bool().ok_or("expected Bool")? as u8),
+            Schema::U32 => out.extend_from_slice(
+                &u32::try_from(v.as_u64().ok_or("expected u32")?)
+                    .map_err(|_| "u32 overflow")?
+                    .to_le_bytes(),
+            ),
+            Schema::U64 => u64_bytes(out, v.as_u64().ok_or("expected u64")?),
+            Schema::I32 => out.extend_from_slice(
+                &i32::try_from(v.as_i64().ok_or("expected i32")?)
+                    .map_err(|_| "i32 overflow")?
+                    .to_le_bytes(),
+            ),
+            Schema::F64 => out.extend_from_slice(&f64_bits_from_json(v)?.to_le_bytes()),
+            Schema::F32 => {
+                let bits = if let Some(b) = v.get("F32Bits") {
+                    if v.as_object().is_none_or(|o| o.len() != 1) {
+                        return Err("expected only F32Bits field".into());
+                    }
+                    u32::try_from(b.as_u64().ok_or("expected f32 bits")?)
+                        .map_err(|_| "f32 bits overflow")?
+                } else {
+                    let f = v.as_f64().ok_or("expected f32")? as f32;
+                    if !f.is_finite() {
+                        return Err("finite f32 or F32Bits required".into());
+                    }
+                    f.to_bits()
+                };
+                out.extend_from_slice(&bits.to_le_bytes());
+            }
+            Schema::Int => {
+                let n = integer(v)?;
+                let (sign, b) = n.to_bytes_le();
+                out.push(match sign {
+                    Sign::NoSign => 0,
+                    Sign::Plus => 1,
+                    Sign::Minus => 2,
+                });
+                if sign == Sign::NoSign {
+                    raw(out, &[])
+                } else {
+                    raw(out, &b)
+                }
+            }
+            Schema::String => raw(out, v.as_str().ok_or("expected String")?.as_bytes()),
+            Schema::Id => out.extend_from_slice(&identifier(v)?.to_le_bytes()),
+            Schema::Enum(names) => {
+                let s = v.as_str().ok_or("expected enum string")?;
+                let index = names
+                    .iter()
+                    .position(|n| n == s)
+                    .ok_or("unknown enum variant")?;
+                out.extend_from_slice(&(index as u32).to_le_bytes());
             }
         }
+        // The recursive wire contract checks bytes after a node completes,
+        // before visiting its siblings. Finishing a parent appends no bytes.
+        if out.len() > limits.bytes {
+            return Err("snapshot byte limit exceeded".into());
+        }
+        loop {
+            match stack.last_mut() {
+                Some(Fields(fields, obj)) if !fields.is_empty() => {
+                    let (name, ty) = &fields[0];
+                    *fields = &fields[1..];
+                    t = ty;
+                    v = obj.get(name).ok_or("missing record field")?;
+                    continue 'visit;
+                }
+                Some(Items(inner, xs)) if !xs.is_empty() => {
+                    t = inner;
+                    v = &xs[0];
+                    *xs = &xs[1..];
+                    continue 'visit;
+                }
+                Some(Bind) => {
+                    bindings.pop();
+                }
+                None => return Ok(()),
+                _ => {}
+            }
+            stack.pop();
+        }
     }
-    if out.len() > limits.bytes {
-        return Err("snapshot byte limit exceeded".into());
-    }
-    Ok(())
+}
+
+// Move a decoded payload into its tag directly. Serializing the entire
+// nested value again here would copy every descendant once per ancestor.
+fn tagged(name: &str, payload: Value) -> Value {
+    let mut object = serde_json::Map::new();
+    object.insert(name.to_owned(), payload);
+    Value::Object(object)
+}
+
+// A frame owns only the partially assembled value along the active path.
+// Resolve recursive references from the innermost live binding.
+enum ReadFrame<'s> {
+    Fields(&'s [(String, Schema)], serde_json::Map<String, Value>),
+    Items(&'s Schema, usize, Vec<Value>),
+    Bind,
+    Ref,
+    Tag(&'static str),
 }
 struct Reader<'a> {
     bytes: &'a [u8],
@@ -358,97 +437,144 @@ impl<'a> Reader<'a> {
         let n = self.len()?;
         self.take(n)
     }
-    fn value(&mut self, t: &Schema, depth: usize) -> R<Value> {
-        self.value_scoped(t,depth,&mut vec![])
-    }
-    fn value_scoped<'s>(&mut self,t:&'s Schema,depth:usize,bindings:&mut Vec<(&'s str,&'s Schema)>)->R<Value>{
-        tick(&mut self.left, depth, self.limits)?;
-        Ok(match t {
-            Schema::Bind(name,body) => {
-                bindings.push((name,body));let result=self.value_scoped(body,depth+1,bindings);bindings.pop();result?
-            }
-            Schema::Ref(name) => {
-                let body=bindings.iter().rev().find(|(n,_)|*n==name).map(|(_,s)|*s).ok_or("unbound recursive snapshot schema")?;
-                self.value_scoped(body,depth+1,bindings)?
-            }
-            Schema::Unit => Value::Null,
-            Schema::Bool => match self.byte()? {
-                0 => json!(false),
-                1 => json!(true),
-                _ => return Err("invalid Bool tag".into()),
-            },
-            Schema::U32 => json!(self.u32()?),
-            Schema::U64 => json!(self.u64()?),
-            Schema::I32 => json!(self.u32()? as i32),
-            Schema::F64 => f64_bits_to_json(self.u64()?),
-            Schema::F32 => {
-                let bits = self.u32()?;
-                let f = f32::from_bits(bits);
-                if f.is_finite() {
-                    json!(f)
-                } else {
-                    json!({"F32Bits":bits})
+    fn value<'s>(&mut self, mut t: &'s Schema, stack: &mut Vec<ReadFrame<'s>>) -> R<Value> {
+        use ReadFrame::*;
+        debug_assert!(stack.is_empty());
+        let mut bindings: Vec<(&str, &Schema)> = Vec::new();
+        'visit: loop {
+            tick(&mut self.left, stack.len(), self.limits)?;
+            let mut value = match t {
+                Schema::Bind(name, body) => {
+                    bindings.push((name, body));
+                    stack.push(Bind);
+                    t = body;
+                    continue;
                 }
-            }
-            Schema::Vector(inner, n) => {
-                if !(2..=4).contains(n)
-                    || !matches!(inner.as_ref(), Schema::U32 | Schema::I32 | Schema::F32)
-                {
-                    return Err("invalid vector schema".into());
+                Schema::Ref(name) => {
+                    t = binding(&bindings, name)?;
+                    stack.push(Ref);
+                    continue;
                 }
-                (0..*n)
-                    .map(|_| self.value_scoped(inner, depth + 1,bindings))
-                    .collect::<R<Vec<_>>>()?
-                    .into()
-            }
-            Schema::Int => {
-                let sign = self.byte()?;
-                let bytes = self.raw()?;
-                if bytes.len() > MAX_INT_BYTES {
-                    return Err("snapshot Int exceeds size limit".into());
+                Schema::Vector(inner, n) => {
+                    let n = vector_size(inner, *n)?;
+                    stack.push(Items(inner, n, Vec::with_capacity(n)));
+                    t = inner;
+                    continue;
                 }
-                let sign = match sign {
-                    0 if bytes.is_empty() => Sign::NoSign,
-                    1 if !bytes.is_empty() && bytes.last() != Some(&0) => Sign::Plus,
-                    2 if !bytes.is_empty() && bytes.last() != Some(&0) => Sign::Minus,
-                    _ => return Err("noncanonical signed integer".into()),
-                };
-                json!({"Int":BigInt::from_bytes_le(sign,bytes).to_string()})
-            }
-            Schema::String => json!(std::str::from_utf8(self.raw()?).map_err(|_| "invalid UTF-8")?),
-            Schema::Id => json!(format!(
-                "{:032x}",
-                u128::from_le_bytes(self.take(16)?.try_into().unwrap())
-            )),
-            Schema::Enum(names) => {
-                json!(names.get(self.u32()? as usize).ok_or("invalid enum tag")?)
-            }
-            Schema::Record(fields) => {
-                let mut obj = serde_json::Map::new();
-                for (n, t) in fields {
-                    obj.insert(n.clone(), self.value_scoped(t, depth + 1,bindings)?);
+                Schema::List(inner) => {
+                    let n = self.sequence()?;
+                    if n != 0 {
+                        stack.push(Items(inner, n, Vec::with_capacity(n.min(16))));
+                        t = inner;
+                        continue;
+                    }
+                    Value::Array(Vec::new())
                 }
-                Value::Object(obj)
-            }
-            Schema::List(t) => {
-                let n = self.sequence()?;
-                let mut xs = Vec::new();
-                for _ in 0..n {
-                    xs.push(self.value_scoped(t, depth + 1,bindings)?);
+                Schema::Record(fields) => {
+                    if let Some((_, ty)) = fields.first() {
+                        stack.push(Fields(fields, serde_json::Map::new()));
+                        t = ty;
+                        continue;
+                    }
+                    Value::Object(serde_json::Map::new())
                 }
-                Value::Array(xs)
+                Schema::Option(inner) => match self.byte()? {
+                    0 => tagged("None", Value::Null),
+                    1 => {
+                        stack.push(Tag("Some"));
+                        t = inner;
+                        continue;
+                    }
+                    _ => return Err("invalid Option tag".into()),
+                },
+                Schema::Result(a, b) => {
+                    let (name, inner) = match self.byte()? {
+                        0 => ("Ok", a),
+                        1 => ("Err", b),
+                        _ => return Err("invalid Result tag".into()),
+                    };
+                    stack.push(Tag(name));
+                    t = inner;
+                    continue;
+                }
+                Schema::Unit => Value::Null,
+                Schema::Bool => match self.byte()? {
+                    0 => Value::Bool(false),
+                    1 => Value::Bool(true),
+                    _ => return Err("invalid Bool tag".into()),
+                },
+                Schema::U32 => Value::from(self.u32()?),
+                Schema::U64 => Value::from(self.u64()?),
+                Schema::I32 => Value::from(self.u32()? as i32),
+                Schema::F64 => f64_bits_to_json(self.u64()?),
+                Schema::F32 => {
+                    let bits = self.u32()?;
+                    let f = f32::from_bits(bits);
+                    if f.is_finite() {
+                        Value::from(f)
+                    } else {
+                        json!({"F32Bits":bits})
+                    }
+                }
+                Schema::Int => {
+                    let sign = self.byte()?;
+                    let bytes = self.raw()?;
+                    if bytes.len() > MAX_INT_BYTES {
+                        return Err("snapshot Int exceeds size limit".into());
+                    }
+                    let sign = match sign {
+                        0 if bytes.is_empty() => Sign::NoSign,
+                        1 if !bytes.is_empty() && bytes.last() != Some(&0) => Sign::Plus,
+                        2 if !bytes.is_empty() && bytes.last() != Some(&0) => Sign::Minus,
+                        _ => return Err("noncanonical signed integer".into()),
+                    };
+                    json!({"Int":BigInt::from_bytes_le(sign,bytes).to_string()})
+                }
+                Schema::String => Value::String(
+                    std::str::from_utf8(self.raw()?)
+                        .map_err(|_| "invalid UTF-8")?
+                        .to_owned(),
+                ),
+                Schema::Id => Value::String(format!(
+                    "{:032x}",
+                    u128::from_le_bytes(self.take(16)?.try_into().unwrap())
+                )),
+                Schema::Enum(names) => Value::String(
+                    names
+                        .get(self.u32()? as usize)
+                        .ok_or("invalid enum tag")?
+                        .clone(),
+                ),
+            };
+            loop {
+                match stack.last_mut() {
+                    None => return Ok(value),
+                    Some(Fields(fields, obj)) => {
+                        obj.insert(fields[0].0.clone(), value);
+                        *fields = &fields[1..];
+                        if let Some((_, ty)) = fields.first() {
+                            t = ty;
+                            continue 'visit;
+                        }
+                        value = Value::Object(std::mem::take(obj));
+                    }
+                    Some(Items(inner, n, xs)) => {
+                        xs.push(value);
+                        if xs.len() < *n {
+                            t = inner;
+                            continue 'visit;
+                        }
+                        value = Value::Array(std::mem::take(xs));
+                    }
+                    Some(Tag(name)) => value = tagged(name, value),
+                    Some(Bind) => {
+                        bindings.pop();
+                    }
+                    Some(Ref) => {}
+                }
+                stack.pop();
             }
-            Schema::Option(t) => match self.byte()? {
-                0 => json!({"None":null}),
-                1 => json!({"Some":self.value_scoped(t,depth+1,bindings)?}),
-                _ => return Err("invalid Option tag".into()),
-            },
-            Schema::Result(a, b) => match self.byte()? {
-                0 => json!({"Ok":self.value_scoped(a,depth+1,bindings)?}),
-                1 => json!({"Err":self.value_scoped(b,depth+1,bindings)?}),
-                _ => return Err("invalid Result tag".into()),
-            },
-        })
+        }
     }
 }
 fn event_order(e: &Event, version: u64, prior: Option<(u64, u64)>) -> R<()> {
@@ -457,39 +583,73 @@ fn event_order(e: &Event, version: u64, prior: Option<(u64, u64)>) -> R<()> {
     }
     Ok(())
 }
-fn table_rows(kt:&Schema,vt:&Schema,rows:&[(Value,Value)],out:&mut Vec<u8>,left:&mut usize,limits:Limits)->R<()> {
-    if rows.len()>*left/2{return Err("snapshot row limit exceeded".into());}
-    count(out,rows.len());
-    let mut prior=None;
-    for (k,v) in rows {
-        if let Some(before)=prior {
-            if compare(kt,before,k)?!=Ordering::Less {return Err("snapshot keys must be strictly ordered".into());}
+fn table_rows(
+    kt: &Schema,
+    vt: &Schema,
+    rows: &[(Value, Value)],
+    out: &mut Vec<u8>,
+    left: &mut usize,
+    limits: Limits,
+) -> R<()> {
+    if rows.len() > *left / 2 {
+        return Err("snapshot row limit exceeded".into());
+    }
+    count(out, rows.len());
+    let mut prior = None;
+    let mut stack = Vec::new();
+    for (k, v) in rows {
+        if let Some(before) = prior {
+            if compare(kt, before, k)? != Ordering::Less {
+                return Err("snapshot keys must be strictly ordered".into());
+            }
         }
-        encode_value(kt,k,out,left,0,limits,&mut vec![])?;
-        encode_value(vt,v,out,left,0,limits,&mut vec![])?;
-        prior=Some(k);
+        encode_value(kt, k, out, left, limits, &mut stack)?;
+        encode_value(vt, v, out, left, limits, &mut stack)?;
+        prior = Some(k);
     }
     Ok(())
 }
 /// Canonical raw table identity, including float payloads and signed zero.
-pub fn table_bytes(kt:&Schema,vt:&Schema,rows:&[(Value,Value)],limits:Limits)->R<Vec<u8>> {
-    let mut out=vec![];let mut left=limits.values;
-    table_rows(kt,vt,rows,&mut out,&mut left,limits)?;
-    if out.len()>limits.bytes{return Err("snapshot byte limit exceeded".into());}
+pub fn table_bytes(
+    kt: &Schema,
+    vt: &Schema,
+    rows: &[(Value, Value)],
+    limits: Limits,
+) -> R<Vec<u8>> {
+    let mut out = vec![];
+    let mut left = limits.values;
+    table_rows(kt, vt, rows, &mut out, &mut left, limits)?;
+    if out.len() > limits.bytes {
+        return Err("snapshot byte limit exceeded".into());
+    }
     Ok(out)
 }
 pub fn encode(layout: &Layout, s: &Logical, limits: Limits) -> R<Vec<u8>> {
     if s.tables.len() != layout.roots.len() {
         return Err("snapshot root count mismatch".into());
     }
-    let mut out = Vec::new();
+    // Write into the final allocation. During traversal keep the historical
+    // payload-only check, then count the complete header and checksum below.
+    let payload_limits = Limits {
+        bytes: limits.bytes.saturating_add(HEADER),
+        ..limits
+    };
+    let mut out = Vec::with_capacity(HEADER + 16 + 32);
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&layout.program);
+    out.extend_from_slice(&layout.schema);
+    u64_bytes(&mut out, 0);
+    debug_assert_eq!(out.len(), HEADER);
     let mut left = limits.values;
     u64_bytes(&mut out, s.version);
     for (rows, (_, kt, vt)) in s.tables.iter().zip(&layout.roots) {
-        table_rows(kt,vt,rows,&mut out,&mut left,limits)?;
+        table_rows(kt, vt, rows, &mut out, &mut left, payload_limits)?;
     }
     count(&mut out, s.outbox.len());
     let mut prior = None;
+    let mut stack = Vec::new();
     for e in &s.outbox {
         event_order(e, s.version, prior)?;
         let (_, t) = layout
@@ -499,27 +659,17 @@ pub fn encode(layout: &Layout, s: &Logical, limits: Limits) -> R<Vec<u8>> {
         u64_bytes(&mut out, e.commit);
         u64_bytes(&mut out, e.position);
         out.extend_from_slice(&(e.channel as u32).to_le_bytes());
-        encode_value(t, &e.value, &mut out, &mut left, 0, limits,&mut vec![])?;
+        encode_value(t, &e.value, &mut out, &mut left, payload_limits, &mut stack)?;
         prior = Some((e.commit, e.position));
     }
-    if HEADER
-        .checked_add(out.len())
-        .and_then(|n| n.checked_add(32))
-        .is_none_or(|n| n > limits.bytes)
-    {
+    if out.len().checked_add(32).is_none_or(|n| n > limits.bytes) {
         return Err("snapshot byte limit exceeded".into());
     }
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(MAGIC);
-    bytes.extend_from_slice(&1u16.to_le_bytes());
-    bytes.extend_from_slice(&1u16.to_le_bytes());
-    bytes.extend_from_slice(&layout.program);
-    bytes.extend_from_slice(&layout.schema);
-    count(&mut bytes, out.len());
-    bytes.extend_from_slice(&out);
-    let digest = Sha256::digest(&bytes);
-    bytes.extend_from_slice(&digest);
-    Ok(bytes)
+    let length = (out.len() - HEADER) as u64;
+    out[HEADER - 8..HEADER].copy_from_slice(&length.to_le_bytes());
+    let digest = Sha256::digest(&out);
+    out.extend_from_slice(&digest);
+    Ok(out)
 }
 pub fn decode(layout: &Layout, bytes: &[u8], limits: Limits) -> R<Logical> {
     if bytes.len() > limits.bytes || bytes.len() < HEADER + 32 {
@@ -540,6 +690,7 @@ pub fn decode(layout: &Layout, bytes: &[u8], limits: Limits) -> R<Logical> {
     if Sha256::digest(&bytes[..end]).as_slice() != &bytes[end..] {
         return Err("snapshot integrity check failed".into());
     }
+    let mut stack = Vec::new();
     let mut r = Reader {
         bytes: &bytes[HEADER..end],
         at: 0,
@@ -547,16 +698,19 @@ pub fn decode(layout: &Layout, bytes: &[u8], limits: Limits) -> R<Logical> {
         limits,
     };
     let version = r.u64()?;
-    let mut tables = vec![];
+    let mut tables = Vec::with_capacity(layout.roots.len());
     for (_, kt, vt) in &layout.roots {
         let n = r.sequence()?;
         if n > r.left / 2 {
             return Err("snapshot row limit exceeded".into());
         }
-        let mut rows: Vec<(Value, Value)> = vec![];
+        // The count is untrusted. Reserve at most 64 KiB worth of rows until
+        // the entries are decoded, even when the table claims to be larger.
+        let initial = n.min((64 << 10) / std::mem::size_of::<(Value, Value)>());
+        let mut rows: Vec<(Value, Value)> = Vec::with_capacity(initial);
         for _ in 0..n {
-            let k = r.value(kt, 0)?;
-            let v = r.value(vt, 0)?;
+            let k = r.value(kt, &mut stack)?;
+            let v = r.value(vt, &mut stack)?;
             if let Some((prior, _)) = rows.last() {
                 if compare(kt, prior, &k)? != Ordering::Less {
                     return Err("duplicate or unordered snapshot key".into());
@@ -577,7 +731,7 @@ pub fn decode(layout: &Layout, bytes: &[u8], limits: Limits) -> R<Logical> {
             .events
             .get(channel)
             .ok_or("unknown snapshot event channel")?;
-        let value = r.value(t, 0)?;
+        let value = r.value(t, &mut stack)?;
         let e = Event {
             commit,
             position,
