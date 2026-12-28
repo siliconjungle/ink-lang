@@ -14,6 +14,14 @@ The program identity hashes the prototype's deterministic AST JSON serialization
 
 Default decoding/encoding limits are 64 MiB, one million typed values and depth 128. Host APIs can choose those limits. A separate fixed cap allows at most 4,096 magnitude bytes per exact integer; larger values are rejected before decimal conversion. Building a layout also shares a 100,000-node schema-expansion budget across roots and events. These bounds leave accepted canonical bytes unchanged. Length overflow, malformed tags, invalid UTF-8, identity mismatches, corruption, extra bytes and noncanonical ordering are rejected. The current adapter constructs intermediate JSON values in memory; these limits do not impose an exact process-memory ceiling or prevent allocation failure. See [checker hardening](checker-hardening.md).
 
+The shared Rust wire codec visits records, lists and recursive values with an
+explicit stack. Its depth counts enclosing schema nodes, including bindings,
+references and tags. A long list retains one frame for its remaining elements.
+The writer appends the payload in the final buffer and fills in its length
+before computing the checksum. The reader moves each child into its parent
+without serializing the child again. This also keeps unoptimized Wasm builds
+within the engine call stack for deeply nested saves.
+
 Reference APIs: `checkpoint_portable`, `restore_portable`, and corresponding `_with_limits` methods. Generated native APIs: `checkpoint`, `restore`, and `_with_limits`. The reference CLI accepts `--portable --snapshot-out FILE` and auto-detects this format on `--restore`. The generated runner accepts `SCRIPT.json --restore FILE --snapshot-out FILE` and uses portable binary snapshots exclusively.
 
 Tests transfer checkpoints from the reference runtime through scanning, maintained and bounded generated programs and back, execute later operations at each stage, and compare complete snapshot bytes and outcomes. Corruption, truncation, malformed lengths, type encodings and key ordering have negative tests. This is tested interoperability, not a formal storage proof. The stateful Wasm verification in `reports/state-wasm-phase1` also passes bidirectional native/Wasm transfers, continuation and acknowledgement in Node/V8 and an actual browser. See `docs/wasm-abi.md` for the host interface. Durable recovery is documented in [durable hosts](durable-host.md); schema evolution remains excluded. Numerical boundary semantics are documented in [numerical state](numerical-state.md).
