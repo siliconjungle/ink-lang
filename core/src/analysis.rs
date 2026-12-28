@@ -389,6 +389,7 @@ pub fn typed_walk(
 /// handled by their own scopes; this transports existing type judgments only.
 pub(crate) fn collection_argument_context(receiver:&Type,method:&str,index:usize)->Option<Type> {
     match (receiver,method,index) {
+        (Type::List(_),"concat",0)=>Some(receiver.clone()),
         (Type::Buffer(t),"push",0)
         |(Type::Buffer(t),"set",1)
         |(Type::List(t)|Type::Buffer(t),"at_or",1)
@@ -558,7 +559,8 @@ pub fn typed_walk_context(
                 if ["map", "filter", "map_indexed", "zip"].contains(&name.as_str())
                     && args.len() == if name == "zip" { 2 } else { 1 } =>
             {
-                let input = crate::check::infer(receiver, &env, program)?;
+                let context = crate::check::method_receiver_context(name, want.as_ref());
+                let input = crate::check::infer_context(receiver, &env, program, context)?;
                 let item = match input {
                     Type::List(t) | Type::Vector(t, _) | Type::Buffer(t) => *t,
                     _ => return Err("typed sequence receiver".into()),
@@ -600,14 +602,24 @@ pub fn typed_walk_context(
                         &mut pending,
                     );
                 }
-                pending.push((receiver, env, None, depth + 1));
+                pending.push((receiver, env, context.cloned(), depth + 1));
             }
             Expr::Method(receiver,name,args) => {
-                let input=crate::check::infer(receiver,&env,program).ok();
+                let context = crate::check::method_receiver_context(name, want.as_ref());
+                let input=crate::check::infer_context(receiver,&env,program,context).ok();
                 for (i,arg) in args.iter().enumerate() {
                     pending.push((arg,env.clone(),input.as_ref().and_then(|t|collection_argument_context(t,name,i)),depth+1));
                 }
-                pending.push((receiver,env,None,depth+1));
+                pending.push((receiver,env,context.cloned(),depth+1));
+            }
+            Expr::Call(name, args) if name == "list" => {
+                let element = match want {
+                    Some(Type::List(t)) => Some(*t),
+                    _ => None,
+                };
+                for arg in args {
+                    pending.push((arg, env.clone(), element.clone(), depth + 1));
+                }
             }
             Expr::Call(name, args) if name == "choose" && args.len() == 3 => {
                 pending.push((&args[0], env.clone(), Some(Type::Bool), depth + 1));
