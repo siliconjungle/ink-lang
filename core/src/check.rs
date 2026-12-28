@@ -821,20 +821,22 @@ fn infer_call(e: &Expr, env: &Env, p: &Program, want: Option<&Type>) -> LangResu
     }
 }
 
+/// These methods preserve the whole receiver type. Keep this context even
+/// when a later pass only needs to distinguish lists from other collections.
+/// In particular, defaulting a literal in an inner concat to u64 too early
+/// can reject an otherwise valid chain with a declared List<u32> result.
+pub fn method_receiver_context<'a>(name: &str, result: Option<&'a Type>) -> Option<&'a Type> {
+    match name {
+        "concat" | "filter" => result,
+        _ => None,
+    }
+}
+
 #[inline(never)]
 fn infer_method(e: &Expr, env: &Env, p: &Program, want: Option<&Type>) -> LangResult<Type> {
     match e {
         Expr::Method(xs, n, args) => {
-            let receiver = infer_context(
-                xs,
-                env,
-                p,
-                if n == "filter" || n == "concat" {
-                    want
-                } else {
-                    None
-                },
-            )?;
+            let receiver = infer_context(xs, env, p, method_receiver_context(n, want))?;
             if matches!(receiver, Type::Buffer(_) | Type::Map(..)) {
                 return crate::local_collections::infer_method(e, env, p, want, receiver);
             }
