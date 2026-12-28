@@ -17,6 +17,33 @@ fn result(source: &str, name: &str, args: serde_json::Value) -> serde_json::Valu
 }
 
 #[test]
+fn nested_list_literals_keep_their_declared_width_in_all_walks() {
+    use ink_core::{analysis::typed_walk_context, syntax::{Expr, Type}};
+    let source = r#"module Lists;
+    fn local()->List<u32>{let b:Buffer<u32> =Buffer.empty();return b.freeze();}
+    fn value(x:u32)->List<u32>{return [x];}
+    fn changed(x:u32)->List<u32>{
+        let sample:List<u32> =[91].concat(value(x)).concat([44]).concat(value(x)).concat([93]);
+        return [].concat(sample).concat([0]).filter(fn(v)=>v!=0);
+    }"#;
+    assert_eq!(result(source, "changed", json!([2])), json!([91, 2, 44, 2, 93]));
+    let p = CheckedModule::from_source(parse(source).unwrap()).unwrap().into_program();
+    let f = p.functions.iter().find(|f| f.name == "changed").unwrap();
+    let mut literals = 0;
+    typed_walk_context(&p, f, |e, _, want| {
+        if matches!(e, Expr::Num(91 | 44 | 93)) {
+            assert_eq!(want, Some(&Type::U32));
+            literals += 1;
+        }
+    }).unwrap();
+    assert_eq!(literals, 3);
+    let mismatch = source
+        .replace("let sample:", "let wide:u64 =44; let sample:")
+        .replace("concat([44])", "concat([wide])");
+    assert!(CheckedModule::from_source(parse(&mismatch).unwrap()).is_err());
+}
+
+#[test]
 fn buffers_move_through_helpers_without_changing_inputs() {
     let source = r#"module temporary;
     fn edit(b:Buffer<u32>)->Buffer<u32>{let first=b.at_or(0,99);return b.set(0,first+7).swap(0,1).push(42).pop();}

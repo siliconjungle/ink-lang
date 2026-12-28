@@ -450,7 +450,8 @@ impl Walk<'_> {
                 path.pop();
             }
             Expr::Method(receiver, name, args) => {
-                let rt = check::infer(receiver, &Self::types(env), self.p).ok();
+                let context = check::method_receiver_context(name, want);
+                let rt = check::infer_context(receiver, &Self::types(env), self.p, context).ok();
                 if name == "at_or"
                     && args.len() == 2
                     && matches!(rt, Some(Type::List(_) | Type::Buffer(_)))
@@ -537,7 +538,7 @@ impl Walk<'_> {
                         }
                     }
                 }
-                self.descend(receiver, env, facts, path, 0, None, d)?;
+                self.descend(receiver, env, facts, path, 0, context, d)?;
                 for (i, arg) in args.iter().enumerate() {
                     let types = match (&rt, name.as_str(), i) {
                         (Some(t@Type::Buffer(_)),"borrow_range",2)=>Some(vec![t.clone()]),

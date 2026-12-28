@@ -1367,7 +1367,8 @@ fn evaluate_map_filter<const RECORD: bool>(e: &Expr, frame: Frame<'_>, fuel: &mu
     } = frame;
     match e {
         Expr::Method(xs, n, args) => {
-            let receiver_type = crate::check::infer(xs, types, p)?;
+            let context = crate::check::method_receiver_context(n, Some(&ty));
+            let receiver_type = crate::check::infer_context(xs, types, p, context)?;
             if matches!(receiver_type, Type::Option(_) | Type::Result(..)) {
                 use crate::stateful::Value as S;
                 let Value::Opaque(value) =
@@ -1450,7 +1451,7 @@ fn evaluate_map_filter<const RECORD: bool>(e: &Expr, frame: Frame<'_>, fuel: &mu
                 types,
                 p,
                 fuel,
-                if n == "filter" { Some(&ty) } else { None },
+                context,
                 depth,
             )? {
                 xs
@@ -1464,12 +1465,7 @@ fn evaluate_map_filter<const RECORD: bool>(e: &Expr, frame: Frame<'_>, fuel: &mu
             };
             let mut out = Vec::new();
             let mut local = copy_scope(env, &args[0], fuel)?;
-            let Type::List(inner) = crate::check::infer_context(
-                xs,
-                types,
-                p,
-                if n == "filter" { Some(&ty) } else { None },
-            )?
+            let Type::List(inner) = receiver_type
             else {
                 return Err("expected list".into());
             };
