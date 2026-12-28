@@ -213,7 +213,7 @@ fn state_table_storage(args: &[String]) -> LangResult<state_native::TableStorage
         _ => Err("--table-storage must be ordered or indexed-slots".into()),
     }
 }
-fn run() -> LangResult<()> {
+fn run(cache: Option<&mut verified_language::build_cache::Request>) -> LangResult<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     let cmd = args.first().map(String::as_str).unwrap_or("help");
     if verified_language::development::COMMANDS.contains(&cmd) { return verified_language::development::command(&args); }
@@ -2216,6 +2216,10 @@ ink train SOURCE --objective NAME --data DATA.json [--method coordinate|relaxed]
                 if cmd != "build" {
                     return Err("JavaScript requires build --target javascript".into());
                 }
+                if let Some(line) = cache.and_then(|request| request.checked_javascript(checked)) {
+                    print!("{line}");
+                    return Ok(());
+                }
                 let (emission, data_receipt) = if let Some(packet) = arg_value(&args,"--data-images")? {
                     let images = verified_language::data_image_packets::load(checked, Path::new(&packet))?;
                     let (emission, receipt) = verified_language::runtime::emit_javascript_data_images_with_metadata(checked, &images, Path::new(&out), js_metadata)?;
@@ -2229,12 +2233,19 @@ ink train SOURCE --objective NAME --data DATA.json [--method coordinate|relaxed]
                     if let Some(seed)=&initial {verified_language::initial_state::javascript(Path::new(&out),&emission.javascript,seed)?;}
                     else {write(&out, &emission.javascript)?;}
                 }
-                let mut plan = serde_json::json!({"source":path,"target":target,"backend":emission.manifest,"semantic_selection":semantic_selection.as_ref().map(|s|s.evidence()),"semantic_package":semantic_selection.as_ref().map(|s|s.package()),"checked_replacement":replacement,"checked_implementation":implementation,"applied_rule_ids":used,"initial_state":initial_metadata,"input_core_sha256":input_core_sha256,"selected_core_sha256":selected_core_sha256,"trust":"checked transformations; JavaScript emission and engine remain trusted"});
+                // The linked interface can dwarf the executable. Transfer the
+                // manifest directly and stream the plan without cloning the
+                // descriptor tree or retaining a second full file in memory.
+                drop(emission.javascript);
+                let mut plan = serde_json::json!({"source":path,"target":target,"backend":null,"semantic_selection":semantic_selection.as_ref().map(|s|s.evidence()),"semantic_package":semantic_selection.as_ref().map(|s|s.package()),"checked_replacement":replacement,"checked_implementation":implementation,"applied_rule_ids":used,"initial_state":initial_metadata,"input_core_sha256":input_core_sha256,"selected_core_sha256":selected_core_sha256,"trust":"checked transformations; JavaScript emission and engine remain trusted"});
+                plan["backend"] = emission.manifest;
                 if let Some(receipt) = data_receipt { plan["data_images"] = receipt; }
-                write(
-                    &format!("{out}.plan.json"),
-                    &serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?,
-                )?;
+                let file = fs::File::create(format!("{out}.plan.json")).map_err(|e| e.to_string())?;
+                let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+                serde_json::to_writer_pretty(&mut writer, &plan).map_err(|e| e.to_string())?;
+                std::io::Write::flush(&mut writer).map_err(|e| e.to_string())?;
+                drop(writer);
+                drop(plan);
                 if let Some(maps)=&maps { maps.javascript(Path::new(&out))?; }
                 verified_language::build_cache::record_applied_rules(used.len());
                 println!(
@@ -2317,7 +2328,7 @@ fn command() -> ExitCode {
         return ExitCode::FAILURE;
     }
     // Off unless INK_BUILD_CACHE names a directory; see build_cache.
-    let cached=verified_language::build_cache::Request::open(&args);
+    let mut cached=verified_language::build_cache::Request::open(&args);
     if let Some(stdout)=cached.as_ref().and_then(|request|request.restore()) {
         print!("{stdout}");
         return ExitCode::SUCCESS;
@@ -2342,7 +2353,7 @@ fn command() -> ExitCode {
             }
         }
     }
-    match run() {
+    match run(cached.as_mut()) {
         Ok(()) => {
             if let Some(request)=&cached {request.store(None);}
             ExitCode::SUCCESS

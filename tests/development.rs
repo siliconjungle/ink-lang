@@ -1839,3 +1839,148 @@ fn seeded_tests_run_each_seed_and_replay_the_failing_one() {
         "expected fn test_name()->Bool or fn test_name(seed:u64)->Bool"
     );
 }
+
+#[test]
+fn plain_javascript_reuses_one_checked_output_after_source_only_edits() {
+    let root = dir("javascript-source-cache");
+    let on = [("INK_BUILD_CACHE", "cache")];
+    let source = "module Main; import \"lib.ink\" as l; fn run(x:u32)->u32{return l.inc(x);}";
+    let helper = "module Lib; fn inc(x:u32)->u32{return x+1;}";
+    fs::write(root.join("main.ink"), source).unwrap();
+    fs::write(root.join("lib.ink"), helper).unwrap();
+    let run = |file: &str| {
+        cached(
+            &root,
+            &["build", "main.ink", "--target", "javascript", "-o", file],
+            &on,
+        )
+    };
+    let outputs = |file: &str| {
+        (
+            fs::read(root.join(file)).unwrap(),
+            fs::read(root.join(format!("{file}.plan.json"))).unwrap(),
+        )
+    };
+    let (ok, _, decisions) = run("first.mjs");
+    assert!(ok);
+    assert_eq!(decisions, ["miss", "stored"]);
+    let first = outputs("first.mjs");
+    fs::write(root.join("lib.ink"), format!("// New comment\n{helper}\n")).unwrap();
+    let (ok, line, decisions) = run("second.mjs");
+    assert!(ok);
+    assert_eq!(decisions, ["miss", "reused", "stored"]);
+    assert!(line.contains("second.mjs"));
+    assert_eq!(first, outputs("second.mjs"));
+    assert_eq!(run("third.mjs").2, ["hit"]);
+    fs::write(root.join("main.ink"), format!("\n\n{source}")).unwrap();
+    assert_eq!(run("fourth.mjs").2, ["miss", "reused", "stored"]);
+    assert_eq!(first, outputs("fourth.mjs"));
+
+    let entries = || {
+        let mut all = vec![];
+        for folder in fs::read_dir(root.join("cache/v2")).unwrap() {
+            for item in fs::read_dir(folder.unwrap().path()).unwrap() {
+                all.push(item.unwrap().path());
+            }
+        }
+        all
+    };
+    let entries_before = entries();
+    assert_eq!(
+        entries_before
+            .iter()
+            .filter(|p| p.join("manifest.json").is_file())
+            .count(),
+        1
+    );
+    let links: Vec<_> = entries_before
+        .iter()
+        .filter(|p| p.extension().is_some_and(|x| x == "ref"))
+        .collect();
+    assert_eq!(links.len(), 3);
+
+    fs::write(root.join("lib.ink"), helper.replace("+1", "+2")).unwrap();
+    assert_eq!(run("changed.mjs").2, ["miss", "stored"]);
+    let changed = outputs("changed.mjs");
+    assert_ne!(changed.0, first.0);
+    // A reference copied from a different input must not bypass admission.
+    let other = entries()
+        .into_iter()
+        .find(|p| p.is_file() && !entries_before.contains(p))
+        .unwrap();
+    fs::copy(links[0], &other).unwrap();
+    assert_eq!(run("recovered.mjs").2, ["miss", "reused", "stored"]);
+    assert_eq!(changed, outputs("recovered.mjs"));
+    fs::write(&other, "../invalid-output").unwrap();
+    assert_eq!(run("recovered2.mjs").2, ["miss", "reused", "stored"]);
+    assert_eq!(changed, outputs("recovered2.mjs"));
+
+    let output_key = fs::read_to_string(&other).unwrap();
+    let manifest = root
+        .join("cache/v2")
+        .join(&output_key[..2])
+        .join(&output_key[..64])
+        .join("manifest.json");
+    fs::remove_file(&manifest).unwrap();
+    assert_eq!(run("repaired.mjs").2, ["damaged", "stored"]);
+    assert!(manifest.is_file());
+    assert_eq!(run("again.mjs").2, ["hit"]);
+    assert_eq!(changed, outputs("again.mjs"));
+
+    // The type checker still rejects a failed edit, including in an import.
+    fs::write(root.join("lib.ink"), helper.replace("x+1", "false")).unwrap();
+    let (ok, _, decisions) = run("invalid.mjs");
+    assert!(!ok);
+    assert_eq!(decisions, ["miss"]);
+    assert!(!root.join("invalid.mjs").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn javascript_cache_binds_metadata_mode_and_generated_nominal_names() {
+    let root = dir("javascript-cache-encoding");
+    let source = "module Main; fn to_five(x:u32)->u32 { var n:u32 = x; while n<5 limit 10 { n = n+1; } return n; }";
+    let input = root.join("main.ink");
+    fs::write(&input, source).unwrap();
+    let run = |mode: &str, file: &str| {
+        let (ok, _, decisions) = cached(
+            &root,
+            &[
+                "build",
+                "main.ink",
+                "--js-metadata",
+                mode,
+                "--target",
+                "javascript",
+                "-o",
+                file,
+            ],
+            &[("INK_BUILD_CACHE", "cache")],
+        );
+        assert!(ok);
+        let plan: Value =
+            serde_json::from_slice(&fs::read(root.join(format!("{file}.plan.json"))).unwrap())
+                .unwrap();
+        assert_eq!(
+            plan["backend"]
+                .get("metadata_encoding")
+                .and_then(Value::as_str),
+            (mode == "parsed").then_some(mode)
+        );
+        (fs::read(root.join(file)).unwrap(), plan, decisions)
+    };
+    let (raw, p, first) = run("literal", "raw.mjs");
+    let (parsed, q, second) = run("parsed", "parsed.mjs");
+    assert_eq!(first, ["miss", "stored"]);
+    assert_eq!(second, ["miss", "stored"]);
+    assert_ne!(raw, parsed);
+    assert_eq!(p["selected_core_sha256"], q["selected_core_sha256"]);
+    assert_eq!(run("parsed", "again.mjs").2, ["hit"]);
+    // This loop's generated record name incorporates the source digest.
+    fs::write(&input, format!("// changed source digest\n{source}")).unwrap();
+    let (_, edited, decisions) = run("parsed", "edited.mjs");
+    assert_ne!(q["selected_core_sha256"], edited["selected_core_sha256"]);
+    assert_eq!(decisions, ["miss", "stored"]);
+    assert_eq!(run("literal", "other.mjs").2, ["miss", "stored"]);
+    fs::remove_dir_all(root).unwrap();
+}
