@@ -1686,6 +1686,60 @@ fn ordinary_commands_stay_within_their_recorded_allocation_counts() {
 }
 
 #[test]
+fn deep_tests_are_opt_in_for_nonrecursive_composition() {
+    let root = dir("deep-tests");
+    let file = root.join("composed.test.ink");
+    // Each independently checked body is shallow. Their left operands
+    // compose to 24 * (18 additions + a weight-four call) at runtime.
+    let mut source = String::from("module Composed; fn layer_0(x:u64)->u64{return x;}\n");
+    for i in 1..=24 {
+        let body = (0..18).fold(format!("layer_{}(x)", i - 1), |e, _| format!("({e}+1)"));
+        source.push_str(&format!("fn layer_{i}(x:u64)->u64{{return {body};}}\n"));
+    }
+    source.push_str("fn test_chain(seed:u64)->Bool{return layer_24(seed)==seed+432;}");
+    fs::write(&file, source).unwrap();
+    let path = file.to_str().unwrap();
+    let (ok, ordinary) = cli(&["test", path, "--seed", "3"]);
+    assert!(!ok);
+    let case = &ordinary["tests"][0];
+    assert_eq!(case["error"], "interpreter evaluation nesting limit exceeded");
+    assert_eq!(case["replay"], "it1-3-test_chain");
+    let (ok, deep) = cli(&["test", "--deep-tests", path, "--replay", "it1-3-test_chain"]);
+    assert!(ok, "{deep}");
+    assert_eq!(deep["tests"][0]["status"], "passed");
+    assert_eq!(deep["tests"][0]["seeds"], 1);
+    let (ok, listed) = cli(&["test", path, "--deep-tests", "--list"]);
+    assert!(ok, "{listed}");
+    assert_eq!(listed["tests"][0]["status"], "listed");
+    assert_eq!(listed["tests"][0]["fuel"], 0);
+}
+
+#[test]
+fn deep_tests_still_bound_recursion_and_preserve_fuel() {
+    let root = dir("deep-recursion");
+    let file = root.join("depth.test.ink");
+    fs::write(
+        &file,
+        "module Depth; fn descend(n:u64)->u64{return choose(n>0,descend(n-1)+1,0);}
+         fn test_depth(seed:u64)->Bool{return descend(seed)==seed;}",
+    )
+    .unwrap();
+    let path = file.to_str().unwrap();
+    let (ok, shallow) = cli(&["test", path, "--seeds", "2:6"]);
+    assert!(ok, "{shallow}");
+    let (ok, same) = cli(&["test", path, "--seeds", "2:6", "--deep-tests"]);
+    assert!(ok, "{same}");
+    assert_eq!(same, shallow);
+    let (ok, deep) = cli(&["test", path, "--deep-tests", "--seed", "10000"]);
+    assert!(!ok);
+    let case = &deep["tests"][0];
+    assert_eq!(case["error"], "interpreter evaluation nesting limit exceeded");
+    assert_eq!(case["replay"], "it1-10000-test_depth");
+    let (_, again) = cli(&["test", path, "--deep-tests", "--replay", "it1-10000-test_depth"]);
+    assert_eq!(again, deep);
+}
+
+#[test]
 fn seeded_tests_run_each_seed_and_replay_the_failing_one() {
     let root = dir("seeded");
     let file = root.join("seeded.test.ink");

@@ -50,6 +50,12 @@ The three tests cover a seeded draw, a single positive weight and an empty
 palette. The first call returns `0`. The generated README walks through
 packaging, host review and isolated replay.
 
+For trusted local suites with deeply composed functions, run
+`ink test . --deep-tests`. This uses one native worker with a 32 MiB stack
+and raises the weighted evaluation depth limit from 384 to 1,152 for test
+calls. Fuel, source checks and replay rules stay the same. Repeat the flag
+when replaying a seed that needs the larger stack.
+
 ## Philosophy
 
 **Keep program meaning stable; let implementation knowledge accumulate.**

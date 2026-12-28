@@ -41,7 +41,7 @@ fn discover(path: &Path) -> LangResult<Vec<PathBuf>> {
 const DEFAULT_SEEDS: std::ops::Range<u64> = 0..8;
 const MAX_SEEDS: u64 = 65_536;
 const USAGE: &str =
-    "test [FILE_OR_DIRECTORY] [--list] [--seed N | --seeds FIRST:END | --replay TOKEN]";
+    "test [FILE_OR_DIRECTORY] [--list] [--deep-tests] [--seed N | --seeds FIRST:END | --replay TOKEN]";
 
 /// Names one failing run: `it1-SEED-NAME`. The source is not part of it, so a
 /// token replays the same seed against whatever the test now says.
@@ -55,6 +55,7 @@ fn parse_replay(token: &str) -> Option<(u64, &str)> {
 
 struct Options<'a> {
     list: bool,
+    deep: bool,
     path: Option<&'a str>,
     seeds: std::ops::Range<u64>,
     only: Option<&'a str>,
@@ -62,6 +63,7 @@ struct Options<'a> {
 fn options(args: &[String]) -> LangResult<Options<'_>> {
     let mut parsed = Options {
         list: false,
+        deep: false,
         path: None,
         seeds: DEFAULT_SEEDS,
         only: None,
@@ -78,6 +80,7 @@ fn options(args: &[String]) -> LangResult<Options<'_>> {
         };
         match word.as_str() {
             "--list" => parsed.list = true,
+            "--deep-tests" if !parsed.deep => parsed.deep = true,
             "--seed" => {
                 let seed: u64 = words.next().and_then(|n| n.parse().ok()).ok_or(USAGE)?;
                 select(seed..seed.checked_add(1).ok_or(USAGE)?)?;
@@ -107,12 +110,24 @@ fn options(args: &[String]) -> LangResult<Options<'_>> {
 }
 
 pub(super) fn run(args: &[String]) -> LangResult<Value> {
+    let options = options(args)?;
+    if options.deep && !options.list {
+        return eval::with_deep_test_stack(|call| run_cases(options, call));
+    }
+    run_cases(options, &eval::call_checked)
+}
+
+fn run_cases(
+    options: Options<'_>,
+    call: &dyn Fn(&CheckedModule, &str, Vec<eval::Value>, &mut u64) -> LangResult<eval::Value>,
+) -> LangResult<Value> {
     let Options {
         list,
         path,
         seeds,
         only,
-    } = options(args)?;
+        ..
+    } = options;
     let mut cases = vec![];
     let mut failures = 0;
     let paths = discover(path.map(Path::new).unwrap_or(Path::new(".")))?;
@@ -158,7 +173,7 @@ pub(super) fn run(args: &[String]) -> LangResult<Value> {
                         } else {
                             vec![]
                         };
-                        let result = eval::call_checked(&module, &f.name, arguments, &mut fuel);
+                        let result = call(&module, &f.name, arguments, &mut fuel);
                         used += TEST_FUEL - fuel;
                         ran += 1;
                         let error = match result {
