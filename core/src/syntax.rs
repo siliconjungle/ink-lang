@@ -511,11 +511,9 @@ impl Parser {
         } else if self.peek() == "{" {
             self.branch_expression()?
         } else if self.eat("if") {
-            let condition = self.expr(0)?;
-            let yes = self.branch_expression()?;
-            self.expect("else")?;
-            let no = self.branch_expression()?;
-            Expr::Call("choose".into(), vec![condition, yes, no])
+            self.conditional(Self::branch_expression, None, |condition, yes, no| {
+                Expr::Call("choose".into(), vec![condition, yes, no])
+            })?
         } else if self.eat("[") {
             let mut items = Vec::new();
             if !self.eat("]") {
@@ -1538,14 +1536,11 @@ impl Parser {
                 self.expect(";")?;
                 body.push(Statement::Return(e));
             } else if self.eat("if") {
-                let e = self.expr(0)?;
-                let yes = self.block(program, locals.clone())?;
-                let no = if self.eat("else") {
-                    self.block(program, locals.clone())?
-                } else {
-                    vec![]
-                };
-                body.push(Statement::If(e, yes, no));
+                body.extend(self.conditional(
+                    |p| p.block(program, locals.clone()),
+                    Some(vec![]),
+                    |condition, yes, no| vec![Statement::If(condition, yes, no)],
+                )?);
             } else if self.eat("emit") {
                 let n = self.name()?;
                 self.expect("(")?;
@@ -1670,6 +1665,37 @@ impl Parser {
             Statement::If(_, yes, no) => Self::returns(yes) && Self::returns(no),
             _ => false,
         })
+    }
+    // The first 'if' has been consumed. Parse a chain without recursive
+    // calls, charging the same depth as `else { if ... }`. Read only the
+    // last block here so any following operator applies to the whole chain.
+    fn conditional<T>(
+        &mut self,
+        mut branch: impl FnMut(&mut Self) -> LangResult<T>,
+        fallback: Option<T>,
+        join: impl Fn(Expr, T, T) -> T,
+    ) -> LangResult<T> {
+        let outer = self.depth;
+        let mut arms = Vec::new();
+        let mut value = loop {
+            let condition = self.expr(0)?;
+            arms.push((condition, branch(self)?));
+            if !self.eat("else") {
+                break fallback.ok_or_else(|| self.err("expected 'else'"))?;
+            }
+            if !self.eat("if") {
+                break branch(self)?;
+            }
+            self.depth += 1;
+            if self.depth > 128 {
+                return Err(self.err("conditional nesting limit exceeded"));
+            }
+        };
+        self.depth = outer;
+        for (condition, yes) in arms.into_iter().rev() {
+            value = join(condition, yes, value);
+        }
+        Ok(value)
     }
     fn branch_expression(&mut self) -> LangResult<Expr> {
         self.expect("{")?;

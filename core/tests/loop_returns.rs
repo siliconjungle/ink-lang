@@ -20,6 +20,27 @@ fn run(body: &str, args: Value) -> Value {
 }
 
 #[test]
+fn conditional_chains_share_scope_and_precedence_with_nested_blocks() {
+    let source = r#"
+        fn run(x:u32)->u32 {
+            let price:u32=if x==0 {let x=x+10; x} else if x==1 {let x=x+19; x}
+                else if x==2 {30} else {40} + 1;
+            if x==0 {return price;}
+            else if x==1 {let y=price+1; return y;}
+            else if x==2 {return price+2;}
+            return price+3;
+        }"#;
+    for (x, expected) in [11,22,33,44].into_iter().enumerate() {
+        assert_eq!(run(source, json!([x])), json!(expected));
+    }
+    assert!(checked("fn run(b:Bool)->u32{return if b {1} else if !b {2};}").is_err());
+    let leak=checked("fn run(b:Bool)->u32{if b {let q:u32=1;return q;} else if !b {return q;} return 0;}");
+    assert!(leak.unwrap_err().contains("unbound name q"));
+    let chain = "if false {1} else ".repeat(150);
+    assert!(checked(&format!("fn run()->u32{{return {chain}{{2}};}}")).unwrap_err().contains("nesting"));
+}
+
+#[test]
 fn value_blocks_keep_branch_and_callback_locals_in_scope() {
     let source = r#"
         record Build { drives:List<u32>, }
