@@ -363,3 +363,20 @@ fn control_flow_still_checks_types_ownership_bounds_and_effects() {
         assert!(checked(source).is_err(), "accepted {source}");
     }
 }
+
+#[test]
+fn source_accepts_the_full_checked_expression_depth() {
+    use ink_core::{core::{CheckedModule, MAX_EXPRESSION_DEPTH}, syntax};
+    let nested = |depth: usize| {
+        format!(
+            "module Depth;fn id(x:u32)->u32{{return x;}}fn run(x:u32)->u32{{return {}x{};}}",
+            "id(".repeat(depth),
+            ")".repeat(depth),
+        )
+    };
+    let p = syntax::parse(&nested(MAX_EXPRESSION_DEPTH)).unwrap();
+    CheckedModule::from_source(p).unwrap();
+    let over = syntax::parse(&nested(MAX_EXPRESSION_DEPTH + 1))
+        .and_then(CheckedModule::from_source);
+    assert!(over.is_err());
+}

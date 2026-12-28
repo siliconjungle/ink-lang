@@ -180,3 +180,73 @@ pub fn scalars(xs:List<f32>)->f32{return sum(xs);}
         }
     }
 }
+
+#[test]
+fn empty_helper_calls_do_not_hide_later_observations_or_shadowed_names() {
+    let source = r#"
+module Scope;
+record Row{key:u32,value:u32,}
+fn read(r:Row)->u32{return r.key;}
+fn shadow(r:Row)->u32{
+    let a=read(Row{key:2,value:3});
+    let b=read(r);
+    let r=Row{key:4,value:5};
+    return a+b+r.value;
+}
+fn nested(r:Row)->u32 {
+    let xs=list(Row{key:6,value:7});
+    return sum(xs.map(fn(r)=>r.value))+read(r);
+}
+fn mixed(r:Row,s:Row)->u32{
+    let a=read(r);
+    let b=read(Row{key:2,value:3});
+    return a+b+read(s);
+}"#;
+    let m = CheckedModule::from_source(syntax::parse(source).unwrap()).unwrap();
+    for f in &m.program().functions {
+        assert_eq!(
+            input_demand::fields(f, m.program()),
+            vec![set(&["key"]); f.params.len()],
+            "{}",
+            f.name,
+        );
+    }
+}
+
+#[test]
+fn repeated_empty_helpers_charge_the_full_walk_at_the_exact_limit() {
+    // h0 visits one node. hn visits 2 * cost(n-1) + 3 nodes, counting
+    // the two call sites and the addition. Counting the caller's plus
+    // and call contributes (4 << n) - 1 nodes for each term.
+    let mut source =
+        String::from("module Budget;record Row{key:u32,value:u32,} fn h0()->u32{return 0;}");
+    for n in 1..=13 {
+        let prev = n - 1;
+        source.push_str(&format!("fn h{n}()->u32{{return h{prev}()+h{prev}();}}"));
+    }
+    let mut body = String::from("r.key");
+    let mut nodes = 2;
+    for n in [13, 13, 13, 8, 7, 5, 3, 0] {
+        body.push_str(&format!("+h{n}()"));
+        nodes += (4 << n) - 1;
+    }
+    assert_eq!(nodes, 99_998);
+    source.push_str(&format!(
+        "fn exact(r:Row)->u32{{return {body}+0;}}
+         fn over(r:Row)->u32{{return {body}+h0();}}"
+    ));
+    let m = CheckedModule::from_source(syntax::parse(&source).unwrap()).unwrap();
+    for (name, expected) in [("exact", set(&["key"])), ("over", None)] {
+        let f = m
+            .program()
+            .functions
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap();
+        assert_eq!(
+            input_demand::fields(f, m.program()),
+            vec![expected],
+            "{name}"
+        );
+    }
+}
