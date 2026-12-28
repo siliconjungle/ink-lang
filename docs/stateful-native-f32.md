@@ -1,7 +1,7 @@
 # Native F32 helpers in stateful JavaScript modules
 
 Eligible stateful modules now execute pure helpers with rounded JavaScript
-Numbers and exact private NaN tags. Actions, keeps, stored rows, events and
+Numbers, NaN included and without its payload. Actions, keeps, stored rows, events and
 portable snapshots retain their existing integer bit carriers. Typed private
 bridges convert arguments before entering a helper and encode its result before
 returning to the action. Calls between pure helpers stay in the native lane.
@@ -26,7 +26,8 @@ Stateful-module pure entries keep their previous eager typed input capture,
 including accessor order. Their float descendants are normalized on ingress,
 as are compiled-value captures and private state bridges. Helper emission may
 therefore reuse those normalized carriers without repeating normalization at
-every field read. This is not a finite-Number fact: exact NaN tags remain legal.
+every field read, and a loop over captured lists needs one copy with no carrier
+guard. This is not a finite-Number fact: a value may still be NaN.
 Pure-only modules retain their separate borrowed-input, lazy typed-read ABI.
 
 State result conversion and typed bound F32 input conversion explicitly use the
@@ -34,11 +35,12 @@ state bit representation, independently of the helper representation. Portable
 program/schema identities and checkpoint bytes do not change. The manifest's
 `f32_storage` still describes stored state; `f32_computation` describes pure helper
 execution. Snapshot compatibility is checked against the independent reference,
-including copied signaling NaNs, negative zero, events and failed transactions.
+including negative zero, events and failed transactions. State that only copies a
+NaN keeps its bits; a value that passes through a pure helper reads back canonical.
 
 The JavaScript `state_float` suite compares three complete 204-step histories
 using ordinary, prepared and bound calls. It also covers host rollback, worker
-execution, detached outputs, normalization of host doubles, exact NaN capture,
+execution, detached outputs, normalization of host doubles, NaN capture,
 and the recursive-shape fallback. Distribution `javascript_package` includes
 these tests. The existing bit-island suite explicitly retains an owned-float
 fallback fixture so both representations continue to be exercised.

@@ -50,7 +50,7 @@ pub fn maximum_cell_writes(actions: &CheckedActions, index: usize) -> Option<usi
         }
         fn expr(&mut self, b: &Body, id: NodeId, depth: usize) -> Option<usize> {
             self.work += 1;
-            if self.work > 100_000 || depth > 128 {
+            if self.work > 100_000 || depth > crate::nesting::limit(128) {
                 return None;
             }
             let k = &b.nodes.get(id)?.kind;
@@ -141,7 +141,7 @@ pub fn fresh_native_result(actions: &CheckedActions, index: usize) -> bool {
         return false;
     }
     fn fresh(b: &Body, id: NodeId, scalar: &impl Fn(&Type) -> bool, depth: usize) -> bool {
-        if depth > 128 {
+        if depth > crate::nesting::limit(128) {
             return false;
         }
         let Some(node) = b.nodes.get(id) else {

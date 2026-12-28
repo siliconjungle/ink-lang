@@ -109,14 +109,15 @@ const pattern=value=>{view.setFloat32(0,value);return view.getUint32(0);};
 // The public form: a Number when finite, the exact bits otherwise.
 const publicValue=v=>Array.isArray(v)?v.map(publicValue):v&&typeof v==='object'?(Number.isFinite(number(v.f))?number(v.f):{F32Bits:v.f}):v;
 const observed=v=>Array.isArray(v)?v.map(observed):typeof v==='number'?{f:pattern(v)}:v&&typeof v==='object'?{f:v.F32Bits}:v;
-// Arithmetic gives the canonical NaN; a value that is only passed along keeps
-// its payload. Both are what the reference evaluator computes.
+// The reference evaluator carries a NaN's payload and sign. This target keeps
+// neither, so every expected NaN collapses to the canonical one.
+const canonical=v=>Array.isArray(v)?v.map(canonical):v&&typeof v==='object'?{f:Number.isNaN(number(v.f))?0x7fc00000:v.f}:v;
 const cases=JSON.parse(fs.readFileSync(new URL('./cases.json',import.meta.url)));
 const integers=new Set(['kept']);
 for(const {name,args,expected} of cases){
   const input=args.map(publicValue);
   const result=f[name](...input);
-  assert.deepStrictEqual(integers.has(name)?result:observed(result),expected,name+' '+JSON.stringify(args));
+  assert.deepStrictEqual(integers.has(name)?result:observed(result),canonical(expected),name+' '+JSON.stringify(args));
 }
 assert.ok(cases.length>=500);
 

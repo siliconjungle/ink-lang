@@ -41,7 +41,7 @@ struct Shapes {
 impl Shapes {
     fn push(&mut self, e: &Expr, out: &mut Tree, depth: usize) -> Option<()> {
         self.visits += 1;
-        if self.visits > 4_000_000 || self.keys.len() > 400_000 || depth > 256 {
+        if self.visits > 4_000_000 || self.keys.len() > 400_000 || depth > crate::nesting::limit(256) {
             return None;
         }
         let at = out.len();

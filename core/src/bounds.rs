@@ -119,7 +119,7 @@ impl Walk<'_> {
     }
     // Substitute lexical aliases without conflating shadowed or loop bindings.
     fn image(&self, e: &Expr, env: &Scope, d: usize) -> LangResult<Expr> {
-        if d > 64 {
+        if d > crate::nesting::limit(64) {
             return Err("bounds alias depth".into());
         }
         let image = match e {
@@ -203,14 +203,14 @@ impl Walk<'_> {
         Ok(v)
     }
     fn scalar(&mut self, e: &Expr, env: &Scope, want: &Type, d: usize) -> LangResult<Term> {
-        if d > 48 {
+        if d > crate::nesting::limit(48) {
             return Err("bounds scalar depth".into());
         }
         let image = self.image(e, env, 0)?;
         self.scalar_image(&image, want, d)
     }
     fn scalar_image(&mut self, e: &Expr, t: &Type, d: usize) -> LangResult<Term> {
-        if d > 48 {
+        if d > crate::nesting::limit(48) {
             return Err("bounds scalar depth".into());
         }
         let mask = |x| {
@@ -346,7 +346,7 @@ impl Walk<'_> {
         d: usize,
     ) -> LangResult<()> {
         self.nodes += 1;
-        if d > 64 || self.nodes > 50_000 {
+        if d > crate::nesting::limit(64) || self.nodes > 50_000 {
             return Err("bounds source walk limit".into());
         }
         match e {

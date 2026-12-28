@@ -248,7 +248,9 @@ fn check_reports_imported_executable_limits_at_the_declaration() {
         &file,
         r#"module Root; import "helper.ink" as h; fn run()->u32{return h.total()+h.more();}"#,
     ).unwrap();
-    let sum = ["1"; verified_language::core::MAX_EXPRESSION_DEPTH + 2].join("+");
+    // The command runs on the compiler's stack, where the bounds are larger.
+    let edges = verified_language::core::MAX_EXPRESSION_DEPTH * verified_language::nesting::DEEP;
+    let sum = vec!["1"; edges + 2].join("+");
     fs::write(&helper, format!(
         "module Helper;\n// test\nfn total()->u32{{return {sum};}}\nfn more()->u32{{return {sum};}}"
     )).unwrap();
@@ -1686,7 +1688,7 @@ fn ordinary_commands_stay_within_their_recorded_allocation_counts() {
 }
 
 #[test]
-fn deep_tests_are_opt_in_for_nonrecursive_composition() {
+fn deep_composition_runs_without_an_opt_in() {
     let root = dir("deep-tests");
     let file = root.join("composed.test.ink");
     // Each independently checked body is shallow. Their left operands
@@ -1700,14 +1702,12 @@ fn deep_tests_are_opt_in_for_nonrecursive_composition() {
     fs::write(&file, source).unwrap();
     let path = file.to_str().unwrap();
     let (ok, ordinary) = cli(&["test", path, "--seed", "3"]);
-    assert!(!ok);
-    let case = &ordinary["tests"][0];
-    assert_eq!(case["error"], "interpreter evaluation nesting limit exceeded");
-    assert_eq!(case["replay"], "it1-3-test_chain");
-    let (ok, deep) = cli(&["test", "--deep-tests", path, "--replay", "it1-3-test_chain"]);
+    assert!(ok, "{ordinary}");
+    assert_eq!(ordinary["tests"][0]["status"], "passed");
+    // The old flag is still accepted and changes nothing.
+    let (ok, deep) = cli(&["test", "--deep-tests", path, "--seed", "3"]);
     assert!(ok, "{deep}");
-    assert_eq!(deep["tests"][0]["status"], "passed");
-    assert_eq!(deep["tests"][0]["seeds"], 1);
+    assert_eq!(deep, ordinary);
     let (ok, listed) = cli(&["test", path, "--deep-tests", "--list"]);
     assert!(ok, "{listed}");
     assert_eq!(listed["tests"][0]["status"], "listed");

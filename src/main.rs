@@ -2312,7 +2312,18 @@ ink train SOURCE --objective NAME --data DATA.json [--method coordinate|relaxed]
 static CLI_HEAP: verified_language::sandbox::process::WorkerHeap = verified_language::sandbox::process::WorkerHeap::new();
 
 fn main() -> ExitCode {
-    let code=command();
+    // An isolated worker runs untrusted input under its own memory limit, on
+    // the ordinary stack. Everything else gets the compiler's.
+    let worker=env::args().nth(1).is_some_and(|s|s=="sandbox")&&env::args().nth(2).is_some_and(|s|s=="worker");
+    let code=if worker {command()} else {
+        match ink_core::nesting::with_compiler_stack(command) {
+            Ok(code)=>code,
+            Err(e)=>{
+                eprintln!("error: could not start the compiler: {e}");
+                ExitCode::FAILURE
+            }
+        }
+    };
     // INK_ALLOC_STATS: one line of counts for an ordinary command, taken
     // before the line itself is formatted.
     if let Some(stats)=CLI_HEAP.allocation_stats() {

@@ -80,7 +80,7 @@ fn frozen_binary64_rebind_preserves_payloads_and_rejects_changed_rows(){
 }
 
 #[test]
-fn pure_binary64_javascript_preserves_payloads_across_every_value_boundary(){
+fn pure_binary64_javascript_agrees_at_every_value_boundary(){
  use std::{fs,path::Path,process::Command};
  let source="module pure64;fn copy(value:f64)->f64{return value;}fn ratio(x:f64,y:f64)->f64{return x/y;}fn rounded(x:f64)->f64{return round_ties_even(x);}fn widen(x:f32)->f64{return f64_from_f32(x);}fn narrow(x:f64)->f32{return f32_from_f64(x);}fn halves(xs:List<f64>)->List<f64>{return xs.map(fn(x)=>x/2);}";
  let module=CheckedModule::from_source(syntax::parse(source).unwrap()).unwrap();
@@ -106,7 +106,7 @@ fn binary64_matches_reference_values_events_and_exact_snapshots_across_targets()
   ("arithmetic",json!([1.0000000000000002,2.0])),("ratio",json!([0.0,0.0])),("root",json!([2.0])),("root",json!([-1.0])),("rounded",json!([-0.5])),("rounded",json!([100000000.5])),("rounded",json!([100000001.5])),
   ("equal",json!([0.0,-0.0])),("equal",json!([{"F64Bits":"9218868437227409972"},{"F64Bits":"9218868437227409972"}])),
   ("same_measurement",json!([{"width":0.0,"count":0},{"width":-0.0,"count":0}])),
-  ("flip",json!([{"F64Bits":"9218868437227409972"}])),("bits",json!([{"F64Bits":"9218868437227409972"}])),
+  ("flip",json!([{"F64Bits":"9218868437227409972"}])),("bits",json!([{"F64Bits":"9221120237041090560"}])),
   ("from_bits",json!([u64::MAX])),("from_int",json!([{"Int":"9007199254740995"}])),("to_int",json!([-9007199254740996.0])),
   ("to_word",json!([-0.5])),("to_word",json!([18446744073709551616.0])),("widen",json!([0.1])),("narrow",json!([1.0000000000000002])),
   ("ratios",json!([[1.0,2.0,3.0]])),("total",json!([[9007199254740992.0,1.0,-9007199254740992.0]])),("total",json!([[]])),

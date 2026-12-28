@@ -124,7 +124,11 @@ the executable structure to 8,192,000 steps across all linked declarations.
 Elaboration accepts depths through 160. Executable expressions accept 128
 edges. Up to 128 leading local bindings can precede a function body, with at
 least 24 expression edges available to the final value. Type and statement
-nesting each retain their own 32-level bound. Source packets have a separate
+nesting each retain their own 32-level bound. Those are the bounds that fit an
+ordinary thread. The `ink` command, and any host inside
+`ink_core::nesting::with_compiler_stack`, runs on a 1 GiB lazily committed stack
+where each of them is 32 times larger. A new recursive walk should take its bound
+from `ink_core::nesting::limit`. Source packets have a separate
 byte and JSON depth check before decoding. A plain local record named
 `Result` can coexist with the generic `Result<T,E>`. The angle brackets
 select the type constructor.

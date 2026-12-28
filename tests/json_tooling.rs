@@ -223,7 +223,7 @@ fn javascript_and_rust_codecs_and_compiled_binary_calls_agree() {
     fs::write(root.join("request.bin"), request).unwrap();
     let packet_input=Schema::from_descriptor(&contract["functions"]["echo_packet"]["arguments"]).unwrap();
     let packet_output=Schema::from_descriptor(&contract["functions"]["echo_packet"]["result"]).unwrap();
-    let packet=json!({"wide":u64::MAX,"word":i32::MIN,"exact":{"Int":"-123456789012345678901234567890"},"bits":{"F32Bits":0x7fa00001u32},"vector":[{"F32Bits":0x80000000u32},{"F32Bits":0x7fc00042u32}],"tag":"0123456789abcdef0123456789abcdef","mode":"Mode.On","optional":{"None":null},"result":{"Err":"雪"},"unit":null});
+    let packet=json!({"wide":u64::MAX,"word":i32::MIN,"exact":{"Int":"-123456789012345678901234567890"},"bits":{"F32Bits":0x7fc00000u32},"vector":[{"F32Bits":0x80000000u32},{"F32Bits":0x7fc00000u32}],"tag":"0123456789abcdef0123456789abcdef","mode":"Mode.On","optional":{"None":null},"result":{"Err":"雪"},"unit":null});
     fs::write(root.join("packet-request.bin"),packet_input.encode(&json!({"packet":packet}),l).unwrap()).unwrap();
     fs::write(root.join("packet-expected.bin"),packet_output.encode(&packet,l).unwrap()).unwrap();
     let guard_input=Schema::from_descriptor(&contract["functions"]["guarded"]["arguments"]).unwrap();

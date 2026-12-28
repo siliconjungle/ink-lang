@@ -13,8 +13,11 @@ See docs/numeric-text-primitives.md and its required cross-target suites.
 Binary64 uses explicit suffixed literals, raw u64 storage/transport and V15 core
 meaning (V4 action trees). Keep scalar IEEE equality separate from structural
 stored-bit identity. Reference square root uses independent integer significands;
-CPU targets use literal binary64 arithmetic. JavaScript finite values use Numbers,
-while immutable private tags preserve NaN payloads through copies and negation.
+CPU targets use literal binary64 arithmetic. Generated JavaScript holds every F64
+and native F32 value in a plain Number, NaN included. A NaN there has no payload or
+sign: it reads back as the canonical quiet NaN, also after negation or a bit
+round trip. Do not add per-operation carrier checks to preserve one; tests compare
+the reference after the same collapse (`tests/fixtures/nan.rs` in the lowering).
 Validate bounded decimal bit strings before BigInt conversion, including changing
 host getters. GPU binary64 work retains compiled CPU fallback. No F32/word law,
 NaN reflexivity, precision narrowing or physical layout gains authority from the

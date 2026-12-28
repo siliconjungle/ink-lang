@@ -14,6 +14,25 @@ function capture(v,t){
  return v;
 }
 const normalize=v=>typeof v==='bigint'?v.toString():typeof v==='number'&&Number.isInteger(v)?(Object.is(v,-0)?'negative zero':String(v)):Array.isArray(v)?v.map(normalize):v&&typeof v==='object'?Object.fromEntries(Object.entries(v).map(([k,x])=>[k,normalize(x)])):v;
+// Generated JavaScript keeps no NaN payload or sign. The reference does, so its
+// NaNs collapse to the canonical one before a comparison; every other bit counts.
+const canonical=v=>{
+ if(!v||typeof v!=='object')return v;if(Array.isArray(v))return v.map(canonical);
+ if(Object.hasOwn(v,'F32Bits'))return {F32Bits:(BigInt(v.F32Bits)&0x7fffffffn)>0x7f800000n?0x7fc00000:v.F32Bits};
+ if(Object.hasOwn(v,'F64Bits'))return {F64Bits:(BigInt(v.F64Bits)&0x7fffffffffffffffn)>0x7ff0000000000000n?'9221120237041090560':v.F64Bits};
+ return Object.fromEntries(Object.entries(v).map(([k,x])=>[k,canonical(x)]));
+};
+const digest=32,nanAt=(b,i,n)=>i>=0&&i+n<=b.length&&Number.isNaN(n===4?new DataView(b.buffer,b.byteOffset+i).getFloat32(0,true):new DataView(b.buffer,b.byteOffset+i).getFloat64(0,true));
+function sameState(actual,wanted,label){
+ const b=Uint8Array.from(wanted,Number),differs=actual.map((x,i)=>x===b[i]?0:1);
+ if(actual.length===b.length&&differs.includes(1)){
+  const x=actual.subarray(0,-digest),y=b.subarray(0,-digest);
+  // Each differing byte must sit inside a value that is NaN on both sides.
+  const nan=i=>[4,8].some(n=>Array.from({length:n},(_,k)=>i-k).some(j=>nanAt(x,j,n)&&nanAt(y,j,n)));
+  if(differs.subarray(0,-digest).includes(1)&&x.every((_,i)=>!differs[i]||nan(i)))return;
+ }
+ assert.deepEqual(Array.from(actual),Array.from(b),label);
+}
 const state=program.createState?.();let index=0;
 for(const step of steps){
  if(step.reject_restore){const before=await state.checkpoint();await assert.rejects(state.restore(step.reject_restore.map(Number)),new RegExp(step.restore_error??'invariant'));assert.deepEqual(await state.checkpoint(),before);continue;}
@@ -23,8 +42,8 @@ for(const step of steps){
  const args=step.args.map((v,i)=>capture(v,decl.params[i].type));let reply;
  try{if(step.async){const pending=step.pure?program.callAsync(step.pure,args):state.invokeAsync(step.call,args);if(!step.pure){assert.throws(()=>state.invoke(step.call,args),/operation already in progress/);assert.throws(()=>state.checkpoint(),/transaction boundary/);}reply=step.pure?{value:await pending}:{outcome:await pending};}else reply=step.pure?{value:call(step.pure,args)}:{outcome:state.invoke(step.call,args)};}catch(e){reply={host_error:e.message};}
  if(step.expect_workers){const after=program.parallelStatistics();assert.ok(after.workers-before.workers>=2);assert.ok(after.lastWorkerIds.length>=2);}
- assert.deepEqual(normalize(reply),normalize(expected[index].reply),`step ${index} ${step.pure??step.call}`);
- if(state)assert.deepEqual(Array.from(await state.checkpoint()),expected[index].snapshot.map(Number),`snapshot ${index}`);index++;
+ assert.deepEqual(normalize(reply),normalize(canonical(expected[index].reply)),`step ${index} ${step.pure??step.call}`);
+ if(state)sameState(await state.checkpoint(),expected[index].snapshot,`snapshot ${index}`);index++;
 }
 // Failure must leave the stateful instance intact and restore must capture input bytes.
 if(state){

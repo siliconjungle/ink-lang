@@ -486,7 +486,7 @@ pub fn typed_walk_context(
     let mut nodes = 0usize;
     while let Some((e, env, want, depth)) = pending.pop() {
         nodes += 1;
-        if nodes > 1_000_000 || depth > 256 {
+        if nodes > 1_000_000 || depth > crate::nesting::limit(256) {
             return Err("typed source walk limit".into());
         }
         visit(e, &env, want.as_ref());
@@ -735,7 +735,7 @@ pub fn recursive_function_groups(p: &Program) -> LangResult<Vec<Vec<usize>>> {
     }
     impl Graph<'_> {
         fn visit(&mut self, node: usize, depth: usize) -> LangResult<()> {
-            if depth > 128 || self.work == 0 { return Err("function graph traversal limit".into()); }
+            if depth > crate::nesting::limit(128) || self.work == 0 { return Err("function graph traversal limit".into()); }
             self.work -= 1;
             let index = self.next; self.next += 1;
             self.indices[node] = Some(index); self.low[node] = index;

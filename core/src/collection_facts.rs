@@ -15,7 +15,7 @@ pub fn lexical_projection(e: &Expr) -> Option<(&str, Vec<&str>)> {
                 fields.reverse();
                 return Some((name, fields));
             }
-            Expr::Field(base, field) if fields.len() < MAX_DEPTH => {
+            Expr::Field(base, field) if fields.len() < crate::nesting::limit(MAX_DEPTH) => {
                 fields.push(field.as_str());
                 receiver = base;
             }
@@ -26,7 +26,7 @@ pub fn lexical_projection(e: &Expr) -> Option<(&str, Vec<&str>)> {
 pub fn returned_alias<'a>(e: &'a Expr, name: &'a str) -> bool {
     let mut body = e;
     let mut variable = name;
-    for _ in 0..MAX_DEPTH {
+    for _ in 0..crate::nesting::limit(MAX_DEPTH) {
         match body {
             Expr::Var(n) => return n == variable,
             Expr::Let(n, _, a, b) if matches!(a.as_ref(),Expr::Var(v)if v==variable) => {

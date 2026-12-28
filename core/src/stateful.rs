@@ -37,7 +37,7 @@ impl Value {
     pub(crate) fn from_eval(value: crate::eval::Value) -> LangResult<Self> {
         fn convert(value: crate::eval::Value, depth: usize) -> LangResult<Value> {
             use crate::eval::Value as E;
-            if depth > 128 {
+            if depth > crate::nesting::limit(128) {
                 return Err("pure value conversion depth exceeded".into());
             }
             Ok(match value {
@@ -74,7 +74,7 @@ impl Value {
     pub(crate) fn to_eval(&self) -> LangResult<crate::eval::Value> {
         fn convert(value: &Value, depth: usize) -> LangResult<crate::eval::Value> {
             use crate::eval::Value as E;
-            if depth > 128 {
+            if depth > crate::nesting::limit(128) {
                 return Err("pure value conversion depth exceeded".into());
             }
             Ok(match value {

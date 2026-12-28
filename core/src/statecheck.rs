@@ -1182,7 +1182,7 @@ pub fn check(p: &Program) -> LangResult<()> {
         if done.contains(n) {
             return Ok(());
         }
-        if stack.len() >= 128 {
+        if stack.len() >= crate::nesting::limit(128) {
             return Err("state dependency nesting limit exceeded".into());
         }
         if !stack.insert(n.into()) {

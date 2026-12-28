@@ -254,7 +254,7 @@ impl Owner<'_> {
     /// Whether `e`'s value owns its storage, recording in-place sites found on
     /// the way. `None` aborts the whole analysis (fail closed).
     fn owned(&mut self, e: &Expr, scope: &Scope, want: Option<&Type>, depth: usize) -> Option<bool> {
-        if depth > 256 {
+        if depth > crate::nesting::limit(256) {
             return None;
         }
         let ty = self.infer_as(e, scope, want);

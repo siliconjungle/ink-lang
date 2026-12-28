@@ -7,17 +7,19 @@ let calls=0;
 let reads=0;entry.params[0].capture({get F64Bits(){assert.equal(++reads,1);return '1';}});assert.equal(reads,1);
 for(const bits of values){
  const value={F64Bits:bits.toString()},handle=entry.params[0].capture(value);value.F64Bits='0';
- const expected={F64Bits:bits.toString()},result=m.callCompiled('copy',[handle]);assert.deepEqual(entry.result.materialize(result),expected);
+ // A NaN has no payload or sign in generated JavaScript; other bits are exact.
+ const kept=(bits&0x7fffffffffffffffn)>0x7ff0000000000000n?0x7ff8000000000000n:bits;
+ const given={F64Bits:bits.toString()},expected={F64Bits:kept.toString()},result=m.callCompiled('copy',[handle]);assert.deepEqual(entry.result.materialize(result),expected);
  const token=m.prepareCompiled('copy',[[0,handle]]);assert.deepEqual(entry.result.materialize(m.callPreparedCompiled(token,[])),expected);
  for(const compact of [false,true]){
   const bytes=compact?entry.result.encodeCompact(result):entry.result.encode(result),restored=compact?entry.result.decodeCompact(bytes):entry.result.decode(bytes);
   assert.deepEqual(entry.result.materialize(restored),expected);
  }
- const publicValue=m.call('copy',[expected]);
+ const publicValue=m.call('copy',[given]);
  const scratch=new DataView(new ArrayBuffer(8));
  const outputBits=typeof publicValue==='number'?(scratch.setFloat64(0,publicValue,true),scratch.getBigUint64(0,true)):BigInt(publicValue.F64Bits);
- assert.equal(outputBits,bits);
- const c=m.valueCodecs.copy,wire=c.arguments.encode({value:expected});assert.deepEqual(c.result.decode(m.callBinary('copy',wire)),expected);
+ assert.equal(outputBits,kept);
+ const c=m.valueCodecs.copy,wire=c.arguments.encode({value:given});assert.deepEqual(c.result.decode(m.callBinary('copy',wire)),expected);
  const detached=entry.result.materialize(result);detached.F64Bits='0';assert.deepEqual(entry.result.materialize(result),expected);
  calls+=7;
 }
@@ -33,4 +35,4 @@ assert.deepEqual(m.call('widen',[0.1]),Math.fround(0.1));
 assert.deepEqual(m.call('narrow',[1.0000000000000002]),1);
 assert.deepEqual(m.call('halves',[[1,2,3]]),[0.5,1,1.5]);
 const destination=new Array(3);assert.equal(m.callInto('halves',[[1,2,3]],destination),3);assert.deepEqual(destination,[0.5,1,1.5]);
-console.log(JSON.stringify({calls,binary64:true,rawPayloads:true,sealedAndPrepared:true,pureNativeFloatLane:true}));
+console.log(JSON.stringify({calls,binary64:true,sealedAndPrepared:true,pureNativeFloatLane:true}));

@@ -204,7 +204,7 @@ struct Checker<'a> {
 }
 impl Checker<'_> {
     fn tick(&mut self, depth: usize) -> LangResult<()> {
-        if depth > 128 {
+        if depth > crate::nesting::limit(128) {
             return Err("access analysis depth limit".into());
         }
         self.remaining = self

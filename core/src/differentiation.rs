@@ -213,7 +213,7 @@ impl Builder {
         }
     }
     fn step(&mut self, depth: usize) -> LangResult<()> {
-        if depth > 64 || self.work == 0 {
+        if depth > crate::nesting::limit(64) || self.work == 0 {
             return Err("differentiation expansion budget exceeded".into());
         }
         self.work -= 1;

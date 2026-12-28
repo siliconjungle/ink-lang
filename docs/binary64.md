@@ -32,6 +32,7 @@ binary64 rounding points. Scalar equality follows IEEE rules: signed zeroes comp
 equal and NaNs compare unequal. Structural stored-data equality compares float
 bits, including signed zeroes and NaN payloads. Negation flips the raw sign bit.
 Arithmetic/conversion NaNs use the canonical payload `0x7ff8000000000000`.
+Generated JavaScript is the exception for NaN bits: it keeps no payload or sign.
 
 `sqrt`, `floor`, `ceil`, `trunc`, `round_ties_even`, `is_nan` and `is_finite`
 accept typed F32 or F64 arguments. Literal-only arguments retain the older F32
@@ -57,10 +58,12 @@ portable checkpoints and restore. No implicit learning follows from the numeric
 type. The complete [example](../examples/binary64.ink) includes authored mutations,
 rollback, measurements, conversions and collections.
 
-Rust/native and Rust-Wasm emit binary64 arithmetic. JavaScript uses native Numbers
-for finite computation and private immutable tags where exact NaN payloads must
-survive copying or negation. Public scalar, structured, binary, sealed, prepared
-and destination interfaces retain the same declared bits. Ordinary finite JSON
+Rust/native and Rust-Wasm emit binary64 arithmetic. JavaScript uses a native
+Number for every value and tests none of them: `a + b` lowers to `a + b`. A NaN is
+the host's NaN, so a payload or sign given to one is not kept, and it always reads
+back as `0x7ff8000000000000`. Every other bit pattern, including signed zeroes,
+infinities and subnormals, is exact at the public scalar, structured, binary,
+sealed, prepared and destination interfaces. Ordinary finite JSON
 numbers are accepted; exact raw payloads use a bounded unsigned decimal string:
 
 ```json
@@ -125,9 +128,8 @@ These checks are conformance evidence, not mathematical or compiler proofs.
 
 Finite binary64 constants now emit as round-tripping number literals in pure and
 action code, avoiding repeated BigInt/DataView construction inside ordinary loops.
-Signed zero and every arithmetic rounding point remain unchanged. Explicit
-nonfinite bit construction and private payload carriers keep their existing
-meaning; this supplies no F64 proof-domain or precision-narrowing authority.
+Signed zero and every arithmetic rounding point remain unchanged. Nonfinite
+constants emit as `Infinity`, `-Infinity` and `NaN`; this supplies no F64 proof-domain or precision-narrowing authority.
 
 The raw-bit regression checks 2,210 boundary/seeded values across pure, compiled,
 prepared and action execution. The full standalone JavaScript suite and complete

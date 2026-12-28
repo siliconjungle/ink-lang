@@ -14,7 +14,7 @@ pub(crate) fn resolve_expression(e:&mut Expr,declared:&BTreeSet<String>,locals:&
     expr(e,declared,locals,0)
 }
 fn expr(e:&mut Expr,declared:&BTreeSet<String>,locals:&BTreeSet<String>,depth:usize)->LangResult<()> {
-        if depth>crate::surface::MAX_ELABORATION_DEPTH{return Err("collection syntax resolution depth".into())}
+        if depth>crate::nesting::limit(crate::surface::MAX_ELABORATION_DEPTH){return Err("collection syntax resolution depth".into())}
         match e {
             Expr::Call(name,args)=>{
                 if ["unique","unique_ids","unique_by","multiset","singleton"].contains(&name.as_str())
@@ -40,7 +40,7 @@ fn expr(e:&mut Expr,declared:&BTreeSet<String>,locals:&BTreeSet<String>,depth:us
     }
 fn resolve_program(p:&mut Program,declarations:&BTreeSet<String>)->LangResult<()> {
     fn block(body:&mut [Statement],declared:&BTreeSet<String>,mut locals:BTreeSet<String>,depth:usize)->LangResult<()> {
-        if depth>128{return Err("collection statement resolution depth".into())}
+        if depth>crate::nesting::limit(128){return Err("collection statement resolution depth".into())}
         for statement in body {match statement {
             Statement::Let(name,_,value)=>{expr(value,declared,&locals,depth+1)?;locals.insert(name.clone());}
             Statement::Return(value)|Statement::Expr(value)|Statement::Emit(_,value)=>expr(value,declared,&locals,depth+1)?,

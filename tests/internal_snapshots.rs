@@ -69,27 +69,27 @@ fn final_snapshots_preserve_exact_values_across_targets() {
             ),
             (
                 "bits",
-                json!([[{"F32Bits":2147483648u32},{"F32Bits":2143289345u32}],[0,{"F32Bits":2143289346u32}]]),
-                json!([0.0,{"F32Bits":2143289346u32}]),
+                json!([[{"F32Bits":2147483648u32},{"F32Bits":2143289344u32}],[0,{"F32Bits":2143289344u32}]]),
+                json!([0.0,{"F32Bits":2143289344u32}]),
             ),
             (
                 "nested",
-                json!([[nested(2143289345)], [nested(2143289346)]]),
-                json!([nested(2143289346)]),
+                json!([[nested(2143289344)], [nested(2143289344)]]),
+                json!([nested(2143289344)]),
             ),
             (
                 "record_equal",
-                json!([nested(2143289345), nested(2143289345)]),
+                json!([nested(2143289344), nested(2143289344)]),
                 json!(true),
             ),
             (
                 "record_equal",
-                json!([nested(2143289345), nested(2143289346)]),
+                json!([nested(2143289344), nested(1)]),
                 json!(false),
             ),
             (
                 "scalar_equal",
-                json!([{"F32Bits":2143289345u32},{"F32Bits":2143289345u32}]),
+                json!([{"F32Bits":2143289344u32},{"F32Bits":2143289344u32}]),
                 json!(false),
             ),
             (
@@ -116,11 +116,11 @@ fn final_snapshots_preserve_exact_values_across_targets() {
             (
                 "shared_ranges",
                 json!([
-                    [nested(2143289345), nested(2143289346)],
+                    [nested(2143289344), nested(2143289344)],
                     1,
-                    nested(2143289347)
+                    nested(2143289344)
                 ]),
-                json!([nested(2143289345), nested(2143289347), nested(2143289346)]),
+                json!([nested(2143289344), nested(2143289344), nested(2143289344)]),
             ),
         ],
     );
@@ -203,8 +203,8 @@ fn private_field_deltas_cover_heterogeneous_fields_and_lengths() {
     }
     let text = fs::read_to_string(&source).unwrap();
     let p = modules::load(&source).unwrap().program;
-    let a = nested(2143289345);
-    let b = json!({"values":[5,6,7],"maybe":{"None":null},"bits":{"F32Bits":2143289346u32}});
+    let a = nested(2143289344);
+    let b = json!({"values":[5,6,7],"maybe":{"None":null},"bits":{"F32Bits":2143289344u32}});
     validate(
         "internal-fields-parity",
         p,
@@ -343,7 +343,9 @@ const fieldResult=fieldNested.reconcile_fields([oldNested],[newNested])[0];
 assert.equal(fieldResult.values,oldNested.values);assert.equal(fieldResult.maybe,oldNested.maybe);assert.equal(fieldResult.bits,2);
 const nan={F32Bits:0x7fc00001};const n=freeze({values:[1],maybe:{Some:[2]},bits:nan});
 assert.equal(f.record_equal(n,n),true);assert.equal(f.scalar_equal(nan,nan),false);
-assert.equal(f.record_equal(n,{...n,bits:{F32Bits:0x7fc00002}}),false);
+// Stored bits are compared, but a NaN keeps no payload in this target.
+assert.equal(f.record_equal(n,{...n,bits:{F32Bits:0x7fc00002}}),true);
+assert.equal(f.record_equal(n,{...n,bits:1}),false);
 assert.equal(f.record_equal({...n,bits:0},{...n,bits:-0}),false);
 assert(Object.is(f.bits([-0],[0])[0],0));assert(Object.is(f.bits([0],[-0])[0],-0));
 const host={values:[1],maybe:{None:null},bits:1};

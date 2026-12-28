@@ -94,6 +94,7 @@ mod structural_descent;
 pub mod column_codec;
 pub mod resources;
 
+pub mod nesting;
 pub mod input_demand;
 
 pub mod record_codec;

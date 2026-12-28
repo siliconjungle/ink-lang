@@ -545,7 +545,7 @@ fn composed_frozen_artifacts_initialize_live_weights_and_recheck_complete_plans(
     let mut runtime = Runtime::restore_portable_checked(&frozen.module, &frozen.snapshot).unwrap();
     let bits = [
         0u32, 0x80000000, 1, 0x80000001, 0x3dcccccd, 0xbf000001, 0x7f7fffff, 0x7f800000,
-        0xff800000, 0x7fa01234, 0xffc05678,
+        0xff800000, 0x7fc00000, 0x7fc00000,
     ];
     let mut cases = vec![];
     for (i, word) in bits.into_iter().enumerate() {

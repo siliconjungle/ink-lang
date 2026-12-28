@@ -50,11 +50,11 @@ The three tests cover a seeded draw, a single positive weight and an empty
 palette. The first call returns `0`. The generated README walks through
 packaging, host review and isolated replay.
 
-For trusted local suites with deeply composed functions, run
-`ink test . --deep-tests`. This uses one native worker with a 32 MiB stack
-and raises the weighted evaluation depth limit from 384 to 1,152 for test
-calls. Fuel, source checks and replay rules stay the same. Repeat the flag
-when replaying a seed that needs the larger stack.
+The `ink` command runs on its own large stack, so tests, checks and builds can
+nest and recurse far deeper than an ordinary thread allows. `--deep-tests` is
+still accepted and changes nothing. A program that embeds the compiler gets the
+smaller bounds that fit an ordinary thread; `ink_core::nesting::with_compiler_stack`
+gives it the large ones.
 
 ## Philosophy
 

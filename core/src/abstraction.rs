@@ -105,7 +105,7 @@ fn map(
     depth: usize,
     visit: &mut impl FnMut(&mut Expr) -> LangResult<()>,
 ) -> LangResult<()> {
-    if depth > 256 {
+    if depth > crate::nesting::limit(256) {
         return Err("source abstraction depth limit".into());
     }
     match e {
@@ -221,7 +221,7 @@ pub(crate) fn mark(
         marker: &str,
         depth: usize,
     ) -> LangResult<()> {
-        if depth > 256 {
+        if depth > crate::nesting::limit(256) {
             return Err("source origin depth limit".into());
         }
         if matches!(e,Expr::Let(name,_,_,_) if origins.contains_key(name)) {

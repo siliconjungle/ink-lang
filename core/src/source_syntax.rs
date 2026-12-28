@@ -237,7 +237,7 @@ pub fn definition(actions: &CheckedActions, r: &Roles) -> LangResult<Declaration
     }
     // The outer image adds one level to the two independently bounded
     // components. Keep the term count and kernel depth checks unchanged.
-    let body = encode_image(&value, r, crate::bounded_json::SOURCE_DEPTH + 1)?;
+    let body = encode_image(&value, r, crate::nesting::limit(crate::bounded_json::SOURCE_DEPTH) + 1)?;
     Ok(Declaration::Function {
         params: vec![],
         result: Sort::Data(r.image.clone()),
