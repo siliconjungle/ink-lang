@@ -5,12 +5,27 @@ use crate::core::{Expr, Function, Program, Type};
 use std::collections::{BTreeMap, BTreeSet};
 mod nested;
 pub use nested::{paths, Demand};
+
+const WALK_LIMIT: usize = 100_000;
+
 #[derive(Clone, Default)]
 struct Origin {
     rows: BTreeSet<usize>,
     lists: BTreeSet<usize>,
 }
 impl Origin {
+    fn is_empty(&self) -> bool {
+        self.rows.is_empty() && self.lists.is_empty()
+    }
+    // Missing bindings carry no input origin. A scalar can still
+    // shadow an outer name that did have one.
+    fn bind(self, env: &mut BTreeMap<String, Self>, name: &str) {
+        if self.is_empty() {
+            env.remove(name);
+        } else {
+            env.insert(name.to_owned(), self);
+        }
+    }
     fn union(&mut self, other: Self) {
         self.rows.extend(other.rows);
         self.lists.extend(other.lists);
@@ -35,18 +50,42 @@ impl Origin {
 /// components `x`, `y`, `z` and `w` as the fields: a set means the body reads
 /// only scalar components and never observes the vector as a whole.
 pub fn fields(function: &Function, program: &Program) -> Vec<Option<BTreeSet<String>>> {
+    struct EmptyCall {
+        depth: usize,
+        start: usize,
+        cutoffs: usize,
+    }
+
     struct Walk<'a> {
         program: &'a Program,
         // A helper body is the same at every call site that reaches it.
         bounded: BTreeMap<&'a str, bool>,
-        active: BTreeSet<String>,
+        active: BTreeSet<&'a str>,
+        // Only complete traversals of helpers with no input origins.
+        // A cache hit counts all visited nodes, including descendants.
+        empty_cost: BTreeMap<&'a str, (usize, usize)>,
+        cutoffs: usize,
         nodes: usize,
+        // Number of parameters still eligible for projection.
+        open: usize,
         demands: Vec<Option<BTreeSet<String>>>,
     }
     impl<'a> Walk<'a> {
+        fn charge(&mut self, nodes: usize) {
+            self.nodes += nodes;
+            if self.nodes > WALK_LIMIT {
+                self.demands.fill(None);
+                self.open = 0;
+            }
+        }
+        fn close(&mut self, i: usize) {
+            if self.demands[i].take().is_some() {
+                self.open -= 1;
+            }
+        }
         fn whole(&mut self, origin: &Origin) {
             for i in origin.rows.iter().chain(&origin.lists) {
-                self.demands[*i] = None;
+                self.close(*i);
             }
         }
         fn callback(
@@ -65,7 +104,7 @@ pub fn fields(function: &Function, program: &Program) -> Vec<Option<BTreeSet<Str
                 return self.visit(e, env);
             };
             let mut local = env.clone();
-            local.insert(name.clone(), args[0].clone());
+            args[0].clone().bind(&mut local, name);
             self.callback(body, &args[1..], &local)
         }
         fn visit<'e>(&mut self, mut e: &'e Expr, env: &BTreeMap<String, Origin>) -> Origin
@@ -79,9 +118,10 @@ pub fn fields(function: &Function, program: &Program) -> Vec<Option<BTreeSet<Str
             let mut entered = Vec::new();
             let program = self.program;
             let result = loop {
-                self.nodes += 1;
-                if self.nodes > 100_000 {
-                    self.demands.fill(None);
+                // Once all parameters require complete conversion, no
+                // later use or budget cutoff can change the result.
+                self.charge(1);
+                if self.open == 0 {
                     break Origin::default();
                 }
                 let callee = match e {
@@ -91,7 +131,9 @@ pub fn fields(function: &Function, program: &Program) -> Vec<Option<BTreeSet<Str
                 match e {
                     Expr::Let(name, _, initial, body) => {
                         let origin = self.visit(initial, scope.as_ref());
-                        scope.to_mut().insert(name.clone(), origin);
+                        if !origin.is_empty() || scope.contains_key(name) {
+                            origin.bind(scope.to_mut(), name);
+                        }
                         e = body;
                     }
                     Expr::Call(name, args) if callee.is_some() => {
@@ -102,34 +144,66 @@ pub fn fields(function: &Function, program: &Program) -> Vec<Option<BTreeSet<Str
                         let function = callee.unwrap();
                         if function.params.len() != inputs.len()
                             || self.active.len() >= 64
-                            || self.active.contains(name)
+                            || self.active.contains(name.as_str())
                             || !*self
                                 .bounded
                                 .entry(function.name.as_str())
                                 .or_insert_with(|| bounded(&function.body))
                             || program.contracts.precondition_checks.contains_key(name)
                         {
+                            // A cutoff can depend on the call stack. Do not
+                            // cache a traversal that encountered one.
+                            self.cutoffs += 1;
                             for input in &inputs {
                                 self.whole(input);
                             }
                             break Origin::default();
                         }
+                        // A named callee has no access to the caller's local
+                        // bindings. With no incoming origins it can neither
+                        // observe a root nor return one. Only reuse at the
+                        // same or a shallower depth, where a previously
+                        // complete walk cannot hit the call-depth cutoff.
+                        let depth = self.active.len();
+                        let empty = inputs.iter().all(Origin::is_empty);
+                        if empty {
+                            if let Some(&(known_depth, charge)) = self.empty_cost.get(name.as_str())
+                            {
+                                if depth <= known_depth {
+                                    self.charge(charge);
+                                    break Origin::default();
+                                }
+                            }
+                        }
                         let local = function
                             .params
                             .iter()
                             .zip(inputs)
+                            .filter(|(_, input)| !input.is_empty())
                             .map(|((param, _), input)| (param.clone(), input))
                             .collect();
-                        self.active.insert(name.clone());
-                        entered.push(name.clone());
+                        let name = function.name.as_str();
+                        self.active.insert(name);
+                        let start = empty.then_some(EmptyCall {
+                            depth,
+                            start: self.nodes,
+                            cutoffs: self.cutoffs,
+                        });
+                        entered.push((name, start));
                         scope = std::borrow::Cow::Owned(local);
                         e = &function.body;
                     }
                     _ => break self.visit_inner(e, scope.as_ref()),
                 }
             };
-            for name in entered {
-                self.active.remove(&name);
+            for (name, start) in entered {
+                self.active.remove(name);
+                if let Some(call) = start {
+                    if self.open > 0 && self.cutoffs == call.cutoffs {
+                        self.empty_cost
+                            .insert(name, (call.depth, self.nodes - call.start));
+                    }
+                }
             }
             result
         }
@@ -146,7 +220,7 @@ pub fn fields(function: &Function, program: &Program) -> Vec<Option<BTreeSet<Str
                     // Reading a nested value converts the complete declared
                     // field, so its subsequent uses need no root provenance.
                     for i in origin.lists {
-                        self.demands[i] = None;
+                        self.close(i);
                     }
                     Origin::default()
                 }
@@ -247,7 +321,7 @@ pub fn fields(function: &Function, program: &Program) -> Vec<Option<BTreeSet<Str
                 }
                 Expr::Lambda(name, body) => {
                     let mut local = env.clone();
-                    local.insert(name.clone(), Origin::default());
+                    local.remove(name);
                     let result = self.visit(body, &local);
                     self.whole(&result);
                     Origin::default()
@@ -268,8 +342,11 @@ pub fn fields(function: &Function, program: &Program) -> Vec<Option<BTreeSet<Str
     let mut w = Walk {
         program,
         bounded: BTreeMap::new(),
-        active: BTreeSet::from([function.name.clone()]),
+        active: BTreeSet::from([function.name.as_str()]),
+        empty_cost: BTreeMap::new(),
+        cutoffs: 0,
         nodes: 0,
+        open: 0,
         demands: vec![None; function.params.len()],
     };
     let mut env = BTreeMap::new();
@@ -285,6 +362,7 @@ pub fn fields(function: &Function, program: &Program) -> Vec<Option<BTreeSet<Str
         let components = matches!(carrier,Type::Vector(element,_)if **element==Type::F32);
         if components || matches!(carrier,Type::Named(n)if program.records.contains_key(n)) {
             w.demands[i] = Some(BTreeSet::new());
+            w.open += 1;
             env.insert(
                 name.clone(),
                 if list {
@@ -322,7 +400,7 @@ fn bounded(body: &Expr) -> bool {
     let mut nodes = 0;
     while let Some((e, depth)) = pending.pop() {
         nodes += 1;
-        if depth > 128 || nodes > 100_000 {
+        if depth > 128 || nodes > WALK_LIMIT {
             return false;
         }
         pending.extend(
