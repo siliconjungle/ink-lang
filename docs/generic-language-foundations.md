@@ -43,6 +43,12 @@ the initializer resolves the outer name. Top-level declarations still cannot
 collide with imports, and state capabilities retain their separate checks.
 Expression bindings inside actions use resolved lexical slots.
 
+An expression block can introduce local values before its final expression.
+`if active { let row = find(id); row.value } else { fallback }` evaluates
+the lookup only in the selected branch. Each initializer sees the previous
+bindings. The block's locals go out of scope at the closing brace. Callbacks
+and match arms can use the same expression block syntax.
+
 ## Word operations
 
 `u32`, `u64` and `i32` support `&`, `|`, `^`, `~`, `wrapping_shl`,
