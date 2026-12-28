@@ -37,8 +37,6 @@ impl Origin {
 pub fn fields(function: &Function, program: &Program) -> Vec<Option<BTreeSet<String>>> {
     struct Walk<'a> {
         program: &'a Program,
-        // First declaration of each name, as a scan of `functions` would find.
-        functions: BTreeMap<&'a str, &'a Function>,
         // A helper body is the same at every call site that reaches it.
         bounded: BTreeMap<&'a str, bool>,
         active: BTreeSet<String>,
@@ -86,18 +84,22 @@ pub fn fields(function: &Function, program: &Program) -> Vec<Option<BTreeSet<Str
                     self.demands.fill(None);
                     break Origin::default();
                 }
+                let callee = match e {
+                    Expr::Call(name, _) => crate::declarations::function(self.program, name),
+                    _ => None,
+                };
                 match e {
                     Expr::Let(name, _, initial, body) => {
                         let origin = self.visit(initial, scope.as_ref());
                         scope.to_mut().insert(name.clone(), origin);
                         e = body;
                     }
-                    Expr::Call(name, args) if self.functions.contains_key(name.as_str()) => {
+                    Expr::Call(name, args) if callee.is_some() => {
                         let inputs: Vec<_> = args
                             .iter()
                             .map(|arg| self.visit(arg, scope.as_ref()))
                             .collect();
-                        let function = self.functions[name.as_str()];
+                        let function = callee.unwrap();
                         if function.params.len() != inputs.len()
                             || self.active.len() >= 64
                             || self.active.contains(name)
@@ -265,7 +267,6 @@ pub fn fields(function: &Function, program: &Program) -> Vec<Option<BTreeSet<Str
     }
     let mut w = Walk {
         program,
-        functions: BTreeMap::new(),
         bounded: BTreeMap::new(),
         active: BTreeSet::from([function.name.clone()]),
         nodes: 0,
@@ -305,12 +306,13 @@ pub fn fields(function: &Function, program: &Program) -> Vec<Option<BTreeSet<Str
     if env.is_empty() {
         return w.demands;
     }
-    for f in &program.functions {
-        w.functions.entry(f.name.as_str()).or_insert(f);
-    }
-    let result = w.visit(&function.body, &env);
-    w.whole(&result);
-    w.demands
+    // The caller may already be checking or lowering the entire module.
+    // Share its declaration index, but keep demands and budgets per walk.
+    crate::declarations::indexed(program, || {
+        let result = w.visit(&function.body, &env);
+        w.whole(&result);
+        w.demands
+    })
 }
 
 // Check each reachable helper before recursion; the shared visit budget also

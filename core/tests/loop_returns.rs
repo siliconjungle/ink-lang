@@ -20,6 +20,35 @@ fn run(body: &str, args: Value) -> Value {
 }
 
 #[test]
+fn mutable_locals_keep_initializer_types_through_loop_and_branch_scopes() {
+    let source = r#"
+        fn run(seats:List<u32>, chosen:u32)->u32 {
+            var last=chosen;
+            for seat in seats {
+                var local=seat==chosen;
+                for neighbour in seats {
+                    if neighbour==seat && neighbour==2 {local=true;}
+                }
+                if local {
+                    var copied=seat;
+                    copied=copied+1;
+                    last=copied;
+                }
+            }
+            return last;
+        }"#;
+    assert_eq!(run(source,json!([[9,2,5],5])),json!(6));
+    assert_eq!(run(source,json!([[9,2,5],4])),json!(3));
+    assert_eq!(run(source,json!([[],7])),json!(7));
+    assert_eq!(run("fn run()->u64{var n=0;while n<5 limit 5{n=n+1;}return n;}",json!([])),json!(5));
+    assert_eq!(run("fn run()->String{var s=\"a\";s=\"b\";return s;}",json!([])),json!("b"));
+    assert!(checked("fn run()->Bool{var flag=true;flag=4;return flag;}").is_err());
+    assert!(checked("fn run()->Bool{var flag=1==false;return flag;}").is_err());
+    assert!(checked("fn run()->u32{var empty=Buffer.empty();return 0;}")
+        .err().unwrap().contains("cannot infer type"));
+}
+
+#[test]
 fn list_returns_first_match_or_resumes_with_updated_locals() {
     let source = r#"
         record Hit { found:Bool, total:u32, }

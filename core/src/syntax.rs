@@ -797,7 +797,10 @@ impl Parser {
                 let name = self.name()?; self.expect("for")?; let specification = self.name()?;
                 self.mutables.clear();
                 self.pure = p.contracts.specifications.iter().find(|s|s.name==specification).is_some_and(|s|s.kind.is_none());
-                let body = self.block()?;
+                let inputs = p.contracts.specifications.iter()
+                    .find(|s| s.name == specification)
+                    .map(|s| s.params.as_slice()).unwrap_or_default();
+                let body = self.function_block(&p, inputs)?;
                 p.contracts.implementations.push(crate::contracts::Implementation { name, specification, body });
             } else if self.eat("invariant") {
                 p.contracts.invariants.push(self.expr(0)?); self.expect(";")?;
@@ -839,7 +842,7 @@ impl Parser {
                     }
                 }
                 self.function_result = Some(result.clone());
-                let statements = self.block()?;
+                let statements = self.function_block(&p, &params)?;
                 self.function_result = None;
                 let body = self.pure_body(&statements, None, None)?;
                 let body = self.contract_expression(body, &result, &requires, &ensures);
@@ -1058,7 +1061,7 @@ impl Parser {
                 // and effects. Keep this recognition local to the action.
                 let outer_state_names = self.state_names.clone();
                 self.state_names.extend(writes.iter().cloned());
-                let statements = self.block();
+                let statements = self.function_block(&p, &params);
                 self.state_names = outer_state_names;
                 let statements = statements?;
                 // Ordinary action blocks already have executable scope/return
@@ -1407,7 +1410,51 @@ impl Parser {
             })
             .collect()
     }
-    fn block(&mut self) -> LangResult<Vec<Statement>> {
+    fn function_block(
+        &mut self,
+        program: &Program,
+        params: &[(String, Type)],
+    ) -> LangResult<Vec<Statement>> {
+        // Do not type ordinary immutable code twice. Only an unannotated
+        // mutable needs its initializer's type before loop construction.
+        let mut level = 0usize;
+        let mut inferred = false;
+        for tokens in self.ts[self.at..].windows(3) {
+            match tokens[0].text.as_str() {
+                "{" => level += 1,
+                "}" if level <= 1 => break,
+                "}" => level -= 1,
+                "var" if level != 0 && tokens[2].text == "=" => {
+                    inferred = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let locals = inferred.then(|| params.iter().cloned().collect());
+        self.block(program, locals)
+    }
+
+    // Resolve only a type, never the value of a call. An imported receiver
+    // may not yet be linked, but a comparison always has Boolean result.
+    // The assembled program still checks both operands, every assignment,
+    // ownership, and effects with the usual checker.
+    fn initializer_type(value: &Expr, env: &crate::check::Env, program: &Program) -> Option<Type> {
+        match value {
+            Expr::Binary(op, ..) if matches!(op.as_str(),
+                "==" | "!=" | "<" | ">" | "<=" | ">=" | "&&" | "||") => Some(Type::Bool),
+            Expr::Record(name, _) => Some(Type::Named(name.clone())),
+            Expr::Var(name) if env.contains_key(name) => env.get(name).cloned(),
+            Expr::Call(name, _) => program.actions.iter()
+                .find(|a| a.name == *name)
+                .map(|a| a.result.clone())
+                .or_else(|| crate::check::infer(value, env, program).ok())
+                .filter(|t| *t != Type::Unknown),
+            _ => crate::check::infer(value, env, program).ok().filter(|t| *t != Type::Unknown),
+        }
+    }
+
+    fn block(&mut self, program: &Program, mut locals: Option<crate::check::Env>) -> LangResult<Vec<Statement>> {
         self.depth += 1;
         if self.depth > 128 {
             return Err(self.err("block nesting limit exceeded"));
@@ -1427,29 +1474,40 @@ impl Parser {
                 self.expect("=")?;
                 let e = self.expr(0)?;
                 self.expect(";")?;
-                if mutable {
-                    self.mutables.insert(
-                        n.clone(),
-                        ty.clone().ok_or("var requires an explicit type")?,
-                    );
+                let known = ty.clone().or_else(|| {
+                    locals.as_ref().and_then(|env| Self::initializer_type(&e, env, program))
+                });
+                if let Some(env) = &mut locals {
+                    env.remove(&n);
+                    if let Some(t) = &known {
+                        env.insert(n.clone(), t.clone());
+                    }
+                }
+                let annotation = if mutable {
+                    let t = known.ok_or_else(|| self.err(
+                        &format!("cannot infer type of mutable local {n}; supply a type annotation")
+                    ))?;
+                    self.mutables.insert(n.clone(), t.clone());
+                    Some(t)
                 } else {
                     self.mutables.remove(&n);
-                }
-                body.push(Statement::Let(n, ty, e));
+                    ty
+                };
+                body.push(Statement::Let(n, annotation, e));
             } else if self.eat("for") {
                 if !self.pure {
                     return Err(
                         self.err("effectful iteration requires an explicit checked action helper")
                     );
                 }
-                body.extend(self.for_loop()?);
+                body.extend(self.for_loop(program, locals.clone())?);
             } else if self.eat("while") {
                 if !self.pure {
                     return Err(
                         self.err("effectful iteration requires an explicit checked action helper")
                     );
                 }
-                body.extend(self.while_loop()?);
+                body.extend(self.while_loop(program, locals.clone())?);
             } else if self.ts.get(self.at + 1).is_some_and(|t| t.text == "=") {
                 let begin = self.at;
                 let n = self.name()?;
@@ -1479,9 +1537,9 @@ impl Parser {
                 body.push(Statement::Return(e));
             } else if self.eat("if") {
                 let e = self.expr(0)?;
-                let yes = self.block()?;
+                let yes = self.block(program, locals.clone())?;
                 let no = if self.eat("else") {
-                    self.block()?
+                    self.block(program, locals.clone())?
                 } else {
                     vec![]
                 };
@@ -1896,7 +1954,7 @@ impl Parser {
         variables.retain(|name, _| used.contains(name));
         variables
     }
-    fn for_loop(&mut self) -> LangResult<Vec<Statement>> {
+    fn for_loop(&mut self, program: &Program, mut locals: Option<crate::check::Env>) -> LangResult<Vec<Statement>> {
         let item = self.name()?;
         self.expect("in")?;
         let input = self.expr(0)?;
@@ -1917,7 +1975,18 @@ impl Parser {
         };
         let all_variables = self.mutables.clone();
         self.mutables.remove(&item);
-        let body = self.block()?;
+        if let Some(env) = &mut locals {
+            let it = if range.is_some() {
+                Some(Type::U32)
+            } else if let Some(Type::List(t)) = Self::initializer_type(&input, env, program) {
+                Some(*t)
+            } else {
+                None
+            };
+            env.remove(&item);
+            if let Some(t) = it { env.insert(item.clone(), t); }
+        }
+        let body = self.block(program, locals)?;
         self.mutables = all_variables.clone();
         let element = self.fresh_name();
         let scoped = self.scoped_branch(&body, &[(item, element.clone())].into_iter().collect());
@@ -1973,7 +2042,7 @@ impl Parser {
         ));
         Ok(self.loop_result(variables, Expr::Call(op.into(), args), record, returning))
     }
-    fn while_loop(&mut self) -> LangResult<Vec<Statement>> {
+    fn while_loop(&mut self, program: &Program, locals: Option<crate::check::Env>) -> LangResult<Vec<Statement>> {
         let condition = self.expr(0)?;
         self.expect("limit")?;
         let Expr::Num(limit) = self.expr(0)? else {
@@ -1983,7 +2052,7 @@ impl Parser {
             return Err(self.err("while exceeds iteration bound"));
         }
         let all_variables = self.mutables.clone();
-        let body = self.block()?;
+        let body = self.block(program, locals)?;
         let scoped = self.scoped_branch(&body, &Default::default());
         let variables = self.loop_variables(all_variables, &scoped, Some(&condition));
         let LoopBody {
