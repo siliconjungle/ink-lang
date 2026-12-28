@@ -1,5 +1,9 @@
 //! General lexical place/alias recognition. Algebraic collection analysis and
 //! source-derived property authoring live in the knowledge database.
+mod reduction;
+pub use reduction::{word_sum, WordSum};
+pub mod tables;
+
 use crate::core::Expr;
 const MAX_DEPTH: usize = 128;
 pub fn lexical_projection(e: &Expr) -> Option<(&str, Vec<&str>)> {
