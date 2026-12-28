@@ -390,7 +390,7 @@ fn local_mutation_and_finite_iteration_preserve_scope_and_order() {
     );
     for source in [
         "module bad;fn f()->u32{let x=0;x=1;return x;}",
-        "module bad;fn f()->u32{var x=0;return x;}",
+        "module bad;fn f()->u32{var x=true;x=1;return x;}",
         "module bad;fn f()->u32{var x:u32=0;for i in 0..65537{x=x+i;}return x;}",
         "module bad;fn f()->u32{var x:u32=0;for i in 0..3{return false;}return x;}",
         "module bad;fn f()->u32{var x:u32=0;for i in 0..3{i=1;}return x;}",

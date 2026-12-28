@@ -171,8 +171,12 @@ fn firstLarge(xs:List<u32>)->Option<u32> {
 }
 ```
 
-`var` requires an explicit type. Assignment elaborates to a new lexical binding;
-only mutable locals can be assigned. Pure list loops preserve input order.
+`var` infers its type from the initializer when the parser can determine it
+before loop construction. Unsuffixed integers default to `u64`. Supply an
+annotation for ambiguous expressions such as `Buffer.empty()` or a call
+whose result is only known after linking. Only mutable locals can be
+assigned, and a new value must match the initial type. Pure list loops
+preserve input order.
 Literal `start..end` ranges are half-open, use `u32`, and allow at most 65,536
 steps; reversed ranges are empty. Bounded `while` tests its condition before each
 step and executes at most its literal limit. Reaching the limit continues with
