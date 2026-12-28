@@ -29,7 +29,6 @@ type Env = BTreeMap<String, Origin>;
 struct Walk<'a> {
     program: &'a Program,
     parameters: &'a [(String, Type)],
-    functions: BTreeMap<&'a str, &'a Function>,
     active: BTreeSet<String>,
     checked: BTreeMap<&'a str, bool>,
     demands: Vec<Demand>,
@@ -213,6 +212,10 @@ impl<'a> Walk<'a> {
                 break Origin::new();
             }
             self.visits -= 1;
+            let callee = match expression {
+                Expr::Call(name, _) => crate::declarations::function(self.program, name),
+                _ => None,
+            };
             match expression {
                 Expr::Let(name, _, initial, body) => {
                     let value = self.visit(initial, local.as_ref());
@@ -222,10 +225,10 @@ impl<'a> Walk<'a> {
                     local.to_mut().insert(name.clone(), value);
                     expression = body;
                 }
-                Expr::Call(name, args) if self.functions.contains_key(name.as_str()) => {
+                Expr::Call(name, args) if callee.is_some() => {
                     let inputs: Vec<_> =
                         args.iter().map(|e| self.visit(e, local.as_ref())).collect();
-                    let function = self.functions[name.as_str()];
+                    let function = callee.unwrap();
                     if function.params.len() != inputs.len()
                         || self.active.len() >= 64
                         || self.active.contains(name)
@@ -408,7 +411,6 @@ pub fn paths(function: &Function, program: &Program) -> Vec<Demand> {
     let mut walk = Walk {
         program,
         parameters: &function.params,
-        functions: BTreeMap::new(),
         active: BTreeSet::from([function.name.clone()]),
         checked: BTreeMap::new(),
         demands,
@@ -416,10 +418,11 @@ pub fn paths(function: &Function, program: &Program) -> Vec<Demand> {
         copies: 200_000,
         exhausted: false,
     };
-    for f in &program.functions {
-        walk.functions.entry(f.name.as_str()).or_insert(f);
-    }
-    let result = walk.visit(&function.body, &env);
-    walk.whole(&result);
-    walk.demands
+    // The caller may already be checking or lowering the entire module.
+    // Share its declaration index, but keep demands and budgets per walk.
+    crate::declarations::indexed(program, || {
+        let result = walk.visit(&function.body, &env);
+        walk.whole(&result);
+        walk.demands
+    })
 }

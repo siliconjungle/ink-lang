@@ -56,11 +56,18 @@ pub fn indexed<T>(p: &Program, run: impl FnOnce() -> T) -> T {
     run()
 }
 
-pub(crate) fn function<'a>(p: &'a Program, name: &str) -> Option<&'a Function> {
+/// Resolve the first declaration in source order. The returned offset is
+/// always into this program, including outside an indexed scope.
+pub fn resolve<'a>(p: &'a Program, name: &str) -> Option<(usize, &'a Function)> {
     match lookup(p, |i| i.functions.get(name).copied()) {
-        Some(slot) => slot.and_then(|i| p.functions.get(i)),
-        None => p.functions.iter().find(|f| f.name == name),
+        Some(slot) => slot.and_then(|i| p.functions.get(i).map(|f| (i, f))),
+        None => p.functions.iter().enumerate().find(|(_, f)| f.name == name),
     }
+}
+
+/// Resolve a function without copying its body or its signature.
+pub fn function<'a>(p: &'a Program, name: &str) -> Option<&'a Function> {
+    resolve(p, name).map(|(_, f)| f)
 }
 
 pub(crate) fn record_owns(p: &Program, name: &str) -> Option<bool> {
@@ -129,7 +136,10 @@ mod tests {
         p.functions.push(duplicate);
         let mut other = source();
         other.functions[0].name = "two".into();
+        assert_eq!(resolve(&p, "one").unwrap().0, 0);
         indexed(&p, || {
+            assert_eq!(resolve(&p, "one").unwrap().0, 0);
+            assert_eq!(resolve(&p, "call31").unwrap().0, 32);
             assert_eq!(function(&p, "one").unwrap().result, Type::U32);
             assert!(function(&other, "one").is_none());
             let nested = std::panic::catch_unwind(|| {
@@ -145,6 +155,7 @@ mod tests {
         assert!(lookup(&p, |_| ()).is_none());
         p.functions[0].name = "edited".into();
         indexed(&p, || {
+            assert_eq!(resolve(&p, "one").unwrap().0, 33);
             assert_eq!(function(&p, "one").unwrap().result, Type::Bool);
             assert!(function(&p, "edited").is_some());
         });
