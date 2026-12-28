@@ -190,10 +190,7 @@ fn retention(e: &Expr, parent: Option<(&Expr, usize)>, f: &mut Facts, p: &Progra
                 Some((Expr::Method(_, m, _), _)) => m == "concat",
                 Some((Expr::Binary(..), _)) | Some((Expr::Field(..), _)) => true,
                 Some((Expr::Call(n, _), 0)) if FOLDS.contains(&n.as_str()) || n == "fold_until" => true,
-                Some((Expr::Call(n, _), _)) => p
-                    .functions
-                    .iter()
-                    .find(|g| &g.name == n)
+                Some((Expr::Call(n, _), _)) => crate::declarations::function(p, n)
                     .is_some_and(|g| !contains_list(&g.result, p, &mut BTreeSet::new())),
                 _ => false,
             };
@@ -400,7 +397,14 @@ pub fn analyse(body: &Expr, params: &[(String, Type)], p: &Program) -> InPlace {
 
 /// As `analyse`, with the body's declared result type as inference context.
 pub fn analyse_with_result(body: &Expr, params: &[(String, Type)], result: Option<&Type>, p: &Program) -> InPlace {
-    if crate::analysis::node_count(body, MAX_NODES).is_none() {
+    // This analysis only records receiver sites for single-argument
+    // concat. Check for one during the existing bounded traversal before
+    // allocating scopes or computing liveness and ownership.
+    let mut candidate = false;
+    let complete = crate::analysis::walk_bounded(body, MAX_NODES, |e| {
+        candidate |= matches!(e, Expr::Method(_, m, args) if m == "concat" && args.len() == 1);
+    });
+    if complete.is_none() || !candidate {
         return InPlace::default();
     }
     let mut f = Facts::default();
@@ -433,6 +437,37 @@ mod tests {
             .map(|f| (f.name.clone(), analyse_with_result(&f.body, &f.params, Some(&f.result), p).len()))
             .collect()
     }
+    #[test]
+    fn bounded_scan_preserves_nested_sites_and_drops_over_budget_bodies() {
+        let p = crate::syntax::parse(
+            "module bounded; fn n(xs:List<u32>)->u32{return sum(xs);}
+             fn run(xs:List<u32>)->u32{let ys=xs.concat(xs);let k=n(ys);return n(ys.concat([k]));}
+             fn scalar_only(xs:List<u32>)->u32{return n(xs);}",
+        ).unwrap();
+        let module = crate::core::CheckedModule::from_source(p).unwrap();
+        let p = module.program();
+        let run = crate::declarations::function(p, "run").unwrap();
+        let count = crate::declarations::function(p, "scalar_only").unwrap();
+        let analyse = |f: &crate::core::Function| {
+            analyse_with_result(&f.body, &f.params, Some(&f.result), p)
+        };
+        let plain = analyse(run);
+        assert_eq!(plain.len(), 1);
+        crate::declarations::indexed(p, || {
+            let indexed = analyse(run);
+            crate::analysis::walk(&run.body, |e| {
+                assert_eq!(plain.contains(e), indexed.contains(e));
+            });
+            assert!(analyse(count).is_empty());
+        });
+        // Even if the first branch contained a suitable append, an
+        // incomplete traversal cannot grant any storage reuse.
+        let mut args = vec![run.body.clone()];
+        args.extend(std::iter::repeat(Expr::Num(0)).take(MAX_NODES));
+        let too_large = Expr::Call("array".into(), args);
+        assert!(super::analyse(&too_large, &run.params, p).is_empty());
+    }
+
     #[test]
     fn accumulating_loops_append_in_place() {
         let found = sites(
