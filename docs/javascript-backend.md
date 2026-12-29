@@ -32,6 +32,16 @@ compiler. GitHub Pages can serve it as a static asset. This is literal JavaScrip
 code generation, not an AST interpreter. Editing source in a live browser still
 requires a browser-facing parser/checker/lowerer wrapper.
 
+A standalone module exports all function signatures and the complete named
+type table. Repeated fields can expand a small set of declarations into a very
+large interface. Before constructing those trees, the emitter checks whether
+even a lower bound on their JSON length exceeds
+[V8's 64-bit string limit](https://chromium.googlesource.com/v8/v8/+/refs/heads/main/include/v8-primitive.h).
+Both encodings use one module. Switching to parsed metadata does not bypass
+this limit. For an application, use [`build-app`](application-targets.md).
+For a library, reduce the exported interface. Passing this check does not
+guarantee that the complete generated program fits a particular engine.
+
 ## JavaScript implements Ink's values
 
 `u32`/`i32` operations explicitly wrap, with `Math.imul` for multiplication.

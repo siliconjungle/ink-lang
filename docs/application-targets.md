@@ -1,5 +1,18 @@
 # Application targets and validation
 
+## Large interfaces
+
+`ink build-app` uses the application entry points. Ordinary `ink build` modules
+also describe the complete dynamic interface, including helper signatures.
+Repeated nesting can make those descriptions grow exponentially. In a Rust
+module the signatures must fit one source file, even when the ABI JSON is
+read through `include_str!`. The Rust emitter reports a size error before
+expanding types whose descriptions alone would exceed
+[rustc's source file limit](https://github.com/rust-lang/rust/blob/1.90.0/compiler/rustc_span/src/lib.rs#L1806).
+The [JavaScript target](javascript-backend.md) performs the corresponding check
+for its module. These checks leave application entry points and existing
+validation rules unchanged.
+
 ## Repeat a run
 
 The following commands use the current distribution and a fresh output tree.

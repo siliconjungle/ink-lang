@@ -16,6 +16,12 @@ including binary64, keep their existing carriers. It constructs fresh private
 float-containing containers; public results remain detached. It never mutates
 or transfers ownership of a caller's or state's container.
 
+The emitter skips private wrappers when neither the arguments nor the
+result contain F32. Within one module it reuses the result of a complete
+search that found no F32 in a named type. Finding an F32 can end a search
+early, so that search never establishes that other records in a cycle
+are free of F32.
+
 Unsupported float-containing owned handles and recursive float shapes keep the
 existing module bit lane. Modules with a refined record that contains F32,
 including through nested containers, use that same exact lane even for pure
@@ -28,6 +34,12 @@ In modules with actions or keeps, helpers that expose an F32 word as an
 integer also keep the bit lane. Otherwise a changed word can become a different state key or
 integer result. A direct `f32_bits(f32_from_f64(x))` can still use a native
 helper because narrowing already canonicalizes NaNs on both lanes.
+
+Checked selections and plans also retain exact F32 words when either the
+source or the replacement exposes a word. A checked equivalence may move
+a sign change across a reinterpretation. Canonicalizing the NaN in the
+middle would then change an observable integer. The same rule applies
+when a replacement removes the original observation entirely.
 
 Bridge generation is bounded by 4,096 schema helpers
 and 262,144 source bytes; exhaustion also retains that lane. No source admission
