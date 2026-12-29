@@ -462,7 +462,7 @@ fn check_program(p: &Program, authoring: bool, prior: Option<Prior<'_>>) -> Lang
         if done.contains(n) {
             return Ok(());
         }
-        if stack.len() >= 128 {
+        if stack.len() >= crate::nesting::limit(128) {
             return Err("function dependency nesting limit exceeded".into());
         }
         if !stack.insert(n.into()) {

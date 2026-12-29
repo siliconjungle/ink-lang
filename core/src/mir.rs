@@ -344,7 +344,7 @@ impl Lower<'_> {
     }
     fn sub<T>(&mut self, scope: &Scope, params: &[(String, Option<Type>)], body: impl FnOnce(&mut Self, &mut Frame, &Scope) -> LangResult<T>) -> LangResult<(Region, T)> {
         self.depth += 1;
-        if self.depth > MAX_DEPTH {
+        if self.depth > crate::nesting::limit(MAX_DEPTH) {
             return Err("mir: nesting limit".into());
         }
         let mut frame = Frame { region: Region::default(), order: Order::default() };

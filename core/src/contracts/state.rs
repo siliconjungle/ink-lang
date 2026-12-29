@@ -148,7 +148,7 @@ fn captures(
     out: &mut Vec<(String, Type, Expr)>,
     depth: usize,
 ) -> LangResult<Expr> {
-    if depth > 128 || out.len() > 128 {
+    if depth > crate::nesting::limit(128) || out.len() > 128 {
         return Err("before expression budget".into());
     }
     if let Expr::Call(n, args) = e {

@@ -67,7 +67,7 @@ pub fn analyse<'a>(body: &'a Expr, parameters: impl IntoIterator<Item = &'a str>
     }
     fn visit<'a>(e: &'a Expr, env: &mut Env<'a>, w: &mut Walk, depth: usize) -> Option<()> {
         w.nodes += 1;
-        if depth > 256 || w.nodes > 1_000_000 {
+        if depth > crate::nesting::limit(256) || w.nodes > 1_000_000 {
             return None;
         }
         match e {
@@ -219,7 +219,7 @@ fn analyse_fields<'a>(body:&'a Expr,parameters:impl IntoIterator<Item=&'a str>)-
         Some(())
     }
     fn visit<'a>(e:&'a Expr,env:&mut Env<'a>,w:&mut Walk,depth:usize)->Option<()>{
-        w.nodes+=1;if depth>256 || w.nodes>1_000_000{return None;}
+        w.nodes+=1;if depth>crate::nesting::limit(256) || w.nodes>1_000_000{return None;}
         if let Some(key)=projection(e,env){
             w.finals.retain(|(id,path),_|*id!=key.0 || !(path.starts_with(&key.1) || key.1.starts_with(path)));
             w.finals.insert(key,[e as *const Expr as usize].into_iter().collect());return Some(());

@@ -447,7 +447,7 @@ fn capture_queries<'a>(
     scope: usize,
     depth: usize,
 ) -> LangResult<Expr> {
-    if depth > 128 || observations.len() > 128 {
+    if depth > crate::nesting::limit(128) || observations.len() > 128 {
         return Err("action observation limit".into());
     }
     if let Expr::Method(receiver, name, args) = e {

@@ -89,7 +89,7 @@ impl Solver {
     }
     pub fn finish(&mut self, t: Ty, depth: usize) -> LangResult<Type> {
         self.tick()?;
-        if depth > 128 {
+        if depth > crate::nesting::limit(128) {
             return Err("action type depth budget".into());
         }
         Ok(match self.head(t)? {

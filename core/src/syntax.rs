@@ -188,7 +188,7 @@ impl Parser {
             if nodes > 100_000 || bytes > 16_000_000 {
                 return Err(self.err("expression elaboration size limit exceeded"));
             }
-            if depth > crate::surface::MAX_ELABORATION_DEPTH {
+            if depth > crate::nesting::limit(crate::surface::MAX_ELABORATION_DEPTH) {
                 return Err(self.err("expression tree nesting limit exceeded"));
             }
             let next = depth + 1;
@@ -262,7 +262,7 @@ impl Parser {
     }
     fn ty(&mut self) -> LangResult<Type> {
         self.depth += 1;
-        if self.depth > 128 {
+        if self.depth > crate::nesting::limit(128) {
             return Err(self.err("type nesting limit exceeded"));
         }
         let result = match self.take().as_str() {
@@ -488,7 +488,7 @@ impl Parser {
         self.depth += 1;
         // The core counts expression edges from zero. Here the function
         // block and the root expression have already taken two frames.
-        if self.depth > crate::core::MAX_EXPRESSION_DEPTH + 2 {
+        if self.depth > crate::nesting::limit(crate::core::MAX_EXPRESSION_DEPTH + 2) {
             return Err(self.err("expression nesting limit exceeded"));
         }
         let mut lhs = if self.ordered_query_start() {
@@ -1458,7 +1458,7 @@ impl Parser {
 
     fn block(&mut self, program: &Program, mut locals: Option<crate::check::Env>) -> LangResult<Vec<Statement>> {
         self.depth += 1;
-        if self.depth > 128 {
+        if self.depth > crate::nesting::limit(128) {
             return Err(self.err("block nesting limit exceeded"));
         }
         self.expect("{")?;
@@ -1569,7 +1569,7 @@ impl Parser {
         continuation: Option<Expr>,
         exit: Option<&LoopExit>,
     ) -> LangResult<Expr> {
-        if statements.len() > crate::surface::MAX_ELABORATION_DEPTH {
+        if statements.len() > crate::nesting::limit(crate::surface::MAX_ELABORATION_DEPTH) {
             return Err(self.err("pure block elaboration limit exceeded"));
         }
         let Some((first, rest)) = statements.split_first() else {
@@ -1689,7 +1689,7 @@ impl Parser {
                 break branch(self)?;
             }
             self.depth += 1;
-            if self.depth > 128 {
+            if self.depth > crate::nesting::limit(128) {
                 return Err(self.err("conditional nesting limit exceeded"));
             }
         };
@@ -2750,7 +2750,7 @@ impl Parser {
     fn tactic(&mut self) -> LangResult<crate::law_syntax::Tactic> {
         use crate::law_syntax::{HypothesisRef, Tactic};
         self.depth += 1;
-        if self.depth > 128 {
+        if self.depth > crate::nesting::limit(128) {
             return Err(self.err("proof nesting limit exceeded"));
         }
         let word = self.name()?;

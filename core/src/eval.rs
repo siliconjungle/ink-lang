@@ -181,6 +181,12 @@ fn rebind<'a>(scope: &mut Env<'a>, name: &'a str, value: Value) {
 // Weighted nesting bounds include variant-specific frames and contextual typing.
 // This budget is checked in both debug and release small-stack regressions.
 const MAX_DEPTH: i32 = 384;
+// The compiler's stack has room for a program's real recursion, beyond the depth
+// of its source: 20 KiB for each unit, against 5 KiB on an ordinary thread.
+const COMPILER_DEPTH: i32 = 128 * MAX_DEPTH;
+fn budget() -> Depth {
+    Depth(if crate::nesting::limit(1) == 1 { MAX_DEPTH } else { COMPILER_DEPTH })
+}
 
 // Remaining weighted depth travels with the invocation, independently of
 // fuel. A child may cross zero, then fails on entry after its fuel charge,
@@ -1580,7 +1586,7 @@ pub(crate) fn closed(e: &Expr, p: &Program, want: &Type, fuel: &mut u64) -> Lang
         p,
         fuel,
         Some(want),
-        Depth(MAX_DEPTH),
+        budget(),
     )
 }
 
@@ -1599,38 +1605,9 @@ pub fn call_checked(
 ) -> LangResult<Value> {
     call_verified::<false>(module.program(), name, args, fuel)
 }
-/// Run trusted local tests on one native worker. Only the borrowed,
-/// non-Sync callback can enter the larger budget. It cannot be sent to a
-/// smaller stack, and nested ordinary calls keep the normal limit.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn with_deep_test_stack<T: Send>(
-    run: impl FnOnce(
-            &dyn Fn(&crate::core::CheckedModule, &str, Vec<Value>, &mut u64) -> LangResult<Value>,
-        ) -> LangResult<T>
-        + Send,
-) -> LangResult<T> {
-    // Allow ample headroom over the default 2 MiB debug stack, including
-    // contextual type inference and argument validation at the deepest call.
-    std::thread::scope(|scope| {
-        let worker = std::thread::Builder::new()
-            .name("ink-deep-tests".into())
-            .stack_size(32 * 1024 * 1024)
-            .spawn_scoped(scope, move || {
-                run(&|module, name, args, fuel| {
-                    if !name.starts_with("test_") {
-                        return Err("expected a test function".into());
-                    }
-                    call_verified_at::<false>(module.program(), name, args, fuel, Depth(3 * MAX_DEPTH))
-                })
-            })
-            .map_err(|e| format!("could not start deep test worker: {e}"))?;
-        worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-    })
-}
-
 #[inline(always)]
 pub(crate) fn call_verified<const RECORD: bool>(p:&Program,name:&str,args:Vec<Value>,fuel:&mut u64)->LangResult<Value>{
-    call_verified_at::<RECORD>(p, name, args, fuel, Depth(MAX_DEPTH))
+    call_verified_at::<RECORD>(p, name, args, fuel, budget())
 }
 
 fn call_verified_at<const RECORD: bool>(

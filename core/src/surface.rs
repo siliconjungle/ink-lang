@@ -73,14 +73,8 @@ impl SurfaceProgram {
         // diagnostic even on a small test or editor worker stack.
         #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
         {
-            std::thread::scope(|scope| {
-                let worker = std::thread::Builder::new()
-                    .name("ink-elaborate".into())
-                    .stack_size(16 * 1024 * 1024)
-                    .spawn_scoped(scope, move || self.elaborate_program(origins, steps, name_visits))
-                    .map_err(|e| format!("cannot start elaboration: {e}"))?;
-                worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-            })
+            crate::nesting::with_headroom(16 << 20, move || self.elaborate_program(origins, steps, name_visits))
+                .map_err(|e| format!("cannot start elaboration: {e}"))?
         }
         #[cfg(any(not(debug_assertions), target_arch = "wasm32"))]
         self.elaborate_program(origins, steps, name_visits)
@@ -494,7 +488,7 @@ impl Elaborator<'_> {
         format!("__ink_surface_{serial}")
     }
     fn step(&mut self, depth: usize) -> LangResult<()> {
-        if depth > MAX_ELABORATION_DEPTH || self.work == 0 {
+        if depth > crate::nesting::limit(MAX_ELABORATION_DEPTH) || self.work == 0 {
             return Err(format!("surface elaboration budget exceeded (depth {depth}, remaining work {}, instances {})", self.work, self.instances.len()));
         }
         self.work -= 1;
@@ -748,7 +742,7 @@ impl Elaborator<'_> {
                     // scope and concrete type before installing this private,
                     // unforgeable continuation under its hygienic lets. Reuse
                     // that result, retaining the old deepest nesting bound.
-                    if depth + prepared.projection_depth > MAX_ELABORATION_DEPTH {
+                    if depth + prepared.projection_depth > crate::nesting::limit(MAX_ELABORATION_DEPTH) {
                         return Err(format!("surface elaboration budget exceeded (depth {}, remaining work {}, instances {})",depth+prepared.projection_depth,self.work,self.instances.len()));
                     }
                     self.skip_fresh_prefixes(prepared.unused_prefixes)?;

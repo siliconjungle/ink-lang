@@ -95,9 +95,9 @@ fn scan(bytes: &[u8], source: bool) -> Result<usize, String> {
                 key = &bytes[..0];
                 let depth = stack.len() + 1;
                 let permitted = match path {
-                    Path::Program(base) => base <= 32 && depth - base <= SOURCE_DEPTH,
+                    Path::Program(base) => base <= 32 && depth - base <= crate::nesting::limit(SOURCE_DEPTH),
                     Path::Frozen(base) => depth - base < FIELD_DEPTH,
-                    _ => depth <= ENVELOPE_DEPTH,
+                    _ => depth <= crate::nesting::limit(ENVELOPE_DEPTH),
                 };
                 if !permitted { return Err("source packet envelope depth limit".into()); }
                 peak = peak.max(depth);
@@ -144,14 +144,7 @@ fn parse<T: DeserializeOwned + Send>(bytes: &[u8], peak: usize) -> Result<T, Str
     // debug builds. Avoid spawning anything for ordinary shallow packets.
     #[cfg(not(target_arch = "wasm32"))]
     if peak >= FIELD_DEPTH {
-        return std::thread::scope(|scope| {
-            std::thread::Builder::new()
-                .stack_size(16 * 1024 * 1024)
-                .spawn_scoped(scope, read)
-                .map_err(|e| e.to_string())?
-                .join()
-                .map_err(|_| "source packet decoder panicked".to_string())?
-        });
+        return crate::nesting::with_headroom(16 << 20, read).map_err(|e| e.to_string())?;
     }
     #[cfg(target_arch = "wasm32")]
     let _ = peak;
@@ -224,7 +217,7 @@ impl<'de> Visitor<'de> for Seed {
             // Only the program of a selected module gets the executable
             // allowance. The module object itself consumed one container.
             let remaining = if self.selected && name == "program" {
-                SOURCE_DEPTH
+                crate::nesting::limit(SOURCE_DEPTH)
             } else {
                 self.remaining - 1
             };

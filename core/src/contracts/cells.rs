@@ -108,7 +108,7 @@ pub(crate) fn lower(p: &mut Program) -> LangResult<()> {
         reads: &mut BTreeSet<String>,
         depth: usize,
     ) -> LangResult<()> {
-        if depth > 128 {
+        if depth > crate::nesting::limit(128) {
             return Err("state value elaboration depth".into());
         }
         if let Expr::Call(n, args) = e {
@@ -183,7 +183,7 @@ pub(crate) fn lower(p: &mut Program) -> LangResult<()> {
         reads: &mut BTreeSet<String>,
         depth: usize,
     ) -> LangResult<()> {
-        if depth > 128 {
+        if depth > crate::nesting::limit(128) {
             return Err("state block elaboration depth".into());
         }
         for s in body {

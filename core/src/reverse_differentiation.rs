@@ -208,7 +208,7 @@ impl Builder {
         }
     }
     fn step(&mut self, depth: usize) -> LangResult<()> {
-        if self.work == 0 || depth > 64 {
+        if self.work == 0 || depth > crate::nesting::limit(64) {
             return Err("reverse differentiation expansion budget exceeded".into());
         }
         self.work -= 1;

@@ -295,7 +295,7 @@ impl Checker<'_> {
             self.tick(1)?;
             return Ok(done);
         }
-        if self.active.len() >= 128 || !self.active.insert(key) {
+        if self.active.len() >= crate::nesting::limit(128) || !self.active.insert(key) {
             return Err("effect dependency cycle/depth limit".into());
         }
         // The checked IR is immutable for this derivation. Copy its shared
@@ -459,7 +459,7 @@ impl Checker<'_> {
     }
     fn expr(&mut self, body: &Body, id: NodeId, depth: usize) -> LangResult<Summary> {
         self.tick(1)?;
-        if depth > 128 {
+        if depth > crate::nesting::limit(128) {
             return Err("effect expression depth limit".into());
         }
         let node = body.nodes.get(id).ok_or("effect node reference")?;

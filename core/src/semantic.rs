@@ -1312,7 +1312,7 @@ pub fn reify(t: &Term, p: &Program) -> LangResult<Expr> {
         parameter: &Type,
         depth: usize,
     ) -> LangResult<Expr> {
-        if depth > 256 {
+        if depth > crate::nesting::limit(256) {
             return Err("callback application reification depth limit".into());
         }
         match function {

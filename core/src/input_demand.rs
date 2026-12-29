@@ -400,7 +400,7 @@ fn bounded(body: &Expr) -> bool {
     let mut nodes = 0;
     while let Some((e, depth)) = pending.pop() {
         nodes += 1;
-        if depth > 128 || nodes > WALK_LIMIT {
+        if depth > crate::nesting::limit(128) || nodes > WALK_LIMIT {
             return false;
         }
         pending.extend(

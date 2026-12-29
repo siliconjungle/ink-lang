@@ -440,7 +440,7 @@ pub(crate) fn install(p: &mut Program) -> LangResult<()> {
         serial: &mut usize,
         depth: usize,
     ) -> LangResult<()> {
-        if depth > 128 {
+        if depth > crate::nesting::limit(128) {
             return Err("value constructor expression depth limit".into());
         }
         match e {
@@ -521,7 +521,7 @@ pub(crate) fn install(p: &mut Program) -> LangResult<()> {
         serial: &mut usize,
         depth: usize,
     ) -> LangResult<()> {
-        if depth > 128 {
+        if depth > crate::nesting::limit(128) {
             return Err("value constructor statement depth limit".into());
         }
         for s in body {
