@@ -636,7 +636,8 @@ pub fn command(args: &[String]) -> LangResult<()> {
         .map(|debug| Maps::new(&debug.files, &debug.module))
         .transpose()?;
     let (wgsl, origins) = if let Some(path) = req.shader {
-        (String::from_utf8(read_asset(path, 16_000_000)?).map_err(|e| e.to_string())?, vec![])
+        (String::from_utf8(read_asset(path, graphics::MAX_EXTERNAL_WGSL_BYTES)?)
+            .map_err(|e| e.to_string())?, vec![])
     } else {
         match &mut external {
             Some(ext) => ext.graphics.take(),

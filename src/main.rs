@@ -1694,8 +1694,9 @@ ink train SOURCE --objective NAME --data DATA.json [--method coordinate|relaxed]
             let shader = match (arg_value(&args, "--shader")?, arg_value(&args, "--graphics")?) {
                 (Some(_), Some(_)) => return Err("select either --graphics or --shader".into()),
                 (Some(_), None) if source_map => return Err("--source-map requires Ink graphics source".into()),
-                (Some(file), None) => String::from_utf8(read_bounded(&file, 1_048_576)?)
-                    .map_err(|error| error.to_string())?,
+                (Some(file), None) => String::from_utf8(read_bounded(
+                    &file, verified_language::graphics::MAX_EXTERNAL_WGSL_BYTES,
+                )?).map_err(|error| error.to_string())?,
                 (None, Some(file)) => {
                     let imported = verified_language::modules::load(&file)?;
                     let checks = core::CheckedModule::from_source(imported.program)?;

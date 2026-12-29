@@ -418,6 +418,27 @@ fn commands_events_and_replay_match_the_independent_model() {
     }
 }
 #[test]
+fn render_reads_large_emitted_shaders_under_the_application_limit() {
+    let tmp = Temp::new("shader-input");
+    let inline = tmp.0.join("inline");
+    success(&["build-render", SOURCE, "frame"], &inline);
+    let file = tmp.0.join("large.wgsl");
+    let mut shader = fs::read(inline.join("shader.wgsl")).unwrap();
+    shader.extend_from_slice(b"\n// ");
+    shader.resize(2 * 1024 * 1024, b' ');
+    fs::write(&file, &shader).unwrap();
+    let args = ["build-render", SOURCE, "frame", "--shader", file.to_str().unwrap()];
+    let external = tmp.0.join("external");
+    success(&args, &external);
+    assert_eq!(json(inline.join("frame.json")), json(external.join("frame.json")));
+    assert!(fs::read(external.join("shader.wgsl")).unwrap() == shader);
+
+    fs::OpenOptions::new().write(true).open(&file).unwrap()
+        .set_len(verified_language::graphics::MAX_EXTERNAL_WGSL_BYTES as u64 + 1)
+        .unwrap();
+    reject(&args, &tmp.0.join("too-large"), "input exceeds size limit");
+}
+#[test]
 fn shader_graph_lowerings_and_separate_render_entries() {
     let tmp = Temp::new("shader");
     let mut identity = None;
