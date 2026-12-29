@@ -17,7 +17,19 @@ float-containing containers; public results remain detached. It never mutates
 or transfers ownership of a caller's or state's container.
 
 Unsupported float-containing owned handles and recursive float shapes keep the
-existing module bit lane. Bridge generation is bounded by 4,096 schema helpers
+existing module bit lane. Modules with a refined record that contains F32,
+including through nested containers, use that same exact lane even for pure
+functions. Distinct stored NaNs can be keys under a checked uniqueness
+invariant. Converting them to Numbers after validation could merge those keys.
+Compiled value materialization, wire encoding and reduction preserve those
+words. Ordinary JavaScript Number results retain their canonical NaN behavior.
+
+In modules with actions or keeps, helpers that expose an F32 word as an
+integer also keep the bit lane. Otherwise a changed word can become a different state key or
+integer result. A direct `f32_bits(f32_from_f64(x))` can still use a native
+helper because narrowing already canonicalizes NaNs on both lanes.
+
+Bridge generation is bounded by 4,096 schema helpers
 and 262,144 source bytes; exhaustion also retains that lane. No source admission
 or semantic limit is increased. These capability checks do not select an
 algorithm or certify a speedup.

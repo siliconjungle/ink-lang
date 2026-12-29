@@ -435,6 +435,11 @@ fn conformance_inner(
     )
     .unwrap();
     fs::write(
+        root.join("number-results.mjs"),
+        include_str!("../fixtures/number-results.mjs"),
+    )
+    .unwrap();
+    fs::write(
         root.join("check.mjs"),
         include_str!("../lowering-parity.mjs"),
     )

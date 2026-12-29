@@ -1,3 +1,4 @@
+import {canonical} from './number-results.mjs';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {join,resolve} from 'node:path';
@@ -13,7 +14,9 @@ for(const step of steps){
  if(step.restore){await state.restore(Uint8Array.from(step.restore));continue;}
  if(step.reject_restore){const before=await state.checkpoint();await assert.rejects(async()=>state.restore(Uint8Array.from(step.reject_restore)),new RegExp(step.restore_error??'frozen'));assert.deepEqual(await state.checkpoint(),before);continue;}
  const reply=step.pure?{value:program.call(step.pure,step.args)}:{outcome:await state.invoke(step.call,step.args)};
- assert.deepEqual(normalize(reply),normalize(expected[index].reply));
+ // Public Number results follow the JavaScript ABI. Check every private
+ // checkpoint byte against the independent, unmodified reference below.
+ assert.deepEqual(normalize(reply),normalize(canonical(expected[index].reply)));
  assert.deepEqual([...await state.checkpoint()],expected[index].snapshot);index++;
 }
 const snapshot=await state.checkpoint();
