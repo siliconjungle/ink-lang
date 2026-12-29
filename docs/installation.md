@@ -64,6 +64,43 @@ For broad searches, `python3 -m ink_knowledge` also accepts `--index-dir PATH`
 to keep the disposable index outside the canonical store. See the
 [knowledge export guide](../knowledge/docs/subset-exports.md).
 
+## Optional profile-guided compiler
+
+Use this source build on a machine that compiles many Ink programs. It
+builds the compiler twice, so a single project build may take longer overall.
+The normal release command and the default installer stay unchanged.
+
+~~~sh
+rustup component add llvm-tools-preview
+python3 tools/build_profiled_compiler.py --output build/profiled
+build/profiled/ink check examples/hello.ink
+~~~
+
+Run these commands in a checkout with the pinned submodules. The script uses
+the host target of the active Rust toolchain. If the toolchain is managed
+outside rustup, pass `--llvm-profdata PATH` for the matching LLVM version.
+Use `--offline` after fetching all locked dependencies. Choose an unused
+output directory for each build.
+
+The script follows [rustc's profile-guided optimization procedure](https://doc.rust-lang.org/rustc/profile-guided-optimization.html).
+It builds an instrumented release, runs the bundled examples through the
+JavaScript and Rust emitters with caching disabled, and merges the counters
+using [llvm-profdata](https://llvm.org/docs/CommandGuide/llvm-profdata.html).
+The examples exercise numeric operations, collections, graphics, state and
+learning. The profile describes the compiler's execution. It contains no
+gameplay measurements and grants no source optimization decision.
+
+The second build uses the merged profile. Before publishing, the script
+repeats every example and compares hashes of every generated file, including
+sidecars. The directory contains the executable and a JSON receipt with
+tool versions and hashes. The private scratch directory, instrumented
+binary and counters are removed on success or error. The executable can
+also be supplied to `tools/install.py --binary`.
+
+Benchmark against an ordinary release on your own sources before choosing a
+default. Compare uncached builds and inspect the generated files separately
+from the speed of the programs they implement.
+
 ## Build paths in packaged artifacts
 
 When building from source, `tools/install.py` uses a portable compiler profile.
