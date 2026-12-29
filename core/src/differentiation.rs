@@ -33,13 +33,13 @@ pub(crate) fn hint(e: &Expr, p: &Program) -> Option<Type> {
     let Expr::Call(n, args) = e else {
         return None;
     };
-    if p.functions.iter().any(|f| f.name == *n) || !INTRINSICS.contains(&n.as_str()) {
+    if !INTRINSICS.contains(&n.as_str()) || crate::declarations::function(p, n).is_some() {
         return None;
     }
     let Expr::Var(target) = args.first()? else {
         return None;
     };
-    let f = p.functions.iter().find(|f| f.name == *target)?;
+    let f = crate::declarations::function(p, target)?;
     if n.starts_with("gradient") {
         f.params.first().map(|(_, t)| t.clone())
     } else if n.starts_with("jvp") {
