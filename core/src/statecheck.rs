@@ -420,18 +420,15 @@ impl Context<'_> {
                     .records
                     .get(n)
                     .ok_or_else(|| format!("unknown record {n}"))?;
-                let mut seen = BTreeSet::new();
+                let mut slots = crate::record_fields::RecordFields::new(decl);
                 for (f, v) in fields {
-                    if !seen.insert(f) {
+                    let field = slots.visit(f).ok_or_else(|| format!("unknown field {f}"))?;
+                    if field.repeated {
                         return Err(format!("duplicate field {f}"));
                     }
-                    let ty = decl
-                        .iter()
-                        .find(|(k, _)| k == f)
-                        .ok_or_else(|| format!("unknown field {f}"))?;
-                    self.expected(v, &ty.1, env, facts)?;
+                    self.expected(v, field.ty, env, facts)?;
                 }
-                if seen.len() != decl.len() {
+                if fields.len() != decl.len() {
                     return Err(format!("missing fields for {n}"));
                 }
                 Ok(T::Named(n.clone()))

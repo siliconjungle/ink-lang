@@ -98,6 +98,7 @@ pub mod nesting;
 pub mod input_demand;
 
 pub mod record_codec;
+mod record_fields;
 pub mod sum_codec;
 
 pub mod protocol;
