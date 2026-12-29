@@ -42,135 +42,223 @@ impl LastUses {
     }
 }
 
-/// Captured bindings remain shared inside callbacks, which may run repeatedly.
-/// Direct callbacks of fixed synchronous loops/methods end their loans on return.
-/// Shadowing uses fresh binding identities.
-/// Excessive depth/node count fails closed to ordinary copying.
-pub fn analyse<'a>(body: &'a Expr, parameters: impl IntoIterator<Item = &'a str>) -> LastUses {
-    struct Walk {
-        next: usize,
-        nodes: usize,
-        finals: BTreeMap<usize, BTreeSet<usize>>,
-        finished: Vec<(usize, BTreeSet<usize>)>,
-        captured: BTreeSet<usize>,
+// One map per lexical owner. Each read is identified by its address in this
+// immutable tree. An empty path represents the final root variable use.
+// A field read can be final for its path independently of that root use.
+type Reads<'a> = BTreeMap<usize, Vec<&'a str>>;
+type Live<'a> = BTreeMap<usize, Reads<'a>>;
+
+#[derive(Default)]
+struct Walk<'a> {
+    next: usize,
+    nodes: usize,
+    finals: Live<'a>,
+    finished: Vec<(usize, Reads<'a>)>,
+    captured: BTreeSet<usize>,
+}
+
+// A read preceding the split must survive both paths. A read introduced
+// in one arm executes only on that path. This applies equally to the root
+// variable and every one of its projected fields.
+fn merge<'a>(mut left: Live<'a>, right: Live<'a>, before: Live<'a>) -> Live<'a> {
+    left.retain(|owner, reads| {
+        if let Some(prior) = before.get(owner) {
+            let other = right.get(owner);
+            reads.retain(|site, _| {
+                !prior.contains_key(site) || other.is_some_and(|sites| sites.contains_key(site))
+            });
+        }
+        !reads.is_empty()
+    });
+    for (owner, mut reads) in right {
+        if let Some(prior) = before.get(&owner) {
+            reads.retain(|site, _| !prior.contains_key(site));
+        }
+        if !reads.is_empty() {
+            left.entry(owner).or_default().extend(reads);
+        }
     }
-    fn synchronous<'a>(receiver:Option<&'a Expr>,args:&'a [Expr],env:&mut Env<'a>,w:&mut Walk,depth:usize)->Option<()>{
-        let before=w.captured.clone();
-        if let Some(receiver)=receiver{visit(receiver,env,w,depth+1)?;}
-        for arg in args{visit(arg,env,w,depth+1)?;}
-        // Keep every receiver/argument/callback observation shared until the
-        // synchronous operation ends. Earlier unknown loans remain active.
-        let captures=&w.captured;
-        w.finals.retain(|id,_|before.contains(id)||!captures.contains(id));
-        w.captured=before;
+    left
+}
+
+impl<'a> Walk<'a> {
+    fn binding(
+        &mut self,
+        name: &'a str,
+        body: &'a Expr,
+        env: &mut Env<'a>,
+        depth: usize,
+    ) -> Option<()> {
+        let id = self.next;
+        self.next += 1;
+        with_binding(env, name, id, |env| self.visit(body, env, depth + 1))?;
+        if let Some(reads) = self.finals.remove(&id) {
+            self.finished.push((id, reads));
+        }
         Some(())
     }
-    fn visit<'a>(e: &'a Expr, env: &mut Env<'a>, w: &mut Walk, depth: usize) -> Option<()> {
-        w.nodes += 1;
-        if depth > crate::nesting::limit(256) || w.nodes > 1_000_000 {
+    fn synchronous(
+        &mut self,
+        receiver: Option<&'a Expr>,
+        args: &'a [Expr],
+        env: &mut Env<'a>,
+        depth: usize,
+    ) -> Option<()> {
+        let before = self.captured.clone();
+        if let Some(receiver) = receiver {
+            self.visit(receiver, env, depth + 1)?;
+        }
+        for arg in args {
+            self.visit(arg, env, depth + 1)?;
+        }
+        // Direct callbacks release their loans on return. Earlier unknown
+        // captures remain shared throughout the containing scope.
+        let captures = &self.captured;
+        self.finals
+            .retain(|id, _| before.contains(id) || !captures.contains(id));
+        self.captured = before;
+        Some(())
+    }
+    fn branches(
+        &mut self,
+        branches: &'a [Expr],
+        bind: bool,
+        env: &mut Env<'a>,
+        depth: usize,
+    ) -> Option<()> {
+        let before = self.finals.clone();
+        let mut arm = |w: &mut Self, e: &'a Expr| {
+            if bind {
+                let Expr::Lambda(name, body) = e else {
+                    return None;
+                };
+                w.binding(name, body, env, depth)
+            } else {
+                w.visit(e, env, depth + 1)
+            }
+        };
+        arm(self, &branches[0])?;
+        let left = std::mem::replace(&mut self.finals, before.clone());
+        arm(self, &branches[1])?;
+        let right = std::mem::take(&mut self.finals);
+        self.finals = merge(left, right, before);
+        Some(())
+    }
+    fn visit(&mut self, e: &'a Expr, env: &mut Env<'a>, depth: usize) -> Option<()> {
+        self.nodes += 1;
+        let limit = crate::nesting::limit(256);
+        if depth > limit || self.nodes > 1_000_000 {
             return None;
         }
-        match e {
-            Expr::Var(n) => {
-                if let Some(id) = env.get(n.as_str()) {
-                    w.finals.insert(*id, [e as *const Expr as usize].into_iter().collect());
+        if matches!(e, Expr::Field(..) | Expr::Var(..)) {
+            let mut base = e;
+            let mut path = Vec::new();
+            while let Expr::Field(parent, field) = base {
+                path.push(field.as_str());
+                if depth + path.len() > limit {
+                    return None;
                 }
+                base = parent.as_ref();
             }
-            Expr::Let(n, _, a, b) => {
-                visit(a, env, w, depth + 1)?;
-                let id=w.next;
-                w.next += 1;
-                with_binding(env, n, id, |env| visit(b, env, w, depth + 1))?;
-                if let Some(sites)=w.finals.remove(&id){w.finished.push((id,sites));}
+            if let Expr::Var(name) = base {
+                // Count every node in a chain even though both kinds of
+                // final use can be computed in a single visit.
+                self.nodes += path.len();
+                if self.nodes > 1_000_000 {
+                    return None;
+                }
+                if let Some(id) = env.get(name.as_str()) {
+                    let reads = self.finals.entry(*id).or_default();
+                    if path.is_empty() {
+                        reads.clear();
+                    } else {
+                        path.reverse();
+                        reads.retain(|_, old| !(old.starts_with(&path) || path.starts_with(old)));
+                        reads.insert(e as *const Expr as usize, path);
+                    }
+                    reads.insert(base as *const Expr as usize, Vec::new());
+                }
+                return Some(());
             }
-            Expr::Lambda(n, b) => {
-                for name in crate::analysis::free_variables(e) {
-                    if let Some(id) = env.get(name.as_str()) {
-                        w.captured.insert(*id);
+            // A projection of a computed value has no lexical owner. Visit
+            // the computation once without rescanning every shorter prefix.
+            let fields = path.len();
+            self.nodes += fields - 1; // visit counts the base itself
+            return self.visit(base, env, depth + fields);
+        }
+        match e {
+            Expr::Let(name, _, value, body) => {
+                self.visit(value, env, depth + 1)?;
+                self.binding(name, body, env, depth)?;
+            }
+            Expr::Lambda(name, body) => {
+                for free in crate::analysis::free_variables(e) {
+                    if let Some(id) = env.get(free.as_str()) {
+                        self.captured.insert(*id);
                     }
                 }
-                let id=w.next;
-                w.next += 1;
-                with_binding(env, n, id, |env| visit(b, env, w, depth + 1))?;
-                if let Some(sites)=w.finals.remove(&id){w.finished.push((id,sites));}
+                self.binding(name, body, env, depth)?;
             }
-            Expr::Call(name,args) if finite_callbacks(name,args).is_some()=>{
-                synchronous(None,args,env,w,depth)?;
+            Expr::Call(name, args) if finite_callbacks(name, args).is_some() => {
+                self.synchronous(None, args, env, depth)?;
             }
-            Expr::Call(name,args) if name=="choose" && args.len()==3 => {
-                visit(&args[0],env,w,depth+1)?;
-                let before=w.finals.clone();
-                visit(&args[1],env,w,depth+1)?;
-                let yes=std::mem::replace(&mut w.finals,before.clone());
-                visit(&args[2],env,w,depth+1)?;
-                let no=std::mem::take(&mut w.finals);
-                for id in yes.keys().chain(no.keys()).copied().collect::<BTreeSet<_>>() {
-                    let prior=before.get(&id).cloned().unwrap_or_default();
-                    let left=yes.get(&id).cloned().unwrap_or_default();
-                    let right=no.get(&id).cloned().unwrap_or_default();
-                    // A site before the branch executes on both paths. It is
-                    // final only if neither path subsequently uses its binding.
-                    // Sites inside an arm execute only on that arm's path.
-                    let mut sites:BTreeSet<_>=left.union(&right).filter(|s|!prior.contains(s)).copied().collect();
-                    sites.extend(prior.into_iter().filter(|s|left.contains(s)&&right.contains(s)));
-                    if !sites.is_empty(){w.finals.insert(id,sites);}
-                }
+            Expr::Call(name, args) if name == "choose" && args.len() == 3 => {
+                self.visit(&args[0], env, depth + 1)?;
+                self.branches(&args[1..], false, env, depth)?;
             }
-            Expr::Method(receiver,name,args) if name=="fold" && args.len()==2
-                && args.iter().all(|arg|matches!(arg,Expr::Lambda(..))) => {
-                // Checked variant folds select exactly one direct branch.
-                // Unlike an ordinary closure, its captures cannot escape or
-                // be invoked repeatedly. Analyse each arm as a lexical branch.
-                visit(receiver,env,w,depth+1)?;
-                let before=w.finals.clone();
-                let mut arms=Vec::new();
-                for arg in args {
-                    let Expr::Lambda(name,body)=arg else{unreachable!()};
-                    let id=w.next;w.next+=1;
-                    with_binding(env,name,id,|env|visit(body,env,w,depth+1))?;
-                    if let Some(sites)=w.finals.remove(&id){w.finished.push((id,sites));}
-                    arms.push(std::mem::replace(&mut w.finals,before.clone()));
-                }
-                w.finals.clear();let yes=&arms[0];let no=&arms[1];
-                for id in yes.keys().chain(no.keys()).copied().collect::<BTreeSet<_>>() {
-                    let prior=before.get(&id).cloned().unwrap_or_default();
-                    let left=yes.get(&id).cloned().unwrap_or_default();let right=no.get(&id).cloned().unwrap_or_default();
-                    let mut sites:BTreeSet<_>=left.union(&right).filter(|s|!prior.contains(s)).copied().collect();
-                    sites.extend(prior.into_iter().filter(|s|left.contains(s)&&right.contains(s)));
-                    if !sites.is_empty(){w.finals.insert(id,sites);}
-                }
+            Expr::Method(receiver, name, args)
+                if name == "fold"
+                    && args.len() == 2
+                    && args.iter().all(|arg| matches!(arg, Expr::Lambda(..))) =>
+            {
+                // A variant fold runs exactly one of its direct callbacks.
+                self.visit(receiver, env, depth + 1)?;
+                self.branches(args, true, env, depth)?;
             }
-            Expr::Method(receiver,name,args) if finite_method_callbacks(name,args).is_some()=>{
-                synchronous(Some(receiver),args,env,w,depth)?;
+            Expr::Method(receiver, name, args) if finite_method_callbacks(name, args).is_some() => {
+                self.synchronous(Some(receiver), args, env, depth)?;
             }
+            // Preserve eager liveness for short-circuit operands.
             _ => {
                 for child in crate::analysis::children(e) {
-                    visit(child, env, w, depth + 1)?;
+                    self.visit(child, env, depth + 1)?;
                 }
             }
         }
         Some(())
     }
-    let parameters:Vec<_>=parameters.into_iter().collect();
-    let fields=analyse_fields(body,parameters.iter().copied());
+}
+
+/// Captured bindings remain shared inside callbacks, which may run repeatedly.
+/// Direct callbacks of fixed synchronous loops/methods end their loans on return.
+/// Shadowing uses fresh binding identities. Exhausted budgets retain copying.
+pub fn analyse<'a>(body: &'a Expr, parameters: impl IntoIterator<Item = &'a str>) -> LastUses {
     let mut env: Env<'_> = parameters
         .into_iter()
         .enumerate()
-        .map(|(i, n)| (n, i))
+        .map(|(id, name)| (name, id))
         .collect();
-    let mut w = Walk {
+    let mut walk = Walk {
         next: env.len(),
-        nodes: 0,
-        finals: BTreeMap::new(),
-        finished: vec![],
-        captured: BTreeSet::new(),
+        ..Default::default()
     };
-    if visit(body, &mut env, &mut w, 0).is_none() {
-        return LastUses::default();
+    let mut result = LastUses::default();
+    if walk.visit(body, &mut env, 0).is_none() {
+        return result;
     }
-    let sites=w.finished.into_iter().chain(w.finals)
-        .filter(|(id,_)|!w.captured.contains(id)).flat_map(|(_,sites)|sites).collect();
-    LastUses { sites, fields }
+    for (id, reads) in walk.finished.into_iter().chain(walk.finals) {
+        if walk.captured.contains(&id) {
+            continue;
+        }
+        for (site, path) in reads {
+            if path.is_empty() {
+                result.sites.insert(site);
+            } else {
+                result.fields.insert(site);
+            }
+        }
+    }
+    result
 }
 
 // These fixed primitives execute their direct callbacks synchronously and do
@@ -193,101 +281,6 @@ fn finite_method_callbacks(name:&str,args:&[Expr])->Option<&'static [usize]>{
         _=>return None,
     };
     slots.iter().all(|index|matches!(args[*index],Expr::Lambda(..))).then_some(slots)
-}
-
-// This analysis is type independent. Emission separately excludes borrowed
-// roots and active loans. Overlapping whole-record/ancestor reads kill earlier
-// field candidates; disjoint reads can leave independent final fields.
-fn analyse_fields<'a>(body:&'a Expr,parameters:impl IntoIterator<Item=&'a str>)->BTreeSet<usize>{
-    type Key=(usize,Vec<String>);
-    struct Walk{next:usize,nodes:usize,finals:BTreeMap<Key,BTreeSet<usize>>,
-        finished:Vec<(Key,BTreeSet<usize>)>,captured:BTreeSet<usize>}
-    fn projection(e:&Expr,env:&Env<'_>)->Option<Key>{
-        match e{
-            Expr::Var(name)=>env.get(name.as_str()).map(|id|(*id,vec![])),
-            Expr::Field(parent,field)=>projection(parent,env).map(|(id,mut path)|{path.push(field.clone());(id,path)}),
-            _=>None,
-        }
-    }
-    fn synchronous<'a>(receiver:Option<&'a Expr>,args:&'a [Expr],env:&mut Env<'a>,w:&mut Walk,depth:usize)->Option<()>{
-        let before=w.captured.clone();
-        if let Some(receiver)=receiver{visit(receiver,env,w,depth+1)?;}
-        for arg in args{visit(arg,env,w,depth+1)?;}
-        let captures=&w.captured;
-        w.finals.retain(|(id,_),_|before.contains(id)||!captures.contains(id));
-        w.captured=before;
-        Some(())
-    }
-    fn visit<'a>(e:&'a Expr,env:&mut Env<'a>,w:&mut Walk,depth:usize)->Option<()>{
-        w.nodes+=1;if depth>crate::nesting::limit(256) || w.nodes>1_000_000{return None;}
-        if let Some(key)=projection(e,env){
-            w.finals.retain(|(id,path),_|*id!=key.0 || !(path.starts_with(&key.1) || key.1.starts_with(path)));
-            w.finals.insert(key,[e as *const Expr as usize].into_iter().collect());return Some(());
-        }
-        match e{
-            Expr::Let(name,_,value,body)=>{
-                visit(value,env,w,depth+1)?;
-                let id=w.next;w.next+=1;
-                with_binding(env,name,id,|env|visit(body,env,w,depth+1))?;
-                let keys=w.finals.keys().filter(|(owner,_)|*owner==id).cloned().collect::<Vec<_>>();
-                for key in keys{let sites=w.finals.remove(&key)?;w.finished.push((key,sites));}
-            }
-            Expr::Lambda(name,body)=>{
-                for free in crate::analysis::free_variables(e){if let Some(id)=env.get(free.as_str()){w.captured.insert(*id);}}
-                let id=w.next;w.next+=1;
-                with_binding(env,name,id,|env|visit(body,env,w,depth+1))?;
-                let keys=w.finals.keys().filter(|(owner,_)|*owner==id).cloned().collect::<Vec<_>>();
-                for key in keys{let sites=w.finals.remove(&key)?;w.finished.push((key,sites));}
-            }
-            Expr::Call(name,args) if finite_callbacks(name,args).is_some()=>{
-                synchronous(None,args,env,w,depth)?;
-            }
-            Expr::Call(name,args) if name=="choose" && args.len()==3=>{
-                visit(&args[0],env,w,depth+1)?;let before=w.finals.clone();
-                visit(&args[1],env,w,depth+1)?;let yes=std::mem::replace(&mut w.finals,before.clone());
-                visit(&args[2],env,w,depth+1)?;let no=std::mem::take(&mut w.finals);
-                for key in yes.keys().chain(no.keys()).cloned().collect::<BTreeSet<_>>(){
-                    let prior=before.get(&key).cloned().unwrap_or_default();
-                    let left=yes.get(&key).cloned().unwrap_or_default();let right=no.get(&key).cloned().unwrap_or_default();
-                    let mut sites:BTreeSet<_>=left.union(&right).filter(|site|!prior.contains(site)).copied().collect();
-                    sites.extend(prior.into_iter().filter(|site|left.contains(site)&&right.contains(site)));
-                    if !sites.is_empty(){w.finals.insert(key,sites);}
-                }
-            }
-            Expr::Method(receiver,name,args) if name=="fold" && args.len()==2
-                && args.iter().all(|arg|matches!(arg,Expr::Lambda(..)))=>{
-                visit(receiver,env,w,depth+1)?;let before=w.finals.clone();
-                let mut arms=Vec::new();
-                for arg in args{
-                    let Expr::Lambda(name,body)=arg else{unreachable!()};
-                    let id=w.next;w.next+=1;
-                    with_binding(env,name,id,|env|visit(body,env,w,depth+1))?;
-                    let keys=w.finals.keys().filter(|(owner,_)|*owner==id).cloned().collect::<Vec<_>>();
-                    for key in keys{let sites=w.finals.remove(&key)?;w.finished.push((key,sites));}
-                    arms.push(std::mem::replace(&mut w.finals,before.clone()));
-                }
-                w.finals.clear();let yes=&arms[0];let no=&arms[1];
-                for key in yes.keys().chain(no.keys()).cloned().collect::<BTreeSet<_>>(){
-                    let prior=before.get(&key).cloned().unwrap_or_default();
-                    let left=yes.get(&key).cloned().unwrap_or_default();let right=no.get(&key).cloned().unwrap_or_default();
-                    let mut sites:BTreeSet<_>=left.union(&right).filter(|site|!prior.contains(site)).copied().collect();
-                    sites.extend(prior.into_iter().filter(|site|left.contains(site)&&right.contains(site)));
-                    if !sites.is_empty(){w.finals.insert(key,sites);}
-                }
-            }
-            Expr::Method(receiver,name,args) if finite_method_callbacks(name,args).is_some()=>{
-                synchronous(Some(receiver),args,env,w,depth)?;
-            }
-            // A short-circuit arm may be skipped. Treat it as an eager read
-            // for conservative liveness; no execution-order change follows.
-            _=>for child in crate::analysis::children(e){visit(child,env,w,depth+1)?;},
-        }
-        Some(())
-    }
-    let mut env:Env<'_>=parameters.into_iter().enumerate().map(|(id,name)|(name,id)).collect();
-    let mut w=Walk{next:env.len(),nodes:0,finals:BTreeMap::new(),finished:vec![],captured:BTreeSet::new()};
-    if visit(body,&mut env,&mut w,0).is_none(){return BTreeSet::new();}
-    w.finished.into_iter().chain(w.finals).filter(|((id,path),_)|!path.is_empty() && !w.captured.contains(id)).flat_map(|(_,sites)|sites).collect()
 }
 
 #[cfg(test)]
@@ -536,4 +529,92 @@ mod tests {
         let Expr::Lambda(_,body)=inner.as_ref()else{unreachable!()};assert!(!facts.contains_field(body));
     }
 
+
+    #[test]
+    fn a_projection_before_a_split_can_be_final_even_when_its_root_is_not() {
+        let split = Expr::Call(
+            "choose".into(),
+            vec![field("r", "flag"), field("r", "left"), field("r", "right")],
+        );
+        let facts = analyse(&split, ["r"]);
+        let Expr::Call(_, args) = &split else {
+            unreachable!()
+        };
+        for (i, e) in args.iter().enumerate() {
+            let Expr::Field(base, _) = e else {
+                unreachable!()
+            };
+            assert!(facts.contains_field(e));
+            assert_eq!(facts.contains(base), i != 0);
+            assert!(!facts.contains(e));
+            assert!(!facts.contains_field(base));
+        }
+    }
+
+    #[test]
+    fn shadowed_binding_completes_independently_of_field_reads_in_a_sibling_branch() {
+        let shadow = Expr::Let(
+            "r".into(),
+            None,
+            Box::new(v("other")),
+            Box::new(field("r", "flag")),
+        );
+        let split = Expr::Call(
+            "choose".into(),
+            vec![field("r", "flag"), shadow, field("r", "flag")],
+        );
+        let facts = analyse(&split, ["r", "other"]);
+        let Expr::Call(_, args) = &split else {
+            unreachable!()
+        };
+        let Expr::Let(_, _, value, body) = &args[1] else {
+            unreachable!()
+        };
+        assert!(!facts.contains_field(&args[0]));
+        assert!(facts.contains(value));
+        for e in [body.as_ref(), &args[2]] {
+            let Expr::Field(base, _) = e else {
+                unreachable!()
+            };
+            assert!(facts.contains_field(e));
+            assert!(facts.contains(base));
+        }
+    }
+
+    #[test]
+    fn exhausted_field_paths_discard_every_move_in_the_tree() {
+        let mut path = v("r");
+        for _ in 0..crate::nesting::limit(256) {
+            path = Expr::Field(Box::new(path), "child".into());
+        }
+        let facts = analyse(&path, ["r"]);
+        assert!(facts.contains_field(&path));
+        let root = Expr::Call("pair".into(), vec![field("other", "value"), path]);
+        let facts = analyse(&root, ["other", "r"]);
+        assert!(facts.sites.is_empty() && facts.fields.is_empty());
+    }
+
+    #[test]
+    fn projection_of_a_computed_record_visits_its_inputs_without_owning_them() {
+        let call = Expr::Call("wrap".into(), vec![field("r", "value")]);
+        let child = Expr::Field(Box::new(call), "child".into());
+        let e = Expr::Field(Box::new(child), "item".into());
+        let facts = analyse(&e, ["r"]);
+        let Expr::Field(child, _) = &e else {
+            unreachable!()
+        };
+        let Expr::Field(call, _) = child.as_ref() else {
+            unreachable!()
+        };
+        let Expr::Call(_, args) = call.as_ref() else {
+            unreachable!()
+        };
+        let Expr::Field(base, _) = &args[0] else {
+            unreachable!()
+        };
+        assert!(facts.contains_field(&args[0]));
+        assert!(facts.contains(base));
+        assert!(!facts.contains_field(child));
+        assert!(!facts.contains_field(&e));
+    }
 }

@@ -457,7 +457,7 @@ struct Elaborator<'a> {
     length_helpers: BTreeMap<Vec<u8>, String>,
     /// Templates plus generated functions/records, as inspected by type
     /// hints. Rebuilt on demand; generated declarations are appended in place.
-    context: std::cell::RefCell<Option<std::rc::Rc<Program>>>,
+    context: std::cell::RefCell<Option<std::rc::Rc<crate::declarations::HintProgram>>>,
 }
 fn template_slots(functions: &[Function]) -> BTreeMap<String, Vec<usize>> {
     let mut slots = BTreeMap::<String, Vec<usize>>::new();
@@ -880,7 +880,7 @@ impl Elaborator<'_> {
                         // A variable can already have an overridden affine
                         // field consumed. Project only the remaining fields,
                         // just as an ordinary explicit constructor does.
-                        let ty = crate::check::infer(&fs[0].1, &self.local_types, &self.program_context())?;
+                        let ty = self.with_context(|p| crate::check::infer(&fs[0].1, &self.local_types, p))?;
                         if ty != Type::Named(n.clone()) {
                             return Err("record update base type differs from constructor".into());
                         }
@@ -1012,7 +1012,7 @@ impl Elaborator<'_> {
                         let p=self.program_context();
                         let mut types=self.local_types.clone();
                         for d in p.states.iter().chain(&p.keeps){if !matches!(d.ty,Type::Table(..)){types.entry(d.name.clone()).or_insert_with(||d.ty.clone());}}
-                        let hint=|e:&Expr|crate::check::hint(e,&types,&p)
+                        let hint=|e:&Expr|p.indexed(|| crate::check::hint(e, &types, &p))
                             .or_else(||self.value_hint(e,&p));
                         hint(a)==Some(Type::F64)||hint(b)==Some(Type::F64)
                     }else{false};
@@ -1048,7 +1048,7 @@ impl Elaborator<'_> {
                     for a in args.iter_mut() { self.expr(a, env, depth + 1)?; }
                 }
                 if let Some(Type::Named(target)) =
-                    crate::check::infer(x, &self.local_types, &self.program_context())
+                    self.with_context(|p| crate::check::infer(x, &self.local_types, p))
                         .ok().or_else(|| self.value_hint(x, &self.program_context()))
                 {
                     if let Some((element, length)) = self.arrays.get(&target).cloned() {
@@ -1115,7 +1115,7 @@ impl Elaborator<'_> {
             if !self.access_origins.contains_key(n) {break;} seed=body;
         }
         let definite=matches!(seed,Expr::Var(_)|Expr::Record(..)|Expr::Float(_)|Expr::Bool(_)|Expr::String(_)|Expr::Unit)
-            || matches!(seed,Expr::Call(n,_) if p.functions.iter().any(|f|&f.name==n));
+            || matches!(seed,Expr::Call(n,_) if p.indexed(|| crate::declarations::function(&p,n).is_some()));
         let initial=if definite {self.value_hint(seed,&p)}else{None};
         drop(p);
         for i in callbacks {
@@ -1154,12 +1154,20 @@ impl Elaborator<'_> {
     }
     /// Hints only select generated helper signatures. Whole-module action
     /// checking still establishes argument types, capabilities and effects.
-    fn value_hint(&self, e:&Expr, p:&Program)->Option<Type> {
-        crate::reverse_differentiation::hint(e,p).or_else(||crate::differentiation::hint(e,p)).or_else(||crate::check::infer(e,&self.local_types,p).ok())
-            .or_else(||crate::statecheck::expression_type_hint(p,e,&self.local_types).ok())
-            .or_else(||if let Expr::Call(n,_) = e {
-                p.actions.iter().find(|a|&a.name==n).map(|a|a.result.clone())
-            } else {None})
+    fn value_hint(&self, e: &Expr, p: &crate::declarations::HintProgram) -> Option<Type> {
+        p.indexed(|| {
+            crate::reverse_differentiation::hint(e, p)
+                .or_else(|| crate::differentiation::hint(e, p))
+                .or_else(|| crate::check::infer(e, &self.local_types, p).ok())
+                .or_else(|| crate::statecheck::expression_type_hint(p, e, &self.local_types).ok())
+                .or_else(|| {
+                    if let Expr::Call(name, _) = e {
+                        p.actions.iter().find(|a| &a.name == name).map(|a| a.result.clone())
+                    } else {
+                        None
+                    }
+                })
+        })
     }
     /// An action can pass a table read, a callback-local list or even the
     /// result of a change. Keep that argument in its original scope. Only
@@ -1200,26 +1208,31 @@ impl Elaborator<'_> {
         };
         if !eligible {return Ok(());}
         let p=self.program_context();
-        let Ok(result)=crate::check::infer(e,&self.local_types,&p) else {return Ok(());};
+        let Ok(result)=p.indexed(|| crate::check::infer(e, &self.local_types, &p)) else {return Ok(());};
         if crate::local_collections::owned(&result,&p) {return Ok(());}
         let free=free_variables(e,&BTreeSet::new());
         let params=self.local_types.iter().filter(|(n,_)|free.contains(*n))
             .map(|(n,t)|(n.clone(),t.clone())).collect::<Vec<_>>();
         if params.iter().any(|(_,t)|crate::local_collections::owned(t,&p)) {return Ok(());}
         let env=params.iter().cloned().collect();
-        crate::check::infer_as(e,&env,&p,&result)?;
+        p.indexed(|| crate::check::infer_as(e, &env, &p, &result))?;
         drop(p);
         let name=self.fresh_prefix();
         self.push_function(Function{name:name.clone(),params:params.clone(),result,body:e.clone()});
         *e=Expr::Call(name,params.into_iter().map(|(n,_)|Expr::Var(n)).collect());
         Ok(())
     }
-    fn program_context(&self) -> std::rc::Rc<Program> {
+    fn with_context<T>(&self, f: impl FnOnce(&Program) -> T) -> T {
+        let p = self.program_context();
+        p.indexed(|| f(&p))
+    }
+
+    fn program_context(&self) -> std::rc::Rc<crate::declarations::HintProgram> {
         self.context.borrow_mut().get_or_insert_with(|| {
             let mut p = self.templates.clone();
             p.functions.extend(self.output.functions.clone());
             p.records.extend(self.output.records.clone());
-            std::rc::Rc::new(p)
+            std::rc::Rc::new(crate::declarations::HintProgram::new(p))
         }).clone()
     }
     // Generated declarations follow the templates in the context, exactly as
@@ -1227,7 +1240,7 @@ impl Elaborator<'_> {
     // untouched: `make_mut` then copies before appending.
     fn push_function(&mut self, f: Function) {
         if let Some(p) = self.context.get_mut() {
-            std::rc::Rc::make_mut(p).functions.push(f.clone());
+            std::rc::Rc::make_mut(p).push(f.clone());
         }
         self.output.functions.push(f);
     }
@@ -1235,7 +1248,7 @@ impl Elaborator<'_> {
         let position = self.templates.functions.len() + index;
         match self.context.get_mut() {
             Some(p) if p.functions.get(position).is_some_and(|g| g.name == f.name) => {
-                std::rc::Rc::make_mut(p).functions[position] = f.clone();
+                std::rc::Rc::make_mut(p).replace(position, f.clone());
             }
             stale => { stale.take(); }
         }
@@ -1243,7 +1256,7 @@ impl Elaborator<'_> {
     }
     fn insert_record(&mut self, name: String, fields: Vec<(String, Type)>) {
         if let Some(p) = self.context.get_mut() {
-            std::rc::Rc::make_mut(p).records.insert(name.clone(), fields.clone());
+            std::rc::Rc::make_mut(p).insert_record(name.clone(), fields.clone());
         }
         self.output.records.insert(name, fields);
     }
@@ -1406,7 +1419,7 @@ impl Elaborator<'_> {
         let mut input = args[0].clone();
         self.expr(&mut input, env, depth + 1)?;
         let p = self.program_context();
-        let input_type = crate::check::infer(&input, &self.local_types, &p)?;
+        let input_type = p.indexed(|| crate::check::infer(&input, &self.local_types, &p))?;
         let (root, variants, payload) = match &input_type {
             Type::Named(n)
                 if self
@@ -1709,7 +1722,7 @@ impl Elaborator<'_> {
                                     let wrapped=Expr::Lambda(capture.clone(),Box::new(arg.clone()));
                                     let mut parameters=vec![t.clone()];parameters.extend(inputs.clone());
                                     let mut scope=self.local_types.clone();scope.remove(&capture);
-                                    let loans=crate::local_collections::callback_parameter_loans(&wrapped,&scope,&self.program_context(),&parameters,&output)?;
+                                    let loans=self.with_context(|p| crate::local_collections::callback_parameter_loans(&wrapped, &scope, p, &parameters, &output))?;
                                     if !loans[0] {return Err("callbacks cannot consume captured owned temporary storage".into());}
                                 }
                             }
@@ -1735,7 +1748,7 @@ impl Elaborator<'_> {
                         types.insert(n.clone(), input.clone());
                         body=next;
                     }
-                    crate::check::infer_as(body, &types, &self.program_context(), &output)?;
+                    self.with_context(|p| crate::check::infer_as(body, &types, p, &output))?;
                     callbacks.insert(parameter, (inputs, output, lambda));
                     continue;
                 }

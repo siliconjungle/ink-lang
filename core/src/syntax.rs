@@ -171,6 +171,9 @@ struct Parser<'a> {
     // dispatch the enclosing continuation, not introduce a source variable.
     loop_exits: std::collections::BTreeSet<String>,
     ts: Vec<Token>,
+    // The only token edit during parsing splits >=. Identifiers and their
+    // positions are stable, so generated spellings can share one index.
+    generated_candidates: std::cell::OnceCell<Vec<usize>>,
     probe: Option<Box<Probe>>,
     written: Option<Box<crate::origins::Written>>,
     at: usize,
@@ -459,6 +462,23 @@ impl Parser<'_> {
         }
         Ok(())
     }
+    fn generated_name_in_source(&self, name: &str) -> bool {
+        debug_assert!(name.starts_with("__ink_"));
+        let candidates = self.generated_candidates.get_or_init(|| {
+            let mut indices = self
+                .ts
+                .iter()
+                .enumerate()
+                .filter_map(|(i, t)| t.text.starts_with("__ink_").then_some(i))
+                .collect::<Vec<_>>();
+            indices.sort_unstable_by_key(|&i| &self.ts[i].text);
+            indices
+        });
+        candidates
+            .binary_search_by(|&i| self.ts[i].text.as_str().cmp(name))
+            .is_ok()
+    }
+
     fn application(&mut self, name: String, args: Vec<Type>) -> LangResult<String> {
         if self.applications.len() >= crate::core::MAX_DECLARATIONS {
             return Err(self.err("surface application limit exceeded"));
@@ -468,7 +488,7 @@ impl Parser<'_> {
             self.application_prefix,
             self.applications.len()
         );
-        if self.ts.iter().any(|t| t.text == key) {
+        if self.generated_name_in_source(&key) {
             return Err(self.err("generated application name collision"));
         }
         self.applications.insert(key.clone(), (name, args));
@@ -1837,7 +1857,7 @@ impl Parser<'_> {
         loop {
             let name = format!("__ink_local_{}", self.fresh);
             self.fresh += 1;
-            if !self.ts.iter().any(|t| t.text == name) {
+            if !self.generated_name_in_source(&name) {
                 return name;
             }
         }
@@ -2178,7 +2198,7 @@ impl Parser<'_> {
     fn loop_record(&mut self, fields: Vec<(String, Type)>) -> LangResult<String> {
         let record = format!("__ink_loop_{}_{}", self.application_prefix, self.fresh);
         self.fresh += 1;
-        if self.ts.iter().any(|t| t.text == record) {
+        if self.generated_name_in_source(&record) {
             return Err(self.err("generated loop state collision"));
         }
         self.generated_records.insert(record.clone(), fields);
@@ -2617,6 +2637,7 @@ fn parser<'a>(
         probe: None,
         written: None,
         state_names,
+        generated_candidates: Default::default(),
         ts,
         at: 0,
         depth: 0,
@@ -3087,5 +3108,60 @@ impl Parser<'_> {
         };
         self.depth -= 1;
         Ok(t)
+    }
+}
+
+#[cfg(test)]
+mod generated_name_tests {
+    use super::*;
+
+    #[test]
+    fn locals_skip_exact_names_even_when_a_collision_follows_the_use() {
+        let mut p = parser(
+            "name __ink_local_2 __ink_local_0 __ink_local_0 __ink_local_1a",
+            [],
+            false,
+        )
+        .unwrap();
+        assert_eq!(p.fresh_name(), "__ink_local_1");
+        assert_eq!(p.fresh_name(), "__ink_local_3");
+    }
+
+    #[test]
+    fn application_and_loop_collisions_still_report_their_original_errors() {
+        let mut p = parser("__ink_application_test_0 __ink_loop_test_0", [], false).unwrap();
+        p.application_prefix = "test".into();
+        assert!(p
+            .application("A".into(), vec![])
+            .unwrap_err()
+            .contains("generated application name collision"));
+        assert!(p
+            .loop_record(vec![])
+            .unwrap_err()
+            .contains("generated loop state collision"));
+    }
+
+    #[test]
+    fn the_index_matches_a_scan_before_and_after_splitting_a_token() {
+        let mut p = parser(
+            ">= __ink_local_1 __ink_loop_x_5 __ink_application_y_0",
+            [],
+            false,
+        )
+        .unwrap();
+        for _ in 0..2 {
+            for prefix in ["local", "loop_x", "application_y"] {
+                for id in 0..17 {
+                    let name = format!("__ink_{prefix}_{id}");
+                    assert_eq!(
+                        p.generated_name_in_source(&name),
+                        p.ts.iter().any(|t| t.text == name)
+                    );
+                }
+            }
+            if p.peek() == ">=" {
+                p.expect(">").unwrap();
+            }
+        }
     }
 }
