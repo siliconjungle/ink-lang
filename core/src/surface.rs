@@ -114,6 +114,7 @@ impl SurfaceProgram {
         let mut e = Elaborator {
             origins,
             wide_arithmetic,
+            template_slots: template_slots(&self.program.functions),
             templates: self.program.clone(),
             aliases: self.aliases,
             parameters: self.parameters,
@@ -192,7 +193,7 @@ impl SurfaceProgram {
                 || e.templates.records.contains_key(n)
                 || e.templates.enums.contains_key(n)
                 || e.templates.ids.contains(n)
-                || e.templates.functions.iter().any(|f| &f.name == n)
+                || e.template_slots.contains_key(n)
                 || e.templates.actions.iter().any(|a| &a.name == n)
                 || e.templates
                     .states
@@ -250,12 +251,8 @@ impl SurfaceProgram {
                 *t = e.ty(t, &env, 0)?;
             }
             f.result = e.ty(&f.result, &env, 0)?;
-            if let Some(original) = e
-                .templates
-                .functions
-                .iter_mut()
-                .find(|original| original.name == f.name)
-            {
+            if let Some(&slot) = e.template_slots.get(&f.name).and_then(|v| v.first()) {
+                let original = &mut e.templates.functions[slot];
                 original.params = f.params.clone();
                 original.result = f.result.clone();
                 e.context.get_mut().take();
@@ -430,6 +427,9 @@ struct Elaborator<'a> {
     origins: Option<&'a mut crate::origins::Origins>,
     wide_arithmetic: bool,
     templates: Program,
+    // Positions survive signature elaboration. Keep all occurrences so
+    // malformed duplicates retain first-match and any-match diagnostics.
+    template_slots: BTreeMap<String, Vec<usize>>,
     aliases: BTreeMap<String, Type>,
     parameters: BTreeMap<String, Vec<String>>,
     applications: BTreeMap<String, (String, Vec<Type>)>,
@@ -459,7 +459,56 @@ struct Elaborator<'a> {
     /// hints. Rebuilt on demand; generated declarations are appended in place.
     context: std::cell::RefCell<Option<std::rc::Rc<Program>>>,
 }
+fn template_slots(functions: &[Function]) -> BTreeMap<String, Vec<usize>> {
+    let mut slots = BTreeMap::<String, Vec<usize>>::new();
+    for (index, f) in functions.iter().enumerate() {
+        slots.entry(f.name.clone()).or_default().push(index);
+    }
+    slots
+}
+
 impl Elaborator<'_> {
+    fn named_template(&self, name: &str) -> Option<&Function> {
+        let first = self.template_slots.get(name)?.first()?;
+        self.templates.functions.get(*first)
+    }
+
+    fn takes_callback(&self, name: &str) -> bool {
+        if self.callback_types.is_empty() {
+            return false;
+        }
+        self.template_slots.get(name).is_some_and(|slots| {
+            slots.iter().any(|&i| {
+                self.templates.functions[i].params.iter().any(|(_, ty)| {
+                    matches!(ty, Type::Named(n) if self.callback_types.contains_key(n))
+                })
+            })
+        })
+    }
+
+    fn push_clause_template(&mut self, f: Function) {
+        self.template_slots
+            .entry(f.name.clone())
+            .or_default()
+            .push(self.templates.functions.len());
+        self.templates.functions.push(f);
+        self.context.get_mut().take();
+    }
+
+    fn remove_clause_template(&mut self, name: &str) {
+        // Temporary clauses normally use a fresh name and nest like a stack.
+        if self.templates.functions.last().is_some_and(|f| f.name == name)
+            && self.template_slots.get(name).is_some_and(|v| v.len() == 1)
+        {
+            self.templates.functions.pop();
+            self.template_slots.remove(name);
+        } else {
+            self.templates.functions.retain(|f| f.name != name);
+            self.template_slots = template_slots(&self.templates.functions);
+        }
+        self.context.get_mut().take();
+    }
+
     fn observe(&mut self,name:&str,base:&str) {
         if let Some(o)=&mut self.origins { o.begin(name,base); }
     }
@@ -477,7 +526,7 @@ impl Elaborator<'_> {
         self.fresh = end;
         Ok(())
     }
-    fn fresh_prefix(&mut self) -> String {
+    fn next_fresh_serial(&mut self) -> usize {
         // The serial only advances. A name we generated earlier (including
         // its suffixed bindings) can never conflict with a future serial.
         while self.reserved_fresh.contains(&self.fresh) {
@@ -485,7 +534,10 @@ impl Elaborator<'_> {
         }
         let serial = self.fresh;
         self.fresh += 1;
-        format!("__ink_surface_{serial}")
+        serial
+    }
+    fn fresh_prefix(&mut self) -> String {
+        format!("__ink_surface_{}", self.next_fresh_serial())
     }
     fn step(&mut self, depth: usize) -> LangResult<()> {
         if depth > crate::nesting::limit(MAX_ELABORATION_DEPTH) || self.work == 0 {
@@ -525,17 +577,13 @@ impl Elaborator<'_> {
         if self.instances.len() >= 8192 {
             return Err("generic instance limit exceeded".into());
         }
-        if self.templates.functions.iter().any(|f| f.name == instance)
+        if self.template_slots.contains_key(&instance)
             || self.templates.records.contains_key(&instance)
         {
             return Err("generated instance name collision".into());
         }
         if function {
-            let mut f = self
-                .templates
-                .functions
-                .iter()
-                .find(|f| f.name == name)
+            let mut f = self.named_template(&name)
                 .ok_or("generic application is not a function")?
                 .clone();
             // Reserve before walking recursive bodies. The ordinary termination
@@ -726,10 +774,18 @@ impl Elaborator<'_> {
             }
         }
         self.step(depth)?;
-        let shadowed=matches!(e,Expr::Call(n,_) if self.locals.contains(n)||self.templates.functions.iter().any(|f|&f.name==n));
-        if let Some(lowered) = if shadowed { None } else { crate::contracts::collections::lower(e, &self.fresh_prefix())? } {
-            *e=lowered;
-            return self.expr(e,env,depth+1);
+        let shadowed = matches!(e, Expr::Call(n, _)
+            if self.locals.contains(n) || self.template_slots.contains_key(n));
+        if !shadowed {
+            // Reserve the same serial even when this is ordinary syntax.
+            // Only an actual collection expansion needs the generated names.
+            let serial = self.next_fresh_serial();
+            if let Some(lowered) = crate::contracts::collections::lower(
+                e, format_args!("__ink_surface_{serial}"),
+            )? {
+                *e = lowered;
+                return self.expr(e, env, depth + 1);
+            }
         }
         match e {
             Expr::Var(n) if env.get(n).and_then(constant).is_some() => {
@@ -788,7 +844,7 @@ impl Elaborator<'_> {
                     );
                     return self.expr(e, env, depth + 1);
                 }
-                if self.templates.functions.iter().any(|f|&f.name==base && f.params.iter().any(|(_,t)|matches!(t,Type::Named(n) if self.callback_types.contains_key(n)))) {
+                if self.takes_callback(base) {
                     for a in args.iter_mut() {self.expr(a,env,depth+1)?;}
                     *e=self.inline_callback_call(n,args,env,depth+1)?;
                     return self.expr(e,env,depth+1);
@@ -800,7 +856,7 @@ impl Elaborator<'_> {
                         "generic function {n} requires explicit type arguments"
                     ));
                 }
-                if !self.templates.functions.iter().any(|f| &f.name == n)
+                if !self.template_slots.contains_key(n)
                     && self.collection_callbacks(n, args, env, depth + 1)? {
                     // Callback binders receive their fixed collection types
                     // before surface matches or callback specialization inspect them.
@@ -1563,15 +1619,21 @@ impl Elaborator<'_> {
             for clause in clauses {
                 let helper=self.fresh_prefix();let mut ps=spec.params.clone();let mut actual=args.to_vec();
                 if post{ps.push(("result".into(),spec.result.clone()));actual.push(Expr::Var("result".into()));}
-                self.templates.functions.push(Function{name:helper.clone(),params:ps,result:Type::Bool,body:clause.clone()});
-                self.context.get_mut().take();
+                self.push_clause_template(Function {
+                    name: helper.clone(),
+                    params: ps,
+                    result: Type::Bool,
+                    body: clause.clone(),
+                });
                 if let Some(vars)=self.parameters.get(&owner).cloned(){self.parameters.insert(helper.clone(),vars);}
                 if let Some(cs)=self.constant_parameters.get(&owner).cloned(){self.constant_parameters.insert(helper.clone(),cs);}
                 let helper_key=self.fresh_prefix();self.applications.insert(helper_key.clone(),(helper.clone(),type_args.clone()));
                 let old=self.local_types.insert("result".into(),result.clone());
                 let value=self.inline_callback_call_raw(&helper_key,&actual,env,depth+1)?;
                 if let Some(t)=old{self.local_types.insert("result".into(),t);}else{self.local_types.remove("result");}
-                self.templates.functions.retain(|f|f.name!=helper);self.context.get_mut().take();self.parameters.remove(&helper);self.constant_parameters.remove(&helper);
+                self.remove_clause_template(&helper);
+                self.parameters.remove(&helper);
+                self.constant_parameters.remove(&helper);
                 if post{ensures.push(value)}else{requires.push(value)}
             }
         }
@@ -1607,11 +1669,7 @@ impl Elaborator<'_> {
         }
         let types = self.arguments(&name, &vars, &type_args, env, depth + 1)?;
         let bindings: BTreeMap<_, _> = vars.into_iter().zip(types).collect();
-        let f = self
-            .templates
-            .functions
-            .iter()
-            .find(|f| f.name == name)
+        let f = self.named_template(&name)
             .ok_or("missing callback function")?
             .clone();
         if args.len() != f.params.len() {
@@ -1657,7 +1715,7 @@ impl Elaborator<'_> {
                             }
                             arg.clone()
                         }
-                        Expr::Var(n) if self.templates.functions.iter().any(|f| f.name == *n) => {
+                        Expr::Var(n) if self.template_slots.contains_key(n) => {
                             let names=(0..inputs.len()).map(|i|format!("{prefix}_argument{i}")).collect::<Vec<_>>();
                             let mut lambda=Expr::Call(n.clone(),names.iter().map(|n|Expr::Var(n.clone())).collect());
                             for n in names.into_iter().rev(){lambda=Expr::Lambda(n,Box::new(lambda));}
@@ -2036,6 +2094,60 @@ fn visit_surface_names(
 mod tests {
     use super::*;
     use crate::core::CheckedModule;
+
+    #[test]
+    fn template_positions_keep_duplicate_names_in_declaration_order() {
+        let mut functions = large_surface(129).program.functions;
+        for i in [0usize, 64, 128] {
+            functions[i].name = "repeated".into();
+        }
+        let slots = template_slots(&functions);
+        for f in &functions {
+            let linear = functions.iter().enumerate()
+                .filter_map(|(i, g)| (g.name == f.name).then_some(i))
+                .collect::<Vec<_>>();
+            assert_eq!(slots.get(&f.name), Some(&linear));
+        }
+        assert_eq!(slots["repeated"], vec![0, 64, 128]);
+        assert!(!slots.contains_key("absent"));
+    }
+
+    #[test]
+    fn collection_prefixes_preserve_reserved_and_unused_serials() {
+        let p = crate::syntax::parse(r#"module Hygiene;
+            fn keep(__ink_surface_0_item:u32)->u32{return __ink_surface_0_item;}
+            fn unique<T>(x:T)->T{return x;}
+            fn local()->u32{return unique<u32>(keep(7));}
+            fn all_values(xs:List<u32>)->Bool{return unique_by(xs,fn(n)=>n);}
+            fn same(xs:List<u32>,ys:List<u32>)->Bool{return multiset(xs)==multiset(ys);}
+        "#).unwrap();
+        // The serial is part of the program image. It advances even for a
+        // prefix that never needs formatting, but skips a shadowed call.
+        for (function, expected) in [
+            ("all_values", "__ink_surface_4_left"),
+            ("same", "__ink_surface_26_left"),
+        ] {
+            let f = p.functions.iter().find(|f| f.name == function).unwrap();
+            assert!(matches!(&f.body, Expr::Let(name, ..) if name == expected), "{function}");
+        }
+        CheckedModule::from_source(p).unwrap();
+    }
+
+    #[test]
+    fn temporary_callback_clauses_leave_later_specializations_intact() {
+        let p = crate::syntax::parse(r#"module CallbackBodies;
+            spec fn apply<T>(x:T,f:fn(T)->T)->T requires x==x; ensures result==f(x);
+            implementation direct for apply {return f(x);}
+            fn increment(x:u32)->u32{return apply<u32>(x,fn(n)=>n+1);}
+            fn twice(x:u32)->u32{return apply<u32>(x,fn(n)=>n*2);}
+            fn after(x:u32)->u32{return increment(twice(x));}
+        "#).unwrap();
+        let checked = CheckedModule::from_source(p).unwrap();
+        let value = crate::eval::call_checked(
+            &checked, "after", vec![crate::eval::Value::U32(3)], &mut 100_000,
+        ).unwrap();
+        assert_eq!(value.json(), serde_json::json!(7));
+    }
 
     fn large_surface(count: usize) -> SurfaceProgram {
         let parameter_type = Type::Option(Box::new(Type::List(Box::new(Type::Result(

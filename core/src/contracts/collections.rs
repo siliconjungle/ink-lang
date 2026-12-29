@@ -131,12 +131,12 @@ fn is_bag(e: &Expr) -> bool {
         _ => false,
     }
 }
-pub(crate) fn lower(e: &Expr, prefix: &str) -> LangResult<Option<Expr>> {
-    let left = format!("{prefix}_left");
-    let right = format!("{prefix}_right");
-    let item = format!("{prefix}_item");
+pub(crate) fn lower(e: &Expr, prefix: impl std::fmt::Display) -> LangResult<Option<Expr>> {
     if let Expr::Binary(op, a, b) = e {
         if (op == "==" || op == "!=") && (is_bag(a) || is_bag(b)) {
+            let left = format!("{prefix}_left");
+            let right = format!("{prefix}_right");
+            let item = format!("{prefix}_item");
             let predicate = bin(
                 "==",
                 count(v(&left), v(&item), &format!("{prefix}_l")),
@@ -163,6 +163,8 @@ pub(crate) fn lower(e: &Expr, prefix: &str) -> LangResult<Option<Expr>> {
             if args.len() != if n == "@unique_by" { 2 } else { 1 } {
                 return Err("uniqueness predicate arity".into());
             }
+            let left = format!("{prefix}_left");
+            let item = format!("{prefix}_item");
             let input = if n == "@unique_ids" {
                 Expr::Method(
                     Box::new(args[0].clone()),
