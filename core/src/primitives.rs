@@ -1,5 +1,9 @@
 //! Fixed scalar/text meanings. Algorithms and optimisation laws stay external.
-use crate::{core::Type, stateful::Value as V, LangResult};
+use crate::{
+    core::{Expr, Type},
+    stateful::Value as V,
+    LangResult,
+};
 pub const NAMES: &[&str] = &[
     "sqrt",
     "f32_div",
@@ -51,21 +55,67 @@ pub fn bit_count(n: &str) -> bool {
 pub fn floating_operation(n:&str)->bool {
     matches!(n,"sqrt"|"floor"|"ceil"|"trunc"|"round_ties_even"|"is_nan"|"is_finite")
 }
-/// Float overloads inspect typed arguments while keeping untyped literal trees
-/// at their historical F32 default. Fixed-word counting keeps its U64 default.
-pub fn input_type(n:&str,argument:Option<&crate::core::Expr>,mut infer:impl FnMut(&crate::core::Expr)->LangResult<Type>)->LangResult<Option<Type>> {
-    fn floating_hint(e:&crate::core::Expr,infer:&mut impl FnMut(&crate::core::Expr)->LangResult<Type>)->Option<Type> {
-        use crate::core::Expr;
-        match e {
-            Expr::Num(_)=>None,
-            Expr::Neg(x)=>floating_hint(x,infer),
-            Expr::Binary(op,a,b)if matches!(op.as_str(),"+"|"-"|"*")=>floating_hint(a,infer).or_else(||floating_hint(b,infer)),
-            _=>infer(e).ok(),
+
+// An overload can inspect a whole primitive call before checking its argument.
+// Every such call resolves its own signature independently of the expected
+// result. Its checked result (including an error) is valid in this one operand.
+// Floating hints can pass through negation and arithmetic but never a binding.
+pub(crate) struct CheckedCall<'a> {
+    term: &'a Expr,
+    result: LangResult<Type>,
+}
+pub(crate) type CheckedInput<'a> = Option<&'a CheckedCall<'a>>;
+
+impl<'a> CheckedCall<'a> {
+    pub(crate) fn capture(term: &'a Expr, result: &LangResult<Type>) -> Option<Self> {
+        if matches!(term, Expr::Call(name, _) if primitive(name)) {
+            Some(Self {
+                term,
+                result: result.clone(),
+            })
+        } else {
+            None
         }
     }
-    let Some(argument)=argument else{return Ok(None);};
-    if bit_count(n){return infer(argument).map(Some);}
-    Ok(if floating_operation(n){floating_hint(argument,&mut infer)}else{None})
+    #[inline]
+    pub(crate) fn lookup(previous: CheckedInput<'_>, term: &Expr) -> Option<LangResult<Type>> {
+        previous
+            .filter(|p| std::ptr::eq(p.term, term))
+            .map(|p| p.result.clone())
+    }
+}
+
+/// Float overloads inspect typed arguments while keeping untyped literal trees
+/// at their historical F32 default. Fixed-word counting keeps its U64 default.
+pub fn input_type<'a>(
+    n: &str,
+    argument: Option<&'a Expr>,
+    mut infer: impl FnMut(&'a Expr) -> LangResult<Type>,
+) -> LangResult<Option<Type>> {
+    fn floating_hint<'a>(
+        e: &'a Expr,
+        infer: &mut impl FnMut(&'a Expr) -> LangResult<Type>,
+    ) -> Option<Type> {
+        match e {
+            Expr::Num(_) => None,
+            Expr::Neg(x) => floating_hint(x, infer),
+            Expr::Binary(op, a, b) if matches!(op.as_str(), "+" | "-" | "*") => {
+                floating_hint(a, infer).or_else(|| floating_hint(b, infer))
+            }
+            _ => infer(e).ok(),
+        }
+    }
+    let Some(argument) = argument else {
+        return Ok(None);
+    };
+    if bit_count(n) {
+        return infer(argument).map(Some);
+    }
+    Ok(if floating_operation(n) {
+        floating_hint(argument, &mut infer)
+    } else {
+        None
+    })
 }
 pub fn signature(n: &str, first: Option<&Type>) -> LangResult<(Vec<Type>, Type)> {
     use Type::*;
