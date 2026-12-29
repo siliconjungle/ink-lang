@@ -11,6 +11,11 @@ thread_local! {
     static ACTIVE: RefCell<Option<Recording>> = const { RefCell::new(None) };
 }
 
+/// A diagnostic replay follows the original order of speculative hints.
+pub(crate) fn recording() -> bool {
+    ACTIVE.with(|slot| slot.borrow().is_some())
+}
+
 struct Reset;
 impl Drop for Reset {
     fn drop(&mut self) {

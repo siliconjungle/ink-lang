@@ -1,5 +1,10 @@
 //! Type/effect checking for stateful declarations. Facts are conservative key-presence proofs.
-use crate::{check::Env, syntax::*, LangResult};
+use crate::{
+    check::Env,
+    primitives::{CheckedCall, CheckedInput},
+    syntax::*,
+    LangResult,
+};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
@@ -120,7 +125,18 @@ impl Context<'_> {
         }
     }
     fn expected(&self, e: &Expr, want: &Type, env: &Env, facts: &mut Facts) -> LangResult<Type> {
-        let ty = self.expected_inner(e, want, env, facts)
+        self.expected_with(e, want, env, facts, None)
+    }
+    fn expected_with(
+        &self,
+        e: &Expr,
+        want: &Type,
+        env: &Env,
+        facts: &mut Facts,
+        previous: CheckedInput<'_>,
+    ) -> LangResult<Type> {
+        let ty = self
+            .expected_inner(e, want, env, facts, previous)
             .inspect_err(|error| crate::diagnostics::note(e, error))?;
         if let Some(typing) = self.typing {
             typing.borrow_mut().values.insert(address(e), ty.clone());
@@ -133,6 +149,7 @@ impl Context<'_> {
         want: &Type,
         env: &Env,
         facts: &mut Facts,
+        previous: CheckedInput<'_>,
     ) -> LangResult<Type> {
         if let Expr::Let(n, annotation, value, body) = e {
             if self
@@ -212,8 +229,8 @@ impl Context<'_> {
             if ["+", "-", "*"].contains(&op.as_str())
                 && (crate::check::is_number(want) || *want == Type::Int)
             {
-                self.expected(a, want, env, facts)?;
-                self.expected(b, want, env, facts)?;
+                self.expected_with(a, want, env, facts, previous)?;
+                self.expected_with(b, want, env, facts, previous)?;
                 return Ok(want.clone());
             }
         }
@@ -224,7 +241,7 @@ impl Context<'_> {
                         typing.borrow_mut().values.insert(address(value), Type::I32);
                     }
                 } else {
-                    self.expected(value, want, env, facts)?;
+                    self.expected_with(value, want, env, facts, previous)?;
                 }
                 return Ok(want.clone());
             }
@@ -267,7 +284,15 @@ impl Context<'_> {
                 return Ok(Type::Int);
             }
         }
-        let got = self.infer(e, env, facts)?;
+        let cached = if facts.is_empty() {
+            CheckedCall::lookup(previous, e)
+        } else {
+            None
+        };
+        let got = match cached {
+            Some(result) => result?,
+            None => self.infer(e, env, facts)?,
+        };
         if !compatible(&got, want) {
             return Err(format!("expected {want:?}, found {got:?}"));
         }
@@ -488,10 +513,26 @@ impl Context<'_> {
                     return self.expected(e, &t, env, facts);
                 }
                 if crate::primitives::primitive(n) {
-                    let first=crate::primitives::input_type(n,args.first(),|e|self.infer(e,env,facts))?;
-                    let (params,result)=crate::primitives::signature(n,first.as_ref())?;
-                    if args.len()!=params.len(){return Err(format!("{n}: argument count mismatch"));}
-                    for (arg,ty) in args.iter().zip(params){self.expected(arg,&ty,env,facts)?;}
+                    let mut checked = None;
+                    let first = crate::primitives::input_type(n, args.first(), |arg| {
+                        // Only reuse a check started and finished without key-presence
+                        // facts. A changed fact or a changed context must be checked again.
+                        let empty = facts.is_empty();
+                        let result = self.infer(arg, env, facts);
+                        checked = if empty && facts.is_empty() {
+                            CheckedCall::capture(arg, &result)
+                        } else {
+                            None
+                        };
+                        result
+                    })?;
+                    let (params, result) = crate::primitives::signature(n, first.as_ref())?;
+                    if args.len() != params.len() {
+                        return Err(format!("{n}: argument count mismatch"));
+                    }
+                    for (arg, ty) in args.iter().zip(params) {
+                        self.expected_with(arg, &ty, env, facts, checked.as_ref())?;
+                    }
                     return Ok(result);
                 }
                 match n.as_str() {

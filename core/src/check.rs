@@ -1,4 +1,8 @@
-use crate::{syntax::*, LangResult};
+use crate::{
+    primitives::{CheckedCall, CheckedInput},
+    syntax::*,
+    LangResult,
+};
 use std::collections::{BTreeMap, BTreeSet};
 pub type Env = BTreeMap<String, Type>;
 
@@ -22,7 +26,17 @@ pub fn infer(e: &Expr, env: &Env, p: &Program) -> LangResult<Type> {
     infer_context(e, env, p, None)
 }
 pub fn infer_as(e: &Expr, env: &Env, p: &Program, want: &Type) -> LangResult<Type> {
-    let got = infer_context(e, env, p, Some(want))?;
+    infer_as_with(e, env, p, want, None)
+}
+
+fn infer_as_with(
+    e: &Expr,
+    env: &Env,
+    p: &Program,
+    want: &Type,
+    previous: CheckedInput<'_>,
+) -> LangResult<Type> {
+    let got = infer_with(e, env, p, Some(want), previous)?;
     if &got != want {
         let error = format!("expected {want:?}, got {got:?}");
         let mut value = e;
@@ -52,9 +66,28 @@ pub fn hint(e: &Expr, env: &Env, p: &Program) -> Option<Type> {
 /// Source typing with an explicit expected context, shared by backends.
 #[inline(always)]
 pub fn infer_context(e: &Expr, env: &Env, p: &Program, want: Option<&Type>) -> LangResult<Type> {
-    infer_inner(e, env, p, want).inspect_err(|error| crate::diagnostics::note(e, error))
+    infer_with(e, env, p, want, None)
 }
-fn infer_inner(e: &Expr, env: &Env, p: &Program, want: Option<&Type>) -> LangResult<Type> {
+#[inline(always)]
+fn infer_with(
+    e: &Expr,
+    env: &Env,
+    p: &Program,
+    want: Option<&Type>,
+    previous: CheckedInput<'_>,
+) -> LangResult<Type> {
+    infer_inner(e, env, p, want, previous).inspect_err(|error| crate::diagnostics::note(e, error))
+}
+fn infer_inner(
+    e: &Expr,
+    env: &Env,
+    p: &Program,
+    want: Option<&Type>,
+    previous: CheckedInput<'_>,
+) -> LangResult<Type> {
+    if let Some(result) = CheckedCall::lookup(previous, e) {
+        return result;
+    }
     if let Some(result) = crate::local_collections::infer(e, env, p, want) {
         return result;
     }
@@ -93,7 +126,7 @@ fn infer_inner(e: &Expr, env: &Env, p: &Program, want: Option<&Type>) -> LangRes
                     return Ok(Type::I32);
                 }
             }
-            infer_as(e, env, p, &ty)?;
+            infer_as_with(e, env, p, &ty, previous)?;
             if !is_numeric_value(&ty) {
                 return Err("negation requires numeric value".into());
             }
@@ -196,7 +229,7 @@ fn infer_inner(e: &Expr, env: &Env, p: &Program, want: Option<&Type>) -> LangRes
             .get(n)
             .cloned()
             .ok_or_else(|| format!("unbound name {n}")),
-        Expr::Binary(..) => infer_binary(e, env, p, want),
+        Expr::Binary(..) => infer_binary(e, env, p, want, previous),
         Expr::Call(..) => infer_call(e, env, p, want),
         Expr::Method(..) => infer_method(e, env, p, want),
         Expr::Lambda(..) => {
@@ -617,7 +650,13 @@ fn infer_value_constructor(
 // Keep recursive typing frames proportional to the active expression form.
 
 #[inline(never)]
-fn infer_binary(e: &Expr, env: &Env, p: &Program, want: Option<&Type>) -> LangResult<Type> {
+fn infer_binary(
+    e: &Expr,
+    env: &Env,
+    p: &Program,
+    want: Option<&Type>,
+    previous: CheckedInput<'_>,
+) -> LangResult<Type> {
     match e {
         Expr::Binary(op, a, b) => {
             let numeric = if ["+", "-", "*"].contains(&op.as_str()) {
@@ -625,10 +664,32 @@ fn infer_binary(e: &Expr, env: &Env, p: &Program, want: Option<&Type>) -> LangRe
             } else {
                 None
             }
-            .or_else(|| hint(a, env, p))
-            .or_else(|| hint(b, env, p));
-            let at = infer_context(a, env, p, numeric.as_ref())?;
-            let bt = infer_context(b, env, p, Some(&at))?;
+            .or_else(|| {
+                // A hint can only affect how the left operand is checked.
+                // A fixed signature, field or typed leaf needs no contextual
+                // number. Validate it once, including every call argument.
+                let fixed = match a.as_ref() {
+                    Expr::Float(_)
+                    | Expr::Double(_)
+                    | Expr::Bool(_)
+                    | Expr::Field(..)
+                    | Expr::Unit
+                    | Expr::String(_)
+                    | Expr::Record(..) => true,
+                    Expr::Var(name) => name != "None",
+                    Expr::Call(name, _) => {
+                        !crate::word::primitive(name) && !SPECIAL_FUNCTIONS.contains(&name.as_str())
+                    }
+                    _ => false,
+                };
+                if fixed && !crate::diagnostics::recording() {
+                    None
+                } else {
+                    hint(a, env, p).or_else(|| hint(b, env, p))
+                }
+            });
+            let at = infer_with(a, env, p, numeric.as_ref(), previous)?;
+            let bt = infer_with(b, env, p, Some(&at), previous)?;
             if at != bt {
                 return Err(format!(
                     "operator {op}: different operand types {at:?}, {bt:?}"
@@ -650,10 +711,19 @@ fn infer_binary(e: &Expr, env: &Env, p: &Program, want: Option<&Type>) -> LangRe
 fn infer_call(e: &Expr, env: &Env, p: &Program, want: Option<&Type>) -> LangResult<Type> {
     match e {
         Expr::Call(n, args) if crate::primitives::primitive(n) => {
-            let first=crate::primitives::input_type(n,args.first(),|x|infer(x,env,p))?;
+            let mut checked = None;
+            let first = crate::primitives::input_type(n, args.first(), |x| {
+                let result = infer(x, env, p);
+                checked = CheckedCall::capture(x, &result);
+                result
+            })?;
             let (params, result) = crate::primitives::signature(n, first.as_ref())?;
-            if args.len()!=params.len(){return Err(format!("{n}: argument count mismatch"));}
-            for (arg,ty) in args.iter().zip(params) {infer_as(arg,env,p,&ty)?;}
+            if args.len() != params.len() {
+                return Err(format!("{n}: argument count mismatch"));
+            }
+            for (arg, ty) in args.iter().zip(params) {
+                infer_as_with(arg, env, p, &ty, checked.as_ref())?;
+            }
             Ok(result)
         }
         Expr::Call(n, args) if ["vec2", "vec3", "vec4"].contains(&n.as_str()) => {
