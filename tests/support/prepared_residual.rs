@@ -28,10 +28,13 @@ fn sealed_residual_calls_preserve_reference_and_complete_cpu_values(){
  super::parity::conformance_checked("prepared-residual-parity",&m,source,steps,expected);
  let root=Path::new(env!("CARGO_MANIFEST_DIR")).join("build/prepared-residual-parity");
  fs::write(root.join("prepared.mjs"),r#"import assert from 'node:assert/strict';import fs from 'node:fs';import * as m from './program.mjs';
+import {canonical} from './number-results.mjs';
 const steps=JSON.parse(fs.readFileSync(new URL('script.json',import.meta.url))),expected=JSON.parse(fs.readFileSync(new URL('expected.json',import.meta.url)));let count=0;
 for(let i=0;i<steps.length;i++){const c=steps[i],e=m.compiledValues[c.pure],handles=c.args.map((v,j)=>e.params[j].capture(v));
+ const bytes=m.valueCodecs[c.pure].result.encode(canonical(expected[i].reply.value));
+ assert.deepEqual(e.result.encode(m.callCompiled(c.pure,handles)),bytes);
  for(const indices of [[],[0],handles.map((_,j)=>j)]){const unique=[...new Set(indices)],token=m.prepareCompiled(c.pure,unique.map(j=>[j,handles[j]])),remaining=handles.filter((_,j)=>!unique.includes(j));
-  for(let repeat=0;repeat<3;repeat++){assert.deepEqual(e.result.encode(m.callPreparedCompiled(token,remaining)),m.valueCodecs[c.pure].result.encode(expected[i].reply.value));count++;}}
+  for(let repeat=0;repeat<3;repeat++){assert.deepEqual(e.result.encode(m.callPreparedCompiled(token,remaining)),bytes);count++;}}
 }console.log(JSON.stringify({referenceCases:steps.length,preparedCalls:count}));"#).unwrap();
  let result=Command::new("node").arg(root.join("prepared.mjs")).output().unwrap();assert!(result.status.success(),"{}",String::from_utf8_lossy(&result.stderr));println!("{}",String::from_utf8_lossy(&result.stdout));
 }

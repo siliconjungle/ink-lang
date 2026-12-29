@@ -54,7 +54,10 @@ fn projected_arrays_preserve_order_bits_effects_rollback_and_checkpoints() {
                 let reply=reference.invoke_json("last_bits",&json!([])).unwrap();
                 assert_eq!(reply.result,Value::List(last.into_iter().map(Value::U64).collect()));
                 let snapshot=reference.checkpoint_portable().unwrap();
-                expected.push(json!({"reply":{"outcome":reply.json()},"snapshot":snapshot}));
+                // Only the second element comes from a JavaScript binary64 Number.
+                // The F32 word, tags and row values must match the reference exactly.
+                expected.push(json!({"reply":{"outcome":reply.json()},"snapshot":snapshot,
+                    "nativeNumberWords":{"f64Indices":[1]}}));
                 steps.push(json!({"call":"last_bits","args":[]}));steps.push(json!({"restore":snapshot}));
             }
         }

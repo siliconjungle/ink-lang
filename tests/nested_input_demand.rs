@@ -28,7 +28,12 @@ fn nested_borrowed_observations_match_complete_reference_histories() {
             .map(|(v, (_, t))| eval::Value::from_program_json(v, t, program).unwrap()).collect();
         let result = eval::call(program, name, values, &mut 1_000_000).unwrap();
         steps.push(json!({"pure":name,"args":args,"expect_gpu":gpu}));
-        expected.push(json!({"reply":{"value":result.json()},"snapshot":snapshot}));
+        // Only this pure entry explicitly returns the words of native Numbers.
+        let mut observation = json!({"reply":{"value":result.json()},"snapshot":snapshot});
+        if name == "bits" {
+            observation["nativeNumberWords"] = json!("f64");
+        }
+        expected.push(observation);
     };
     for bits in [0u64, 1<<63, 0x7ff0000000000000, 0xfff0000000000000,
                  0x7ff8000000000042, 0x7ff0000000000001, 0x3ff4000000000000] {

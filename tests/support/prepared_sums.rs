@@ -22,9 +22,11 @@ fn prepared_sum_values_match_reference_and_compiled_targets(){
  super::parity::conformance_checked("prepared-sum-parity",&module,&source,steps,expected);
  let root=Path::new(env!("CARGO_MANIFEST_DIR")).join("build/prepared-sum-parity");
  fs::write(root.join("prepared.mjs"),r#"import assert from 'node:assert/strict';import fs from 'node:fs';import * as m from './program.mjs';
+import {canonical} from './number-results.mjs';
 const steps=JSON.parse(fs.readFileSync(new URL('script.json',import.meta.url))),expected=JSON.parse(fs.readFileSync(new URL('expected.json',import.meta.url))),sessions=new Map();let calls=0;
 for(let i=0;i<steps.length;i++){
- const x=steps[i],e=m.compiledValues[x.pure],h=x.args.map((v,j)=>e.params[j].capture(v)),bytes=m.valueCodecs[x.pure].result.encode(expected[i].reply.value);
+ const x=steps[i],e=m.compiledValues[x.pure],h=x.args.map((v,j)=>e.params[j].capture(v)),bytes=m.valueCodecs[x.pure].result.encode(canonical(expected[i].reply.value));
+ assert.deepEqual(e.result.encode(m.callCompiled(x.pure,h)),bytes);
  for(const fixed of [[],[0],h.map((_,j)=>j)]){
   const key=x.pure+':'+JSON.stringify(fixed.map(j=>[j,x.args[j]]));let token=sessions.get(key);
   if(!token){token=m.prepareCompiled(x.pure,fixed.map(j=>[j,h[j]]));sessions.set(key,token);}

@@ -35,7 +35,36 @@ for(const step of steps){
  const args=step.args.map((v,i)=>capture(v,decl.params[i].type));let reply;
  try{if(step.async){const pending=step.pure?program.callAsync(step.pure,args):state.invokeAsync(step.call,args);if(!step.pure){assert.throws(()=>state.invoke(step.call,args),/operation already in progress/);assert.throws(()=>state.checkpoint(),/transaction boundary/);}reply=step.pure?{value:await pending}:{outcome:await pending};}else reply=step.pure?{value:call(step.pure,args)}:{outcome:state.invoke(step.call,args)};}catch(e){reply={host_error:e.message};}
  if(step.expect_workers){const after=program.parallelStatistics();assert.ok(after.workers-before.workers>=2);assert.ok(after.lastWorkerIds.length>=2);}
- assert.deepEqual(normalize(reply),normalize(canonical(expected[index].reply)),`step ${index} ${step.pure??step.call}`);
+ // Only explicit f32_bits/f64_bits probes carry this marker. Keep ordinary
+ // integers exact, even if they coincide with a NaN bit pattern. Convert
+ // the reference only, so a noncanonical target result still fails.
+ const row=expected[index],reference=canonical(row.reply);
+ if(row.nativeNumberWords!==undefined){
+  if(row.nativeNumberWords==='f32-list'){
+   assert.ok(step.pure);
+   assert.equal(metadata.f32_computation,'native-number');
+   assert.equal(decl.result.kind,'list');
+   assert.equal(decl.result.element.kind,'u32');
+   reference.value=reference.value.map(word=>canonical({F32Bits:word}).F32Bits);
+  }else if(row.nativeNumberWords==='f64'){
+   assert.ok(step.pure);
+   assert.equal(decl.result.kind,'u64');
+   reference.value=canonical({F64Bits:reference.value}).F64Bits;
+  }else{
+   // A mixed query result can contain a binary64 word alongside plain
+   // integers and exact F32 words. Only the declared F64 positions change.
+   assert.ok(step.call);
+   assert.equal(decl.result.kind,'list');
+   assert.equal(decl.result.element.kind,'u64');
+   const words=reference.outcome.result;
+   for(const position of row.nativeNumberWords.f64Indices){
+    const i=Number(position);
+    assert.ok(Number.isSafeInteger(i)&&i>=0&&i<words.length);
+    words[i]=canonical({F64Bits:words[i]}).F64Bits;
+   }
+  }
+ }
+ assert.deepEqual(normalize(reply),normalize(reference),`step ${index} ${step.pure??step.call}`);
  if(state)sameState(await state.checkpoint(),expected[index].snapshot,`snapshot ${index}`);index++;
 }
 // Failure must leave the stateful instance intact and restore must capture input bytes.

@@ -47,7 +47,12 @@ fn normalized_f32_values_preserve_cross_target_results_and_snapshots() {
                     .collect();
                 let value = eval::call_checked(&module, name, inputs, &mut 1_000_000).unwrap();
                 steps.push(json!({"pure":name,"args":args}));
-                expected.push(json!({"reply":{"value":value.json()},"snapshot":snapshot}));
+                // Only this pure entry explicitly returns the words of native Numbers.
+                let mut observation = json!({"reply":{"value":value.json()},"snapshot":snapshot});
+                if name == "bits" {
+                    observation["nativeNumberWords"] = json!("f32-list");
+                }
+                expected.push(observation);
             }
         }
     }
