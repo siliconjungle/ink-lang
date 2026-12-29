@@ -16,7 +16,7 @@ fn lambda(a: String, b: String, body: Expr) -> Expr {
     Expr::Lambda(a, Box::new(Expr::Lambda(b, Box::new(body))))
 }
 
-impl Parser {
+impl Parser<'_> {
     /// Preserve ordinary `list(...)` and user generic calls. Only a balanced
     /// `list<T> {` starts a query; the usual parser reports malformed types.
     pub(super) fn ordered_query_start(&self) -> bool {
