@@ -871,6 +871,7 @@ struct Loader<'a> {
     cache: Option<&'a std::cell::RefCell<ParseCache>>,
     limits: ModuleLimits,
     nodes: Vec<Node>,
+    finished: Vec<usize>,
     linked: Vec<BTreeMap<String, String>>,
     indices: BTreeMap<PathBuf, usize>,
     active: BTreeSet<PathBuf>,
@@ -895,6 +896,7 @@ impl Loader<'_> {
                 Visit::Open(parent, import) => (parent, import),
                 Visit::Close(index) => {
                     self.active.remove(&self.nodes[index].path);
+                    self.finished.push(index);
                     continue;
                 }
             };
@@ -1086,11 +1088,24 @@ impl Loader<'_> {
         text.push_str(&node.text[end..]);
         Ok(Expanded { text, imports: imported_records, mapping })
     }
-    fn program(&self, index: usize, observe: Option<&mut ink_core::origins::Origins>) -> LangResult<SurfaceProgram> {
+    fn program(
+        &self,
+        index: usize,
+        observe: Option<&mut ink_core::origins::Origins>,
+        hints: Option<&InitializerTypes>,
+    ) -> LangResult<SurfaceProgram> {
         let node = &self.nodes[index];
         let Expanded { text, imports: imported_records, mapping } = self.expand(index)?;
         let mut written = None;
-        let mut parsed = if observe.is_some() {
+        let mut parsed = if let Some(imports) = hints {
+            // The ordinary parse cache is keyed by text and record names,
+            // neither of which tracks a changed return type in a dependency.
+            parse_with_initializers(&text, imported_records, imports, observe.is_some())
+                .map(|(surface, ranges)| {
+                    written = ranges;
+                    surface
+                })
+        } else if observe.is_some() {
             parse_with_origins(&text, imported_records).map(|(surface, ranges)| {
                 written = Some(ranges);
                 surface
@@ -1356,13 +1371,37 @@ pub fn load_from(
     load_impl(path.as_ref(), sources, limits, None, &mut check::check)
 }
 fn assemble_surface(loader: &Loader, mut origins: Option<&mut ink_core::origins::Origins>) -> LangResult<SurfaceProgram> {
-    let mut surface = loader.program(0, origins.as_deref_mut())?;
+    // A mutable local needs its type before loop and branch lowering. Only
+    // defer modules that cannot infer it in isolation. Dependencies finish
+    // before their importers, even in diamonds. Preserve the original source
+    // order for assembly (including state, action and diagnostic identities).
+    let mut modules = Vec::with_capacity(loader.nodes.len());
+    for (i, node) in loader.nodes.iter().enumerate() {
+        match loader.program(i, origins.as_deref_mut(), None) {
+            Ok(module) => modules.push(Some(module)),
+            Err(e) if !node.deps.is_empty() && e.contains("cannot infer type of mutable local ") => {
+                modules.push(None);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if modules.iter().any(Option::is_none) {
+        let mut hints = InitializerTypes::default();
+        for &i in &loader.finished {
+            if modules[i].is_none() {
+                modules[i] = Some(loader.program(i, origins.as_deref_mut(), Some(&hints))?);
+            }
+            hints.include(modules[i].as_ref().ok_or("missing linked declarations")?);
+        }
+    }
+    let mut ordered = modules.into_iter().map(|m| m.ok_or("missing source module"));
+    let mut surface = ordered.next().ok_or("missing root module")??;
     let program = &mut surface.program;
     if program.module.contains('.') {
         program.module = format!("ink_module_{:x}", Sha256::digest(program.module.as_bytes()));
     }
     for i in 1..loader.nodes.len() {
-        let parsed = loader.program(i, origins.as_deref_mut())?;
+        let parsed = ordered.next().ok_or("missing imported module")??;
         if !parsed.holes.is_empty()
             || !parsed.hole_guards.is_empty()
             || !parsed.objectives.is_empty()
@@ -1465,6 +1504,7 @@ fn new_loader<'a>(sources: &'a dyn Sources, limits: ModuleLimits, cache: Option<
         occupied: None,
         token_count: 0,
         nodes: vec![],
+        finished: vec![],
         indices: BTreeMap::new(),
         active: BTreeSet::new(),
         modules: BTreeMap::new(),

@@ -20,6 +20,25 @@ fn run(body: &str, args: Value) -> Value {
 }
 
 #[test]
+fn mutable_initializers_can_use_result_signatures_before_argument_checking() {
+    let source = r#"
+        module entry;
+        fn wrap(x:u32)->List<u32> {return [x];}
+        fn run()->u32 {
+            var rows=wrap(outer());
+            if length(rows)>0 {rows=[rows.at_or(0,0)+1];}
+            return rows.at_or(0,0);
+        }
+        fn outer()->u32 {return 5;}
+    "#;
+    let parsed = syntax::parse(source).unwrap();
+    let program = CheckedModule::from_source(parsed).unwrap().into_program();
+    assert_eq!(eval::call(&program, "run", vec![], &mut 1000).unwrap().json(), json!(6));
+    let wrong = source.replace("outer()->u32 {return 5;", "outer()->Bool {return true;");
+    assert!(CheckedModule::from_source(syntax::parse(&wrong).unwrap()).is_err());
+}
+
+#[test]
 fn conditional_chains_share_scope_and_precedence_with_nested_blocks() {
     let source = r#"
         fn run(x:u32)->u32 {

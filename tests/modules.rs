@@ -58,6 +58,53 @@ fn planned_rust_build_exports_source_qualified_types() {
 }
 
 #[test]
+fn imported_initializer_types_follow_records_and_refresh_after_dependency_edits() {
+    let dir = Path::new("build/module-imported-initializers");
+    fs::create_dir_all(dir).unwrap();
+    let leaf = dir.join("leaf.ink");
+    let entry = dir.join("main.ink");
+    let source = r#"module leaf;
+        record Detail { amount:u32, }
+        fn start()->u32 {return 2;}
+    "#;
+    fs::write(&leaf, source).unwrap();
+    fs::write(dir.join("bag.ink"), r#"module bag;
+        import "leaf.ink" as data;
+        record Bag { details:data.Detail, }
+        fn make()->Bag {
+            var amount=data.start();
+            amount=amount+1;
+            return Bag{details:data.Detail{amount:amount}};
+        }
+    "#).unwrap();
+    let main = r#"module main;
+        import "bag.ink" as bag;
+        import "leaf.ink" as data;
+        fn run()->u32 {
+            let b=bag.make();
+            var n=b.details.amount;
+            var other=data.start();
+            for i in 0..2 {n=n+other;}
+            return n;
+        }
+    "#;
+    fs::write(&entry, main).unwrap();
+    let mut session = modules::Incremental::default();
+    let mut read = || session.read_checked(&entry, &modules::FileSources, Default::default());
+    for _ in 0..2 {
+        let loaded = read().unwrap().0;
+        assert_eq!(eval::call(&loaded.program, "run", vec![], &mut 1000).unwrap(), eval::Value::U32(7));
+    }
+    fs::write(&leaf, source.replace("start()->u32 {return 2;", "start()->Bool {return true;")).unwrap();
+    assert!(read().is_err(), "old call result leaked into the new program");
+    fs::write(&leaf, source).unwrap();
+    fs::write(&entry, main.replace("n=n+other", "n=false")).unwrap();
+    assert!(read().is_err(), "linked types must still check assignments");
+    fs::write(&entry, main).unwrap();
+    assert!(read().is_ok());
+}
+
+#[test]
 fn local_import_shadowing_is_lexical_in_blocks_callbacks_and_loops() {
     let dir = Path::new("build/module-lexical-imports");
     fs::create_dir_all(dir).unwrap();

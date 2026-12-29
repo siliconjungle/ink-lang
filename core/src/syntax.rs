@@ -137,7 +137,35 @@ struct LoopBody {
     index: String,
 }
 
-struct Parser {
+/// Linked declaration types available while building the control flow of a
+/// module. These are hints for unannotated locals, never checked expressions.
+/// Generic declarations wait for normal elaboration and instantiation.
+#[derive(Default)]
+pub struct InitializerTypes {
+    records: std::collections::BTreeMap<String, Vec<(String, Type)>>,
+    results: std::collections::BTreeMap<String, Type>,
+}
+
+impl InitializerTypes {
+    pub fn include(&mut self, surface: &SurfaceProgram) {
+        let program = &surface.program;
+        for (name, fields) in &program.records {
+            if !surface.parameters.contains_key(name) {
+                self.records.insert(name.clone(), fields.clone());
+            }
+        }
+        let functions = program.functions.iter().map(|f| (&f.name, &f.result));
+        let actions = program.actions.iter().map(|a| (&a.name, &a.result));
+        for (name, result) in functions.chain(actions) {
+            if !surface.parameters.contains_key(name) && *result != Type::Unknown {
+                self.results.insert(name.clone(), result.clone());
+            }
+        }
+    }
+}
+
+struct Parser<'a> {
+    imports: Option<&'a InitializerTypes>,
     function_result: Option<Type>,
     // Hygienic binders whose value is the optional function answer. They must
     // dispatch the enclosing continuation, not introduce a source variable.
@@ -173,7 +201,7 @@ struct Parser {
     effects: Vec<crate::tasks::EffectSpec>,
     tasks: Vec<crate::tasks::TaskSpec>,
 }
-impl Parser {
+impl Parser<'_> {
     // Precedence parsing builds left-associated and postfix chains in a loop,
     // so parser call depth alone does not bound the resulting AST. Check each
     // partial expression before extending it again; even an error then drops
@@ -1441,8 +1469,19 @@ impl Parser {
     // may not yet be linked, but a comparison always has Boolean result.
     // The assembled program still checks both operands, every assignment,
     // ownership, and effects with the usual checker.
-    fn initializer_type(value: &Expr, env: &crate::check::Env, program: &Program) -> Option<Type> {
-        match value {
+    fn initializer_type(&self, value: &Expr, env: &crate::check::Env, program: &Program) -> Option<Type> {
+        // Follow a field chain once. The receiver can be a local, a call,
+        // or a value from a module imported by another module.
+        let mut receiver = value;
+        let mut path = Vec::new();
+        while let Expr::Field(base, field) = receiver {
+            if path.len() >= crate::nesting::limit(128) {
+                return None;
+            }
+            path.push(field);
+            receiver = base;
+        }
+        let mut ty = match receiver {
             Expr::Binary(op, ..) if matches!(op.as_str(),
                 "==" | "!=" | "<" | ">" | "<=" | ">=" | "&&" | "||") => Some(Type::Bool),
             Expr::Record(name, _) => Some(Type::Named(name.clone())),
@@ -1450,10 +1489,28 @@ impl Parser {
             Expr::Call(name, _) => program.actions.iter()
                 .find(|a| a.name == *name)
                 .map(|a| a.result.clone())
-                .or_else(|| crate::check::infer(value, env, program).ok())
-                .filter(|t| *t != Type::Unknown),
-            _ => crate::check::infer(value, env, program).ok().filter(|t| *t != Type::Unknown),
+                .or_else(|| crate::check::infer(receiver, env, program).ok())
+                .filter(|t| *t != Type::Unknown)
+                .or_else(|| {
+                    if self.parameters.contains_key(name) {
+                        return None;
+                    }
+                    program.functions.iter().find(|f| f.name == *name)
+                        .map(|f| f.result.clone())
+                        .or_else(|| self.imports?.results.get(name).cloned())
+                }),
+            _ => crate::check::infer(receiver, env, program).ok(),
+        }?;
+        for field in path.into_iter().rev() {
+            let Type::Named(record) = &ty else {
+                // Preserve built-in projection rules, including vectors.
+                return crate::check::infer(value, env, program).ok().filter(|t| *t != Type::Unknown);
+            };
+            let fields = program.records.get(record)
+                .or_else(|| self.imports?.records.get(record))?;
+            ty = fields.iter().find(|(name, _)| name == field)?.1.clone();
         }
+        (ty != Type::Unknown).then_some(ty)
     }
 
     fn block(&mut self, program: &Program, mut locals: Option<crate::check::Env>) -> LangResult<Vec<Statement>> {
@@ -1477,7 +1534,7 @@ impl Parser {
                 let e = self.expr(0)?;
                 self.expect(";")?;
                 let known = ty.clone().or_else(|| {
-                    locals.as_ref().and_then(|env| Self::initializer_type(&e, env, program))
+                    locals.as_ref().and_then(|env| self.initializer_type(&e, env, program))
                 });
                 if let Some(env) = &mut locals {
                     env.remove(&n);
@@ -2026,7 +2083,7 @@ impl Parser {
         if let Some(env) = &mut locals {
             let it = if range.is_some() {
                 Some(Type::U32)
-            } else if let Some(Type::List(t)) = Self::initializer_type(&input, env, program) {
+            } else if let Some(Type::List(t)) = self.initializer_type(&input, env, program) {
                 Some(*t)
             } else {
                 None
@@ -2461,6 +2518,21 @@ pub fn parse_surface(
     parser(s, imported_records, false)?.program()
 }
 
+/// Retry a module whose mutable locals need a linked declaration. Do not cache
+/// this surface by source text alone, since imported signatures can change.
+pub fn parse_with_initializers(
+    source: &str,
+    imported_records: impl IntoIterator<Item = String>,
+    imports: &InitializerTypes,
+    observe: bool,
+) -> LangResult<(SurfaceProgram, Option<crate::origins::Parsed>)> {
+    let mut parser = parser(source, imported_records, false)?;
+    parser.imports = Some(imports);
+    parser.written = observe.then(Box::default);
+    let surface = parser.program()?;
+    Ok((surface, parser.written.take().map(|w| crate::origins::Parsed(*w))))
+}
+
 struct Probe {
     needle: Expr,
     ranges: Vec<std::ops::Range<usize>>,
@@ -2516,11 +2588,11 @@ pub fn parse_law_source(s: &str) -> LangResult<LawSource> {
 pub const MAX_SOURCE_BYTES: usize = 32_000_000;
 pub const MAX_SOURCE_TOKENS: usize = 2_000_000;
 
-fn parser(
+fn parser<'a>(
     s: &str,
     imported_records: impl IntoIterator<Item = String>,
     law_mode: bool,
-) -> LangResult<Parser> {
+) -> LangResult<Parser<'a>> {
     let maximum = if law_mode { 1_000_000 } else { MAX_SOURCE_BYTES };
     if s.len() > maximum {
         return Err(format!("source exceeds {maximum} byte parser limit"));
@@ -2539,6 +2611,7 @@ fn parser(
         .collect();
     let state_names=ts.windows(2).filter(|w|w[0].text=="state").map(|w|w[1].text.clone()).collect();
     Ok(Parser {
+        imports: None,
         function_result: None,
         loop_exits: Default::default(),
         probe: None,
@@ -2575,7 +2648,7 @@ fn parser(
 
 
 /// Law declarations and their proof tactics (external law sources only).
-impl Parser {
+impl Parser<'_> {
     fn law_declaration(&mut self) -> LangResult<crate::law_syntax::LawDecl> {
         use crate::law_syntax::{AssumeDecl, LawDecl, Tactic};
         let name = self.name()?;
