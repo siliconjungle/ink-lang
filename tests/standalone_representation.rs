@@ -96,7 +96,16 @@ fn main(){
     fs::write(output.join("src/main.rs"), code).unwrap();
     fs::write(output.join("oracle.json"), oracle).unwrap();
     // The emitted application has only ordinary data/codec dependencies.
-    fs::write(output.join("Cargo.toml"),"[package]\nname=\"standalone-representation-test\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[workspace]\n[dependencies]\nserde_json=\"1\"\nsha2=\"0.10\"\nnum-bigint=\"0.4\"\n").unwrap();
+    // The fixtures share a target directory for their dependencies. Each
+    // executable needs its own name since another build can start before run.
+    fs::write(
+        output.join("Cargo.toml"),
+        format!(
+            "[package]\nname=\"{name}\"\nversion=\"0.1.0\"\nedition=\"2021\"\n\
+             [workspace]\n[dependencies]\nserde_json=\"1\"\nsha2=\"0.10\"\nnum-bigint=\"0.4\"\n"
+        ),
+    )
+    .unwrap();
     let graph = Command::new("cargo")
         .args(["build", "--offline", "--manifest-path"])
         .arg(output.join("Cargo.toml"))
@@ -113,7 +122,9 @@ fn main(){
     );
     let empty = output.join("empty");
     fs::create_dir_all(&empty).unwrap();
-    let binary = root("standalone-target").join("debug/standalone-representation-test");
+    let binary = root("standalone-target")
+        .join("debug")
+        .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
     let result = Command::new(binary)
         .current_dir(empty)
         .env("PATH", "")
