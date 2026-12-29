@@ -20,6 +20,10 @@ use std::{
 #[cfg(test)]
 mod tests;
 mod words;
+/// A WGSL file supplied directly to either render entry point. Generated
+/// shaders can include many passes, even when each source module is small.
+pub const MAX_EXTERNAL_WGSL_BYTES: usize = 16_000_000;
+
 pub(crate) struct Unit<'a> {
     pub path: &'a Path,
     pub source: &'a str,
