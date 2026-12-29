@@ -702,9 +702,10 @@ impl Uses {
                 self.walk(b, env, p, Some(&at), false)?;
             }
             Expr::Record(n, fs) => {
+                let mut slots = crate::record_fields::RecordFields::new(&p.records[n]);
                 for (k, e) in fs {
-                    let ft = &p.records[n].iter().find(|(f, _)| f == k).unwrap().1;
-                    self.walk(e, env, p, Some(ft), false)?;
+                    let field = slots.visit(k).ok_or("unknown record field")?;
+                    self.walk(e, env, p, Some(field.ty), false)?;
                 }
             }
             Expr::Field(x, _) => self.walk(x, env, p, None, borrow || !owned(&t, p))?,

@@ -162,16 +162,13 @@ fn infer_inner(
             if fields.len() != schema.len() {
                 return Err("record field count mismatch".into());
             }
-            let mut names = BTreeSet::new();
+            let mut slots = crate::record_fields::RecordFields::new(schema);
             for (name, e) in fields {
-                if !names.insert(name) {
+                let field = slots.visit(name).ok_or("unknown record field")?;
+                if field.repeated {
                     return Err("duplicate record field".into());
                 }
-                let ty = schema
-                    .iter()
-                    .find(|(f, _)| f == name)
-                    .ok_or("unknown record field")?;
-                infer_as(e, env, p, &ty.1)?;
+                infer_as(e, env, p, field.ty)?;
             }
             Ok(Type::Named(n.clone()))
         }
